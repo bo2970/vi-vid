@@ -126,7 +126,8 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     sendJson(res, 200, jobView(id, record));
   }
 
-  async function video(id: string, res: http.ServerResponse): Promise<void> {
+  /** `download` asks for a save-as answer; the default plays inline. Same bytes either way. */
+  async function video(id: string, res: http.ServerResponse, download: boolean): Promise<void> {
     const record = jobs.get(id);
     if (!record) {
       return sendJson(res, 404, { error: "unknown job" });
@@ -140,10 +141,17 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     } catch (err) {
       return sendJson(res, 502, { error: redact(errorMessage(err), record.apiKey) });
     }
-    send(res, 200, "video/mp4", bytes);
+    // `id` is one of our own UUIDs here (the lookup above matched), so it is header-safe.
+    send(res, 200, "video/mp4", bytes, download ? { "Content-Disposition": `attachment; filename="vivid-${id}.mp4"` } : {});
   }
 
-  async function route(req: http.IncomingMessage, res: http.ServerResponse, method: string, path: string): Promise<void> {
+  async function route(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    method: string,
+    path: string,
+    query: string,
+  ): Promise<void> {
     if (method === "OPTIONS") {
       res.writeHead(204).end();
       return;
@@ -167,21 +175,28 @@ export function createServer(opts: ServerOptions = {}): http.Server {
       return generate(req, res);
     }
     if (jobMatch) {
-      return jobMatch[2] ? video(jobMatch[1], res) : status(jobMatch[1], res);
+      if (!jobMatch[2]) {
+        return status(jobMatch[1], res);
+      }
+      return video(jobMatch[1], res, new URLSearchParams(query).get("download") === "1");
     }
   }
 
   return http.createServer((req, res) => {
     const started = performance.now();
     const method = req.method ?? "GET";
-    const path = (req.url ?? "/").split("?")[0];
+    // Routing and the log line use the path alone; the query goes along for the routes that read it.
+    const url = req.url ?? "/";
+    const queryAt = url.indexOf("?");
+    const path = queryAt === -1 ? url : url.slice(0, queryAt);
+    const query = queryAt === -1 ? "" : url.slice(queryAt + 1);
     for (const [name, value] of Object.entries(CORS_HEADERS)) {
       res.setHeader(name, value);
     }
     res.on("finish", () => {
       log(`${method} ${path} ${res.statusCode} ${Math.round(performance.now() - started)}ms`);
     });
-    route(req, res, method, path).catch(() => {
+    route(req, res, method, path, query).catch(() => {
       // Nothing from the failure goes to the client or the log: it may carry request data.
       if (res.headersSent || res.destroyed) {
         res.destroy();
@@ -226,9 +241,15 @@ async function readBody(req: http.IncomingMessage): Promise<string | undefined> 
   return size > MAX_BODY_BYTES ? undefined : Buffer.concat(chunks).toString("utf8");
 }
 
-function send(res: http.ServerResponse, status: number, contentType: string, body: string | Uint8Array): void {
+function send(
+  res: http.ServerResponse,
+  status: number,
+  contentType: string,
+  body: string | Uint8Array,
+  extraHeaders: Record<string, string> = {},
+): void {
   const bytes = typeof body === "string" ? Buffer.from(body, "utf8") : body;
-  res.writeHead(status, { "Content-Type": contentType, "Content-Length": bytes.byteLength });
+  res.writeHead(status, { "Content-Type": contentType, "Content-Length": bytes.byteLength, ...extraHeaders });
   res.end(bytes);
 }
 

@@ -1,27 +1,66 @@
 /**
  * Picking the text to turn into a video from the page the user is reading.
  *
- * `pickText` is the pure rule (tested). `grabPageText` is the function the popup injects into
- * the active tab: `chrome.scripting` serializes it, so it cannot reference anything outside
- * its own body and repeats the rule inline. The tests re-evaluate its source in isolation and
- * hold it to `pickText`.
+ * `pickText` and `pickContainer` are the pure rules (tested). `grabPageText` is the function
+ * the popup injects into the active tab: `chrome.scripting` serializes it, so it cannot
+ * reference anything outside its own body and repeats both rules inline. The tests
+ * re-evaluate its source in isolation and hold it to the pure rules.
  */
 
 /** Longest text handed to the prompt box. */
 export const MAX_CHARS = 2000;
 
+/** Containers with less text than this are never the content. */
+export const MIN_CONTAINER_CHARS = 200;
+
 /**
- * The user's selection if there is one, else the article text, else the whole body.
- * Whitespace runs collapse to a single space; the result is cut at 2000 characters.
+ * The user's selection if there is one, else the article text, else the best text container,
+ * else the whole body. Whitespace runs collapse to a single space; the result is cut at 2000
+ * characters.
  */
-export function pickText(selection, articleText, bodyText) {
-  for (const candidate of [selection, articleText, bodyText]) {
+export function pickText(selection, articleText, containerText, bodyText) {
+  for (const candidate of [selection, articleText, containerText, bodyText]) {
     const clean = typeof candidate === "string" ? candidate.replace(/\s+/g, " ").trim() : "";
     if (clean !== "") {
       return truncate(clean);
     }
   }
   return "";
+}
+
+/**
+ * The text of the container that looks most like the content, for pages without `<article>`.
+ * `candidates` is `{ text, linkText }[]`: an element's text and the combined text of the links
+ * inside it.
+ *
+ * Candidates under 200 characters are ignored. The rest score `text.length − 10 × linkText.length`,
+ * so navigation (mostly links) sinks and prose floats; only a score above 0 counts. Among the
+ * candidates within 20% of the best score the one with the least text wins: a wrapper scores
+ * about the same as the content it wraps, and the smaller of the two carries the least junk.
+ * Returns `""` when nothing qualifies.
+ */
+export function pickContainer(candidates) {
+  const scored = [];
+  let best = 0;
+  for (const candidate of candidates) {
+    const text = typeof candidate?.text === "string" ? candidate.text : "";
+    const linkText = typeof candidate?.linkText === "string" ? candidate.linkText : "";
+    if (text.length < MIN_CONTAINER_CHARS) {
+      continue;
+    }
+    const score = text.length - 10 * linkText.length;
+    if (score > 0) {
+      scored.push({ text, score });
+      best = Math.max(best, score);
+    }
+  }
+  let picked = "";
+  for (const { text, score } of scored) {
+    if (score >= best * 0.8 && (picked === "" || text.length < picked.length)) {
+      picked = text;
+    }
+  }
+  return picked;
 }
 
 function truncate(clean) {
@@ -39,18 +78,56 @@ function truncate(clean) {
  */
 export function grabPageText() {
   const limit = 2000;
-  const selected = window.getSelection ? window.getSelection() : null;
-  let article = "";
-  // The longest <article> wins: listing pages and comment threads use the tag too.
-  for (const element of document.querySelectorAll("article")) {
-    const content = element.innerText || element.textContent || "";
-    if (content.length > article.length) {
-      article = content;
-    }
-  }
-  const body = document.body ? document.body.innerText || document.body.textContent || "" : "";
-  for (const candidate of [selected ? String(selected) : "", article, body]) {
-    const clean = candidate.replace(/\s+/g, " ").trim();
+  const minContainer = 200;
+  const textOf = (element) => element.innerText || element.textContent || "";
+  // In priority order. Each source is only read when the ones before it came up empty.
+  const sources = [
+    () => {
+      const selected = window.getSelection ? window.getSelection() : null;
+      return selected ? String(selected) : "";
+    },
+    () => {
+      // The longest <article> wins: listing pages and comment threads use the tag too.
+      let article = "";
+      for (const element of document.querySelectorAll("article")) {
+        const content = textOf(element);
+        if (content.length > article.length) {
+          article = content;
+        }
+      }
+      return article;
+    },
+    () => {
+      // `pickContainer`, inline: div-based pages keep their content in an unmarked container.
+      const scored = [];
+      let best = 0;
+      for (const element of document.querySelectorAll("div, section, main, td")) {
+        const text = textOf(element);
+        if (text.length < minContainer) {
+          continue;
+        }
+        let linkChars = 0;
+        for (const link of element.querySelectorAll("a")) {
+          linkChars += textOf(link).length;
+        }
+        const score = text.length - 10 * linkChars;
+        if (score > 0) {
+          scored.push({ text, score });
+          best = Math.max(best, score);
+        }
+      }
+      let picked = "";
+      for (const { text, score } of scored) {
+        if (score >= best * 0.8 && (picked === "" || text.length < picked.length)) {
+          picked = text;
+        }
+      }
+      return picked;
+    },
+    () => (document.body ? textOf(document.body) : ""),
+  ];
+  for (const source of sources) {
+    const clean = source().replace(/\s+/g, " ").trim();
     if (clean === "") {
       continue;
     }

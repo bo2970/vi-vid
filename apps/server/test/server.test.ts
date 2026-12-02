@@ -131,6 +131,54 @@ test("generate → poll → succeeded → /video returns the exact bytes", async
   assert.deepEqual(keys, [KEY, KEY, KEY, KEY]);
 });
 
+test("/video?download=1 → same bytes as an attachment; the plain route stays inline", async (t) => {
+  const mock = new MockProvider({ pollsToSucceed: 1 });
+  const { call, logs } = await start(t, { providers: { fal: mockFactory(mock) } });
+  const { id } = (await call("POST", "/generate", generateBody())).json;
+  assert.equal((await call("GET", `/jobs/${id}`)).json.status, "succeeded");
+
+  const inline = await call("GET", `/jobs/${id}/video`);
+  assert.equal(inline.status, 200);
+  assert.equal(inline.headers.has("content-disposition"), false);
+
+  const download = await call("GET", `/jobs/${id}/video?download=1`);
+  assert.equal(download.status, 200);
+  assert.equal(download.headers.get("content-disposition"), `attachment; filename="vivid-${id}.mp4"`);
+  assert.equal(download.headers.get("content-type"), "video/mp4");
+  assert.equal(download.headers.get("content-length"), inline.headers.get("content-length"));
+  assert.equal(download.text, inline.text);
+  assert.equal(download.text, "MOCKVIDEO:mock-1");
+
+  // Only `download=1` asks for an attachment.
+  for (const query of ["?", "?download=0", "?download", "?other=1"]) {
+    const res = await call("GET", `/jobs/${id}/video${query}`);
+    assert.equal(res.status, 200, query);
+    assert.equal(res.headers.has("content-disposition"), false, query);
+    assert.equal(res.text, inline.text, query);
+  }
+  assert.equal(
+    (await call("GET", `/jobs/${id}/video?x=1&download=1`)).headers.get("content-disposition"),
+    `attachment; filename="vivid-${id}.mp4"`,
+  );
+
+  // The query changes neither the other answers of the route nor the log line.
+  assert.equal((await call("GET", "/jobs/nope/video?download=1")).status, 404);
+  assert.equal((await call("GET", `/jobs/${id}?download=1`)).headers.has("content-disposition"), false);
+  assert.ok(logs.some((line) => line.startsWith(`GET /jobs/${id}/video 200 `)));
+  for (const line of logs) {
+    assert.equal(line.includes("?"), false, line);
+  }
+});
+
+test("/video?download=1 before success → 409, with no attachment header", async (t) => {
+  const { call } = await start(t, { providers: { fal: mockFactory(new MockProvider({ pollsToSucceed: 2 })) } });
+  const { id } = (await call("POST", "/generate", generateBody())).json;
+  const res = await call("GET", `/jobs/${id}/video?download=1`);
+  assert.equal(res.status, 409);
+  assert.deepEqual(res.json, { error: "not ready" });
+  assert.equal(res.headers.has("content-disposition"), false);
+});
+
 test("a terminal job is polled again, so a late cost is picked up", async (t) => {
   let polls = 0;
   const stub = stubProvider({
@@ -421,6 +469,10 @@ test("GET / serves the self-contained test page", async (t) => {
   ]) {
     assert.ok(res.text.includes(model), model);
   }
+  // The 下載 link next to the video asks the server for an attachment.
+  assert.ok(res.text.includes('"/video"'));
+  assert.ok(res.text.includes('link.href = src + "?download=1"'));
+  assert.ok(res.text.includes("下載"));
   // No external assets, and nothing that would persist the key.
   assert.doesNotMatch(res.text, /https?:\/\//);
   assert.doesNotMatch(res.text, /localStorage|sessionStorage|document\.cookie|indexedDB/);

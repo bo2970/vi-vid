@@ -34,6 +34,8 @@ The local generation API. Zero dependencies; TypeScript runs directly on Node.
 
 - `POST /generate` `{provider, apiKey, request}` → a job; `GET /jobs/{id}` → its status (and
   `costUsd` once the provider settles it); `GET /jobs/{id}/video` → the clip; `GET /health`.
+- `GET /jobs/{id}/video?download=1` → the same clip as a download
+  (`Content-Disposition: attachment; filename="vivid-{id}.mp4"`).
 - `GET /` is a test page: pick a provider, paste a key, type a prompt, watch the clip.
 - Keys are BYOK: sent with each request, kept in memory only, never logged or persisted.
 
@@ -48,7 +50,9 @@ clip in the popup.
    the `apps/extension` folder.
 3. Click the ViVid toolbar button. "檢查連線" checks that the server is reachable.
 4. Choose a provider, paste its API key, then "抓取頁面文字" (the selection if there is one,
-   else the article, else the page body — cut at 2000 characters) or type a prompt. Generate.
+   else the article, else the best text container, else the page body — cut at 2000
+   characters) or type a prompt. Generate.
+5. "下載影片" under the finished clip saves it directly as `vivid-{id}.mp4`.
 
 The server URL and the API key are kept in `chrome.storage.local` on this browser; the key is
 sent only to the server URL you set. The extension may talk to `http://127.0.0.1` and

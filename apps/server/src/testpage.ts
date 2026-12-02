@@ -19,6 +19,7 @@ export const TEST_PAGE = `<!doctype html>
   #status { margin-top: 1rem; white-space: pre-wrap; }
   #status.error { color: #b00020; }
   video { display: block; margin-top: 1rem; max-width: 100%; }
+  #result a { display: inline-block; margin-top: 0.5rem; }
 </style>
 </head>
 <body>
@@ -110,10 +111,16 @@ export const TEST_PAGE = `<!doctype html>
   }
 
   function showVideo(id) {
+    var src = "/jobs/" + encodeURIComponent(id) + "/video";
     var video = document.createElement("video");
     video.controls = true;
-    video.src = "/jobs/" + encodeURIComponent(id) + "/video";
+    video.src = src;
+    // The server answers ?download=1 with Content-Disposition: attachment, so this saves the clip.
+    var link = document.createElement("a");
+    link.href = src + "?download=1";
+    link.textContent = "下載";
     $("result").appendChild(video);
+    $("result").appendChild(link);
   }
 
   async function generate() {

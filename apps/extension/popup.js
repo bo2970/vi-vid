@@ -113,10 +113,11 @@ function showVideo(base, id) {
   const video = document.createElement("video");
   video.controls = true;
   video.src = url;
-  // The server is another origin, so the browser may open the clip instead of saving it;
-  // a new tab keeps the popup (and the player) alive either way.
+  // The server is another origin, so Chrome ignores the `download` attribute; `?download=1`
+  // makes the server answer with Content-Disposition: attachment, which saves the clip
+  // directly. The new tab keeps the popup (and the player) alive while it does.
   const link = document.createElement("a");
-  link.href = url;
+  link.href = url + "?download=1";
   link.download = `vivid-${id}.mp4`;
   link.target = "_blank";
   link.rel = "noopener";
