@@ -26,6 +26,8 @@ export interface VideoRequest {
   /** Ask for native audio when the model supports it. */
   generateAudio?: boolean;
   seed?: number;
+  /** Provider-specific escape hatch, merged into the provider's input last (wins over mapped fields). */
+  providerOptions?: Record<string, unknown>;
 }
 
 /** A handle to one generation job. `poll()` returns the updated handle; treat jobs as values. */
