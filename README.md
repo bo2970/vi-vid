@@ -83,7 +83,8 @@ ffmpeg skip themselves when it is missing.
 ## `apps/extension`
 
 A minimal Chrome MV3 extension (plain `.js`, no build step): open the popup on any page, paste
-your own provider API key, grab the page's text (or type a prompt), generate, and watch the
+your own provider API key, grab the page's text into 本文 (or paste it), optionally add
+characteristics in 補充說明 (they are appended; 本文 stays primary), generate, and watch the
 clip in the popup.
 
 1. Start the server (above).
@@ -92,7 +93,8 @@ clip in the popup.
 3. Click the ViVid toolbar button. "檢查連線" checks that the server is reachable.
 4. Choose a provider, paste its API key, then "抓取頁面文字" (the selection if there is one,
    else the article, else the best text container, else the page body — cut at 2000
-   characters) or type a prompt. Generate.
+   characters) into 本文, or paste the text there; 補充說明 appends optional characteristics.
+   Generate.
 5. "下載影片" under the finished clip saves it directly as `vivid-{id}.mp4`.
 
 **整章模式** (below the single clip) turns a whole chapter into one video:

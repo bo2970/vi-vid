@@ -7,6 +7,7 @@ import {
   MODELS,
   batchVideoUrl,
   buildGenerateBody,
+  composePrompt,
   createBatch,
   estimateCost,
   generate,
@@ -127,7 +128,7 @@ async function grab() {
   button.disabled = true;
   try {
     const grabbed = await grabFromTab(SINGLE_GRAB_CHARS);
-    $("prompt").value = grabbed;
+    $("mainText").value = grabbed;
     show($("status"), `已抓取 ${grabbed.length} 字`);
   } catch (err) {
     show($("status"), `抓取失敗：${message(err)}`, true);
@@ -165,7 +166,7 @@ async function run() {
   const base = serverUrl();
   const body = buildGenerateBody($("provider").value, $("apiKey").value, {
     model: $("model").value,
-    prompt: $("prompt").value,
+    prompt: composePrompt($("mainText").value, $("notes").value),
     duration: $("duration").value,
     resolution: $("resolution").value,
   });

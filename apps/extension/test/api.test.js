@@ -5,6 +5,7 @@ import {
   MODELS,
   batchVideoUrl,
   buildGenerateBody,
+  composePrompt,
   createBatch,
   estimateCost,
   generate,
@@ -20,6 +21,14 @@ import {
 const BASE = "http://127.0.0.1:8787";
 const KEY = "sk-test-not-a-real-key";
 const FIELDS = { model: "pika/pika-h3-flex/text-to-video", prompt: "a cat walks in", duration: "3", resolution: "480p" };
+
+test("composePrompt: 本文 stays primary, 補充說明 is appended, either may be empty", () => {
+  assert.equal(composePrompt("本文文字", "風格：水墨"), "本文文字\n\n【補充說明】風格：水墨");
+  assert.equal(composePrompt("本文文字", "  "), "本文文字");
+  assert.equal(composePrompt("", "風格：水墨"), "【補充說明】風格：水墨");
+  assert.equal(composePrompt("", ""), "");
+  assert.equal(composePrompt(undefined, undefined), "");
+});
 
 /** A canned server answer, shaped like the part of `Response` the client reads. */
 function reply(status, body) {
@@ -85,7 +94,7 @@ test("buildGenerateBody rejects a missing key, model or prompt", () => {
   assert.throws(() => buildGenerateBody("pika", "   ", FIELDS), /API key is required/);
   assert.throws(() => buildGenerateBody("pika", undefined, FIELDS), /API key is required/);
   assert.throws(() => buildGenerateBody("pika", KEY, { ...FIELDS, model: " " }), /model is required/);
-  assert.throws(() => buildGenerateBody("pika", KEY, { ...FIELDS, prompt: "\n\t" }), /prompt is required/);
+  assert.throws(() => buildGenerateBody("pika", KEY, { ...FIELDS, prompt: "\n\t" }), /請輸入本文或補充說明/);
   assert.throws(() => buildGenerateBody("pika", KEY, undefined), /model is required/);
 });
 

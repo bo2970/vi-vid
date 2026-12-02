@@ -26,6 +26,23 @@ const DEFAULT_INTERVAL_MS = 3000;
 const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
 
 /**
+ * The single clip's prompt: 本文 (the main text) stays primary; 補充說明 (optional) only adds
+ * characteristics, appended as one block. Either may be empty; both empty gives `""`.
+ */
+export function composePrompt(mainText, notes) {
+  const parts = [];
+  const main = text(mainText).trim();
+  const extra = text(notes).trim();
+  if (main !== "") {
+    parts.push(main);
+  }
+  if (extra !== "") {
+    parts.push(`【補充說明】${extra}`);
+  }
+  return parts.join("\n\n");
+}
+
+/**
  * Map the popup's form fields onto the body of `POST /generate`, validating as it goes.
  * `fields` is `{ model, prompt, duration, resolution }` (strings as typed, or a number for
  * the duration). An empty duration or resolution is left out so the provider's default applies.
@@ -46,7 +63,7 @@ export function buildGenerateBody(provider, apiKey, fields) {
   }
   const prompt = text(input.prompt).trim();
   if (prompt === "") {
-    throw new Error("prompt is required");
+    throw new Error("請輸入本文或補充說明");
   }
 
   const request = { model, prompt };

@@ -10,6 +10,7 @@
   label { display: block; margin-top: 10px; }
   input, select, textarea { display: block; width: 100%; box-sizing: border-box; font: inherit; padding: 4px; }
   textarea { min-height: 96px; resize: vertical; }
+  #notes { min-height: 48px; }
   button { font: inherit; padding: 4px 10px; }
   .row { display: flex; gap: 6px; align-items: center; margin-top: 4px; }
   .row input { flex: 1; }
@@ -74,11 +75,14 @@
     </label>
   </div>
 
-  <label for="prompt">Prompt</label>
-  <textarea id="prompt"></textarea>
+  <label for="mainText">本文</label>
+  <textarea id="mainText"></textarea>
   <div class="row">
     <button id="grab" type="button">抓取頁面文字</button>
   </div>
+  <label for="notes">補充說明</label>
+  <textarea id="notes"></textarea>
+  <div class="note">可選：加上特性（風格、角色特徵、重點…）— 生成以本文為主。</div>
 
   <button id="generate" type="submit">Generate</button>
 </form>
