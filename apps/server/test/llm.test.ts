@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import http from "node:http";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
 import type { TestContext } from "node:test";
@@ -200,6 +201,31 @@ test("an HTTP error → error with the status and the upstream message only", as
     assert.ok(err.message.endsWith("x[redacted])"));
     return true;
   });
+});
+
+test("a redirect is not followed → error", async (t) => {
+  // A real loopback server and the real fetch: the redirect target must never be requested.
+  const hits: string[] = [];
+  const upstream = http.createServer((req, res) => {
+    hits.push(`${req.method} ${req.url}`);
+    req.resume();
+    if (req.url === "/v1/chat/completions") {
+      res.writeHead(303, { Location: "/internal/admin" }).end();
+    } else {
+      res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ choices: [] }));
+    }
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    upstream.closeAllConnections();
+    upstream.close();
+  });
+  const baseUrl = `http://127.0.0.1:${(upstream.address() as AddressInfo).port}/v1`;
+
+  await assert.rejects(splitScenes(TEXT, { ...LLM, baseUrl }), {
+    message: "LLM request failed: HTTP 303 (redirects are not followed — check the base URL)",
+  });
+  assert.deepEqual(hits, ["POST /v1/chat/completions"]);
 });
 
 test("a transport failure → error", async () => {

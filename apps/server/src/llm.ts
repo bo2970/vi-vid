@@ -91,6 +91,9 @@ export async function splitScenes(
           { role: "user", content: splitUserMessage(text, options.targetScenes) },
         ],
       }),
+      // The caller picks the URL, so the request goes there and nowhere else: a redirect
+      // could point it (as a GET, even) at any address this machine can reach.
+      redirect: "manual",
       signal: controller.signal,
     });
     status = res.status;
@@ -110,6 +113,9 @@ export async function splitScenes(
     parsed = JSON.parse(body);
   } catch {
     parsed = undefined;
+  }
+  if (status >= 300 && status <= 399) {
+    throw new Error(`LLM request failed: HTTP ${status} (redirects are not followed — check the base URL)`);
   }
   if (status < 200 || status > 299) {
     // Only the upstream's own error message is passed on, never the raw body — and with the
