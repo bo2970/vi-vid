@@ -6,6 +6,7 @@
 <style>
   body { font: 13px/1.4 system-ui, sans-serif; width: 360px; margin: 0; padding: 12px; }
   h1 { font-size: 16px; margin: 0 0 4px; }
+  h2 { font-size: 14px; margin: 18px 0 4px; padding-top: 12px; border-top: 1px solid #ddd; }
   label { display: block; margin-top: 10px; }
   input, select, textarea { display: block; width: 100%; box-sizing: border-box; font: inherit; padding: 4px; }
   textarea { min-height: 96px; resize: vertical; }
@@ -20,7 +21,18 @@
   #healthResult, #status, #cost { margin-top: 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
   .error { color: #b00020; }
   video { display: block; margin-top: 10px; width: 100%; }
-  #result a { display: inline-block; margin-top: 6px; }
+  #result a, #chapterResult a { display: inline-block; margin-top: 6px; }
+  details { margin-top: 8px; }
+  summary { cursor: pointer; }
+  #startBatch { margin-top: 12px; width: 100%; padding: 6px; }
+  #planHeader { margin-top: 12px; font-weight: 600; }
+  #chapterStatus { margin-top: 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .scene { margin-top: 10px; padding-top: 8px; border-top: 1px dashed #ddd; }
+  .scene-head { display: flex; gap: 6px; align-items: baseline; justify-content: space-between; }
+  .scene-title { font-weight: 600; overflow-wrap: anywhere; }
+  .scene textarea { min-height: 64px; margin-top: 4px; }
+  .scene-status { margin-top: 2px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .scene-status a { margin-left: 6px; }
 </style>
 </head>
 <body>
@@ -73,6 +85,41 @@
 <div id="status"></div>
 <div id="cost"></div>
 <div id="result"></div>
+
+<h2>整章模式</h2>
+<div class="note">把整章文字拆成分鏡，每段各生成一支短片，再合併成一支影片。影片的 provider、API key、model、秒數與解析度沿用上方的設定。</div>
+<details id="llmSettings">
+  <summary>LLM 設定</summary>
+  <label for="llmBaseUrl">Base URL</label>
+  <input id="llmBaseUrl" type="url" autocomplete="off" spellcheck="false" value="https://openrouter.ai/api/v1">
+  <label for="llmModel">Model</label>
+  <input id="llmModel" type="text" autocomplete="off" spellcheck="false" value="deepseek/deepseek-chat">
+  <label for="llmApiKey">API key</label>
+  <input id="llmApiKey" type="password" autocomplete="off" spellcheck="false">
+  <div class="note">存在本機瀏覽器，只會送到你設定的 server，用來產生分鏡</div>
+  <label for="llmMature">18+ 段落處理</label>
+  <select id="llmMature">
+    <option value="adapt" selected>含蓄改編</option>
+    <option value="off">忠實呈現</option>
+  </select>
+  <div class="note">忠實呈現：需自備無審查模型，主流影片供應商會擋</div>
+</details>
+
+<label for="fullText">全章文字</label>
+<textarea id="fullText"></textarea>
+<div class="row">
+  <button id="grabFull" type="button">抓取全章</button>
+</div>
+<div id="fullCount" class="note">0 字</div>
+<div class="row">
+  <button id="split" type="button">產生分鏡</button>
+</div>
+
+<div id="planHeader"></div>
+<div id="plan"></div>
+<button id="startBatch" type="button" hidden>開始生成</button>
+<div id="chapterStatus"></div>
+<div id="chapterResult"></div>
 <script type="module" src="popup.js"></script>
 </body>
 </html>

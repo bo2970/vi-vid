@@ -150,6 +150,101 @@ export async function health(baseUrl, fetchImpl = fetch) {
   return call(fetchImpl, `${serverBase(baseUrl)}/health`);
 }
 
+const JSON_POST = { "Content-Type": "application/json", Accept: "application/json" };
+
+/**
+ * `POST {baseUrl}/split` with `{ text, llm: { apiKey, baseUrl, model }, mature? }`: one call to
+ * the user's own text LLM. Resolves to the scene plan, `{ style, scenes: [{ title, prompt }] }`.
+ */
+export async function splitText(baseUrl, body, fetchImpl = fetch) {
+  const plan = await call(fetchImpl, `${serverBase(baseUrl)}/split`, {
+    method: "POST",
+    headers: JSON_POST,
+    body: JSON.stringify(body),
+  });
+  if (!Array.isArray(plan.scenes)) {
+    throw new Error("server did not return a scene plan");
+  }
+  return plan;
+}
+
+/**
+ * `POST {baseUrl}/batches` with `{ provider, apiKey, model?, scenes: [{ prompt, durationSec?,
+ * resolution? }] }`. Resolves to the new batch, `{ id, scenes: [{ id, status, error? }] }` —
+ * the scenes in the order they were sent.
+ */
+export async function createBatch(baseUrl, body, fetchImpl = fetch) {
+  const batch = await call(fetchImpl, `${serverBase(baseUrl)}/batches`, {
+    method: "POST",
+    headers: JSON_POST,
+    body: JSON.stringify(body),
+  });
+  if (typeof batch.id !== "string" || batch.id === "" || !Array.isArray(batch.scenes)) {
+    throw new Error("server did not return a batch");
+  }
+  return batch;
+}
+
+/**
+ * `GET {baseUrl}/batches/{id}`. Resolves to `{ id, status, scenes: [{ id, status, videoUrl?,
+ * error?, costUsd? }], stitched }`; the server polls the unfinished scenes on the way.
+ */
+export async function getBatch(baseUrl, id, fetchImpl = fetch) {
+  return call(fetchImpl, batchUrl(baseUrl, id));
+}
+
+/**
+ * `POST {baseUrl}/batches/{id}/stitch`. Resolves to `{ ok, scenes, bytes }`; rejects with the
+ * server's message while a scene is still generating, when none succeeded, or without ffmpeg.
+ */
+export async function stitchBatch(baseUrl, id, fetchImpl = fetch) {
+  return call(fetchImpl, `${batchUrl(baseUrl, id)}/stitch`, { method: "POST", headers: { Accept: "application/json" } });
+}
+
+/**
+ * `POST {baseUrl}/batches/{id}/scenes/{sceneId}` with `{ prompt? }`: generate that scene again.
+ * Resolves to the scene, `{ id, status, error? }`. The server drops the stitched video.
+ */
+export async function regenerateScene(baseUrl, id, sceneId, body, fetchImpl = fetch) {
+  return call(fetchImpl, `${batchUrl(baseUrl, id)}/scenes/${encodeURIComponent(sceneId)}`, {
+    method: "POST",
+    headers: JSON_POST,
+    body: JSON.stringify(body ?? {}),
+  });
+}
+
+/** Where the stitched video of batch `id` is served; with `download`, as a save-as answer. */
+export function batchVideoUrl(baseUrl, id, download = false) {
+  return `${batchUrl(baseUrl, id)}/video${download ? "?download=1" : ""}`;
+}
+
+/** Pika's list price per second of video, in USD: 480p, and everything above it. */
+const PIKA_USD_PER_SECOND = { "480p": 0.01, other: 0.02 };
+
+/**
+ * A rough price in USD for generating `scenes` (the plan's scene list; only its length
+ * counts) at `durationSec` seconds each. pika: $0.01 per second at 480p, $0.02 at any other
+ * resolution. Returns `undefined` when there is nothing to go by: fal's price depends on the
+ * model, and an empty or malformed duration leaves the length to the provider.
+ */
+export function estimateCost(scenes, provider, durationSec, resolution) {
+  if (provider !== "pika" || !Array.isArray(scenes)) {
+    return undefined;
+  }
+  const duration = text(durationSec).trim();
+  const seconds = duration === "" ? Number.NaN : Number(duration);
+  if (!Number.isFinite(seconds) || seconds <= 0) {
+    return undefined;
+  }
+  const rate = text(resolution).trim() === "480p" ? PIKA_USD_PER_SECOND["480p"] : PIKA_USD_PER_SECOND.other;
+  // Whole hundredths of a cent: 0.01 × 3 × 7 is 0.21, not 0.21000000000000002.
+  return Math.round(rate * seconds * scenes.length * 10_000) / 10_000;
+}
+
+function batchUrl(baseUrl, id) {
+  return `${serverBase(baseUrl)}/batches/${encodeURIComponent(id)}`;
+}
+
 /** Validate a server URL (http/https only) and strip trailing slashes. */
 function serverBase(baseUrl) {
   const trimmed = text(baseUrl).trim().replace(/\/+$/, "");

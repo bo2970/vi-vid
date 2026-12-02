@@ -29,6 +29,28 @@ test("pickText truncates at 2000 characters", () => {
   assert.equal(pickText("x".repeat(1999) + "😀", "", "", ""), "x".repeat(1999));
 });
 
+test("pickText cuts at the limit argument; 2000 is only the default", () => {
+  const long = "字".repeat(60_000);
+  assert.equal(pickText(long, "", "", "").length, 2000);
+  assert.equal(pickText(long, "", "", "", undefined).length, 2000);
+  assert.equal(pickText(long, "", "", "", MAX_CHARS).length, 2000);
+  assert.equal(pickText(long, "", "", "", 50_000), "字".repeat(50_000));
+  assert.equal(pickText("", long, "", "", 50_000).length, 50_000);
+  assert.equal(pickText("", "", long, "", 50_000).length, 50_000);
+  assert.equal(pickText("", "", "", long, 50_000).length, 50_000);
+  // Shorter than the limit: untouched. Exactly the limit: untouched.
+  assert.equal(pickText("x".repeat(2001), "", "", "", 50_000), "x".repeat(2001));
+  assert.equal(pickText("x".repeat(10), "", "", "", 10), "x".repeat(10));
+  assert.equal(pickText("x".repeat(11), "", "", "", 10), "x".repeat(10));
+  // The limit counts collapsed text, and still picks by priority before cutting.
+  assert.equal(pickText("  a \n\n b   c  ", "", "", "", 4), "a b ");
+  assert.equal(pickText("", "article text", "container", "body", 7), "article");
+  // The surrogate-pair rule follows the limit.
+  assert.equal(pickText("x".repeat(49_999) + "😀", "", "", "", 50_000), "x".repeat(49_999));
+  assert.equal(pickText("x".repeat(49_998) + "😀", "", "", "", 50_000), "x".repeat(49_998) + "😀");
+  assert.equal(pickText("ab😀", "", "", "", 3), "ab");
+});
+
 // A div-based novel page: ~90 characters of navigation links, then the chapter.
 const NAV = "首頁 書庫 排行榜 全本 玄幻 武俠 都市 歷史 科幻 書架 登入 註冊 ".repeat(2);
 const CHAPTER = "第一章 夜色很深。" + "他推開門，走進了雨裡。".repeat(120);
@@ -86,7 +108,7 @@ test("pickContainer: on a near-tie the smaller candidate wins", () => {
  * Run `grabPageText` the way chrome.scripting does — from its source text, outside this
  * module's scope — against a hand-made stand-in for the page. Proves it is self-contained.
  */
-function runInjected({ selection = "", articles = [], containers = [], body = "" }) {
+function runInjected({ selection = "", articles = [], containers = [], body = "" }, ...args) {
   const elements = {
     article: articles.map((innerText) => ({ innerText })),
     // A container is `{ text, links }`: its own text and the text of each <a> inside it.
@@ -102,7 +124,8 @@ function runInjected({ selection = "", articles = [], containers = [], body = ""
       body: { innerText: body },
     },
   };
-  const injected = new Function("window", "document", `return (${grabPageText.toString()})();`);
+  // `args` arrive the way `executeScript({ func, args })` delivers them: as JSON-serializable values.
+  const injected = new Function("window", "document", `return (${grabPageText.toString()})(...${JSON.stringify(args)});`);
   return injected(page.window, page.document);
 }
 
@@ -156,6 +179,45 @@ test("the injected grabPageText is self-contained and agrees with pickText", () 
   assert.equal(runInjected(cases[7]), "an article");
   assert.equal(runInjected(cases[8]), "the body");
   assert.equal(runInjected(cases[9]), "字".repeat(1000));
+});
+
+test("the injected grabPageText takes its limit as an argument and agrees with pickText", () => {
+  const novel = "第一章\n\n" + "他推開門，走進了雨裡。\n".repeat(6000); // ~72 000 characters
+  const pages = [
+    { selection: novel },
+    { articles: ["short", novel], body: "a body" },
+    { containers: [{ text: NAV + novel, links: NAV.trim().split(" ") }, { text: novel }], body: NAV + novel },
+    { body: novel },
+    { body: "x".repeat(49_999) + "😀" },
+    { selection: " picked \n text ", articles: [novel] },
+  ];
+  for (const page of pages) {
+    const longest = (page.articles ?? []).reduce((a, b) => (b.length > a.length ? b : a), "");
+    const candidates = (page.containers ?? []).map(({ text, links = [] }) => ({ text, linkText: links.join("") }));
+    const container = pickContainer(candidates);
+    for (const limit of [50_000, 2000, 300]) {
+      assert.equal(runInjected(page, limit), pickText(page.selection ?? "", longest, container, page.body ?? "", limit));
+    }
+    // No argument (and an explicit undefined): the 2000 default.
+    assert.equal(runInjected(page), pickText(page.selection ?? "", longest, container, page.body ?? ""));
+    assert.ok(runInjected(page).length <= 2000);
+  }
+  // Spot checks, so the comparison above cannot pass by both sides being wrong together.
+  const clean = novel.replace(/\s+/g, " ").trim();
+  assert.ok(clean.length > 50_000);
+  assert.equal(runInjected(pages[0], 50_000), clean.slice(0, 50_000));
+  assert.equal(runInjected(pages[3], 50_000).length, 50_000);
+  assert.equal(runInjected(pages[3], 100_000), clean);
+  assert.equal(runInjected(pages[3]).length, 2000);
+  assert.equal(runInjected(pages[4], 50_000), "x".repeat(49_999));
+  assert.equal(runInjected(pages[5], 50_000), "picked text");
+});
+
+test("the injected grabPageText source names nothing outside its own body", () => {
+  const source = grabPageText.toString();
+  assert.match(source, /^function grabPageText\(limit = 2000\) \{/);
+  // Its limit is the parameter: the module-level constants would not exist in the page.
+  assert.equal(/\bMAX_CHARS\b|\bMIN_CONTAINER_CHARS\b|\btruncate\(|\bpickText\(|\bpickContainer\(/.test(source), false);
 });
 
 test("the injected grabPageText reads a container's textContent when innerText is missing", () => {

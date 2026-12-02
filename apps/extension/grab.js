@@ -7,7 +7,7 @@
  * re-evaluate its source in isolation and hold it to the pure rules.
  */
 
-/** Longest text handed to the prompt box. */
+/** Longest text handed to the prompt box: the default `limit`. The full-text mode passes its own. */
 export const MAX_CHARS = 2000;
 
 /** Containers with less text than this are never the content. */
@@ -15,14 +15,14 @@ export const MIN_CONTAINER_CHARS = 200;
 
 /**
  * The user's selection if there is one, else the article text, else the best text container,
- * else the whole body. Whitespace runs collapse to a single space; the result is cut at 2000
- * characters.
+ * else the whole body. Whitespace runs collapse to a single space; the result is cut at `limit`
+ * characters (2000 unless the caller says otherwise).
  */
-export function pickText(selection, articleText, containerText, bodyText) {
+export function pickText(selection, articleText, containerText, bodyText, limit = 2000) {
   for (const candidate of [selection, articleText, containerText, bodyText]) {
     const clean = typeof candidate === "string" ? candidate.replace(/\s+/g, " ").trim() : "";
     if (clean !== "") {
-      return truncate(clean);
+      return truncate(clean, limit);
     }
   }
   return "";
@@ -63,21 +63,21 @@ export function pickContainer(candidates) {
   return picked;
 }
 
-function truncate(clean) {
-  if (clean.length <= MAX_CHARS) {
+function truncate(clean, limit) {
+  if (clean.length <= limit) {
     return clean;
   }
   // Do not cut a surrogate pair in half.
-  const code = clean.charCodeAt(MAX_CHARS - 1);
-  return clean.slice(0, code >= 0xd800 && code <= 0xdbff ? MAX_CHARS - 1 : MAX_CHARS);
+  const code = clean.charCodeAt(limit - 1);
+  return clean.slice(0, code >= 0xd800 && code <= 0xdbff ? limit - 1 : limit);
 }
 
 /**
- * Runs inside the page (via `chrome.scripting.executeScript({ func: grabPageText })`) and
- * returns the picked text. SELF-CONTAINED: no imports, no outer variables — keep it that way.
+ * Runs inside the page (via `chrome.scripting.executeScript({ func: grabPageText, args: [limit] })`)
+ * and returns the picked text, cut at `limit` characters. SELF-CONTAINED: no imports, no outer
+ * variables (the default limit is a literal for that reason) — keep it that way.
  */
-export function grabPageText() {
-  const limit = 2000;
+export function grabPageText(limit = 2000) {
   const minContainer = 200;
   // Every text read goes through here. `innerText` is "" when the page hides its content
   // (`visibility: hidden`), and the raw `textContent` fallback can carry `<style>` content:

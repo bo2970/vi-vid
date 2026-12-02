@@ -95,8 +95,39 @@ clip in the popup.
    characters) or type a prompt. Generate.
 5. "下載影片" under the finished clip saves it directly as `vivid-{id}.mp4`.
 
-The server URL and the API key are kept in `chrome.storage.local` on this browser; the key is
-sent only to the server URL you set. The extension may talk to `http://127.0.0.1` and
+**整章模式** (below the single clip) turns a whole chapter into one video:
+
+1. Open "LLM 設定" and fill in the text LLM that writes the scene plan — any OpenAI-compatible
+   chat API, with your own key. The defaults point at OpenRouter:
+
+       Base URL  https://openrouter.ai/api/v1
+       Model     deepseek/deepseek-chat
+       API key   (yours)
+
+   The popup sends these to the server as the `llm` object of `POST /split`
+   (`{ "apiKey": "...", "baseUrl": "https://openrouter.ai/api/v1", "model": "deepseek/deepseek-chat" }`);
+   the server makes the one LLM call and does not keep the key.
+   "18+ 段落處理" picks what the plan does with mature passages: "含蓄改編" (`mature: "adapt"`,
+   the default) implies or skips them; "忠實呈現" (`mature: "off"`) leaves that rule out — it
+   needs an uncensored model of your own, and mainstream video providers will still reject
+   such prompts.
+2. "抓取全章" grabs the page text (same rules as above, cut at 50 000 characters), or paste /
+   edit the text yourself. The line below it counts the characters (`/split` takes 100 000).
+3. "產生分鏡" asks the LLM for the scene plan. The header shows the scene count and, for pika,
+   a cost estimate (`$0.01 × seconds × scenes` at 480p, `$0.02` at other resolutions; fal's
+   price depends on the model). Edit any prompt, "刪除" the scenes you do not want.
+4. "開始生成" submits every scene as one batch, using the provider, API key, model, duration
+   and resolution of the single-clip fields above. The list shows each scene's status and cost.
+5. When every scene has finished, the clips that succeeded are stitched and the video appears
+   with its own "下載影片" (`vivid-batch-{id}.mp4`). "重生" on a finished scene generates it
+   again from its (edited) prompt and re-stitches.
+
+Stitching runs **ffmpeg** on the server's machine (`brew install ffmpeg`). Without it the
+popup shows the stitch error, and each scene's clip stays available through its "片段" link.
+Keep the popup open while a batch runs: it is the popup that polls and asks for the stitch.
+
+The server URL, the provider API key and the LLM settings (key included) are kept in
+`chrome.storage.local` on this browser; the keys are sent only to the server URL you set. The extension may talk to `http://127.0.0.1` and
 `http://localhost` out of the box — a server hosted anywhere else needs its origin added to
 `host_permissions` in `apps/extension/manifest.json` (then reload the extension).
 
