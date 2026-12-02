@@ -1,0 +1,187 @@
+/**
+ * Client for the local ViVid generation server (`apps/server`). Pure logic: no DOM, no
+ * `chrome.*`, no dependencies — the popup wires it up and the tests drive it with a fake fetch.
+ */
+
+/** Model suggestions per provider, same as the server's test page. The first one is the default. */
+export const MODELS = {
+  fal: ["fal-ai/kling-video/v3/pro/text-to-video", "minimax/h3-max/text-to-video"],
+  pika: [
+    "pika/pika-h3-flex/text-to-video",
+    "pika/pika-2.5/text-to-video",
+    "alibaba/wan3.0-video/text-to-video",
+    "kling/kling-3.0/text-to-video",
+  ],
+};
+
+export const DEFAULT_SERVER_URL = "http://127.0.0.1:8787";
+export const DEFAULT_PROVIDER = "pika";
+
+/** Consecutive failed polls that are tolerated; one more and `pollUntilDone` gives up. */
+export const MAX_POLL_ERRORS = 5;
+/** Extra polls after success, waiting for a late-settled cost. */
+export const MAX_COST_POLLS = 10;
+
+const DEFAULT_INTERVAL_MS = 3000;
+const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
+
+/**
+ * Map the popup's form fields onto the body of `POST /generate`, validating as it goes.
+ * `fields` is `{ model, prompt, duration, resolution }` (strings as typed, or a number for
+ * the duration). An empty duration or resolution is left out so the provider's default applies.
+ * Throws an `Error` with a user-facing message when something is missing or malformed.
+ */
+export function buildGenerateBody(provider, apiKey, fields) {
+  const input = fields ?? {};
+  if (typeof provider !== "string" || !Object.hasOwn(MODELS, provider)) {
+    throw new Error(`unknown provider (expected one of: ${Object.keys(MODELS).join(", ")})`);
+  }
+  const key = text(apiKey).trim();
+  if (key === "") {
+    throw new Error("API key is required");
+  }
+  const model = text(input.model).trim();
+  if (model === "") {
+    throw new Error("model is required");
+  }
+  const prompt = text(input.prompt).trim();
+  if (prompt === "") {
+    throw new Error("prompt is required");
+  }
+
+  const request = { model, prompt };
+  const duration = text(input.duration).trim();
+  if (duration !== "") {
+    const seconds = Number(duration);
+    if (!Number.isFinite(seconds) || seconds <= 0) {
+      throw new Error("duration must be a positive number of seconds");
+    }
+    request.durationSec = seconds;
+  }
+  const resolution = text(input.resolution).trim();
+  if (resolution !== "") {
+    request.resolution = resolution;
+  }
+  return { provider, apiKey: key, request };
+}
+
+/** `POST {baseUrl}/generate`. Resolves to the new job, `{ id, provider, status, ... }`. */
+export async function generate(baseUrl, body, fetchImpl = fetch) {
+  const job = await call(fetchImpl, `${serverBase(baseUrl)}/generate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (typeof job.id !== "string" || job.id === "") {
+    throw new Error("server did not return a job id");
+  }
+  return job;
+}
+
+/**
+ * Poll `GET {baseUrl}/jobs/{id}` every `intervalMs` (default 3 s) until the job is terminal,
+ * and resolve to the final job — `succeeded` or `failed`; a failed job is a result, not a throw.
+ *
+ * - `onUpdate(job)` is called with every job the server returns.
+ * - Up to 5 consecutive poll errors are tolerated; the next one rejects with that error.
+ * - Rejects when the job is still not terminal after `timeoutMs` (default 10 min).
+ * - After success the job is polled up to 10 more times while it has no `costUsd`: some
+ *   providers settle the cost a little after the clip is ready. Those extra polls never turn
+ *   a success into an error.
+ */
+export async function pollUntilDone(baseUrl, id, fetchImpl = fetch, options = {}) {
+  const intervalMs = options.intervalMs ?? DEFAULT_INTERVAL_MS;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const onUpdate = options.onUpdate;
+  const url = `${serverBase(baseUrl)}/jobs/${encodeURIComponent(id)}`;
+  const started = Date.now();
+  let errors = 0;
+  let costPolls = 0;
+  let succeeded;
+
+  for (;;) {
+    if (succeeded) {
+      if (typeof succeeded.costUsd === "number" || costPolls >= MAX_COST_POLLS) {
+        return succeeded;
+      }
+      costPolls += 1;
+    } else if (Date.now() - started >= timeoutMs) {
+      throw new Error(`timed out after ${Math.round(timeoutMs / 1000)}s waiting for the video`);
+    }
+    await sleep(intervalMs);
+
+    let job;
+    try {
+      job = await call(fetchImpl, url);
+    } catch (err) {
+      if (succeeded) {
+        continue;
+      }
+      errors += 1;
+      if (errors > MAX_POLL_ERRORS) {
+        throw err;
+      }
+      continue;
+    }
+    errors = 0;
+    if (onUpdate) {
+      onUpdate(job);
+    }
+    if (job.status === "failed") {
+      // A job that already succeeded keeps its result even if a later poll disagrees.
+      if (succeeded) {
+        return succeeded;
+      }
+      return job;
+    }
+    if (job.status === "succeeded") {
+      succeeded = job;
+    }
+  }
+}
+
+/** Where the finished clip of job `id` is served. */
+export function videoUrl(baseUrl, id) {
+  return `${serverBase(baseUrl)}/jobs/${encodeURIComponent(id)}/video`;
+}
+
+/** `GET {baseUrl}/health`. Resolves to `{ ok, providers }`. */
+export async function health(baseUrl, fetchImpl = fetch) {
+  return call(fetchImpl, `${serverBase(baseUrl)}/health`);
+}
+
+/** Validate a server URL (http/https only) and strip trailing slashes. */
+function serverBase(baseUrl) {
+  const trimmed = text(baseUrl).trim().replace(/\/+$/, "");
+  if (!/^https?:\/\/[^/\s]+/i.test(trimmed)) {
+    throw new Error("server URL must start with http:// or https://");
+  }
+  return trimmed;
+}
+
+/** Resolves to the JSON object; rejects with the server's `error` message on a non-2xx answer. */
+async function call(fetchImpl, url, init) {
+  const res = await fetchImpl(url, init);
+  let body;
+  try {
+    body = await res.json();
+  } catch {
+    body = undefined;
+  }
+  const object = body !== null && typeof body === "object" && !Array.isArray(body) ? body : undefined;
+  if (!res.ok) {
+    throw new Error(typeof object?.error === "string" && object.error !== "" ? object.error : `HTTP ${res.status}`);
+  }
+  if (!object) {
+    throw new Error("server returned something that is not a JSON object");
+  }
+  return object;
+}
+
+function text(value) {
+  return typeof value === "string" ? value : typeof value === "number" ? String(value) : "";
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}

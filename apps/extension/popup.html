@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>ViVid</title>
+<style>
+  body { font: 13px/1.4 system-ui, sans-serif; width: 360px; margin: 0; padding: 12px; }
+  h1 { font-size: 16px; margin: 0 0 4px; }
+  label { display: block; margin-top: 10px; }
+  input, select, textarea { display: block; width: 100%; box-sizing: border-box; font: inherit; padding: 4px; }
+  textarea { min-height: 96px; resize: vertical; }
+  button { font: inherit; padding: 4px 10px; }
+  .row { display: flex; gap: 6px; align-items: center; margin-top: 4px; }
+  .row input { flex: 1; }
+  .row button { white-space: nowrap; }
+  .pair { display: flex; gap: 8px; }
+  .pair label { flex: 1; }
+  .note { color: #666; font-size: 12px; margin-top: 2px; }
+  #generate { margin-top: 12px; width: 100%; padding: 6px; }
+  #healthResult, #status, #cost { margin-top: 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .error { color: #b00020; }
+  video { display: block; margin-top: 10px; width: 100%; }
+  #result a { display: inline-block; margin-top: 6px; }
+</style>
+</head>
+<body>
+<h1>ViVid</h1>
+<form id="form">
+  <label for="serverUrl">Server URL</label>
+  <div class="row">
+    <input id="serverUrl" type="url" autocomplete="off" spellcheck="false" value="http://127.0.0.1:8787">
+    <button id="checkHealth" type="button">檢查連線</button>
+  </div>
+  <div id="healthResult"></div>
+
+  <label>Provider
+    <select id="provider">
+      <option value="fal">fal</option>
+      <option value="pika" selected>pika</option>
+    </select>
+  </label>
+
+  <label for="apiKey">API key</label>
+  <input id="apiKey" type="password" autocomplete="off" spellcheck="false">
+  <div class="note">存在本機瀏覽器，只會送到你設定的 server</div>
+
+  <label>Model
+    <input id="model" type="text" list="models" autocomplete="off" spellcheck="false">
+  </label>
+  <datalist id="models"></datalist>
+
+  <div class="pair">
+    <label>Duration (seconds)
+      <input id="duration" type="number" min="1" step="1" value="3">
+    </label>
+    <label>Resolution
+      <select id="resolution">
+        <option value="480p" selected>480p</option>
+        <option value="720p">720p</option>
+        <option value="1080p">1080p</option>
+      </select>
+    </label>
+  </div>
+
+  <label for="prompt">Prompt</label>
+  <textarea id="prompt"></textarea>
+  <div class="row">
+    <button id="grab" type="button">抓取頁面文字</button>
+  </div>
+
+  <button id="generate" type="submit">Generate</button>
+</form>
+<div id="status"></div>
+<div id="cost"></div>
+<div id="result"></div>
+<script type="module" src="popup.js"></script>
+</body>
+</html>

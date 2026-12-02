@@ -26,9 +26,38 @@ The fal.ai adapter (`FalProvider`, queue API, key in `FAL_KEY`) exists; it does 
 The Pika adapter (`PikaProvider`, media jobs API, key in `PIKA_API_KEY`) exists — also an
 aggregator (Pika's own models plus third-party ones); it reports cost.
 
+## `apps/server`
+
+The local generation API. Zero dependencies; TypeScript runs directly on Node.
+
+    node apps/server/src/main.ts       # http://127.0.0.1:8787 (override with HOST / PORT)
+
+- `POST /generate` `{provider, apiKey, request}` → a job; `GET /jobs/{id}` → its status (and
+  `costUsd` once the provider settles it); `GET /jobs/{id}/video` → the clip; `GET /health`.
+- `GET /` is a test page: pick a provider, paste a key, type a prompt, watch the clip.
+- Keys are BYOK: sent with each request, kept in memory only, never logged or persisted.
+
+## `apps/extension`
+
+A minimal Chrome MV3 extension (plain `.js`, no build step): open the popup on any page, paste
+your own provider API key, grab the page's text (or type a prompt), generate, and watch the
+clip in the popup.
+
+1. Start the server (above).
+2. Open `chrome://extensions`, switch on **Developer mode**, click **Load unpacked** and pick
+   the `apps/extension` folder.
+3. Click the ViVid toolbar button. "檢查連線" checks that the server is reachable.
+4. Choose a provider, paste its API key, then "抓取頁面文字" (the selection if there is one,
+   else the article, else the page body — cut at 2000 characters) or type a prompt. Generate.
+
+The server URL and the API key are kept in `chrome.storage.local` on this browser; the key is
+sent only to the server URL you set. The extension may talk to `http://127.0.0.1` and
+`http://localhost` out of the box — a server hosted anywhere else needs its origin added to
+`host_permissions` in `apps/extension/manifest.json` (then reload the extension).
+
 ## Run
 
-    node --test packages/providers     # hermetic: no network, no keys
+    node --test packages/providers apps/server apps/extension     # hermetic: no network, no keys
 
 ## Ground rules
 

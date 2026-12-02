@@ -41,7 +41,7 @@ Repo: `github.com/bo2970/vi-vid` (private).
 
 ## Commands
 
-    node --test packages/providers     # all hermetic tests
+    node --test packages/providers apps/server apps/extension     # all hermetic tests
 
 ## Conventions
 
