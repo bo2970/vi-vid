@@ -19,7 +19,7 @@ interface Reply {
 }
 
 interface Harness {
-  call(method: string, path: string, body?: unknown): Promise<Reply>;
+  call(method: string, path: string, body?: unknown, headers?: Record<string, string>): Promise<Reply>;
   /** Every response seen so far (status line aside): headers and body, as text. */
   seen: string[];
   logs: string[];
@@ -37,10 +37,15 @@ async function start(t: TestContext, opts: ServerOptions = {}): Promise<Harness>
   });
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
-  async function call(method: string, path: string, body?: unknown): Promise<Reply> {
-    const init: RequestInit = { method };
+  async function call(
+    method: string,
+    path: string,
+    body?: unknown,
+    headers: Record<string, string> = {},
+  ): Promise<Reply> {
+    const init: RequestInit = { method, headers };
     if (body !== undefined) {
-      init.headers = { "Content-Type": "application/json" };
+      init.headers = { "Content-Type": "application/json", ...headers };
       init.body = typeof body === "string" ? body : JSON.stringify(body);
     }
     const res = await fetch(base + path, init);
@@ -379,9 +384,112 @@ test("OPTIONS preflight → 204, and every response carries the CORS headers", a
   ];
   for (const reply of replies) {
     assert.equal(reply.headers.get("access-control-allow-origin"), "*");
-    assert.equal(reply.headers.get("access-control-allow-methods"), "GET,POST,OPTIONS");
+    assert.equal(reply.headers.get("access-control-allow-methods"), "GET,POST,DELETE,OPTIONS");
     assert.equal(reply.headers.get("access-control-allow-headers"), "Content-Type");
   }
+});
+
+const CORS_HEADER_NAMES = ["access-control-allow-origin", "access-control-allow-methods", "access-control-allow-headers"];
+
+test("an allowed Origin (the extension, a loopback page) passes, with the CORS headers", async (t) => {
+  const mock = new MockProvider();
+  const { call } = await start(t, { providers: { fal: mockFactory(mock) } });
+  const allowed = [
+    "chrome-extension://abcdefghijklmnopabcdefghijklmnop",
+    "http://127.0.0.1:9999",
+    "http://127.0.0.1",
+    "http://localhost:5173",
+    "http://localhost",
+  ];
+  for (const origin of allowed) {
+    const res = await call("GET", "/health", undefined, { Origin: origin });
+    assert.equal(res.status, 200, origin);
+    assert.equal(res.headers.get("access-control-allow-origin"), "*", origin);
+    assert.equal(res.headers.get("access-control-allow-methods"), "GET,POST,DELETE,OPTIONS", origin);
+    assert.equal(res.headers.get("access-control-allow-headers"), "Content-Type", origin);
+
+    const created = await call("POST", "/generate", generateBody(), { Origin: origin });
+    assert.equal(created.status, 201, origin);
+  }
+});
+
+test("OPTIONS from an allowed Origin → 204 with the CORS headers, DELETE included", async (t) => {
+  const { call } = await start(t);
+  for (const origin of ["chrome-extension://abcdefghijklmnopabcdefghijklmnop", "http://127.0.0.1:9999"]) {
+    const preflight = await call("OPTIONS", "/batches/abc/scenes/def", undefined, {
+      Origin: origin,
+      "Access-Control-Request-Method": "DELETE",
+    });
+    assert.equal(preflight.status, 204, origin);
+    assert.equal(preflight.text, "");
+    assert.equal(preflight.headers.get("access-control-allow-origin"), "*");
+    assert.equal(preflight.headers.get("access-control-allow-methods"), "GET,POST,DELETE,OPTIONS");
+    assert.equal(preflight.headers.get("access-control-allow-headers"), "Content-Type");
+  }
+});
+
+test("any other Origin → 403 without CORS headers, before anything is routed", async (t) => {
+  const mock = new MockProvider();
+  let submits = 0;
+  const counting = stubProvider({
+    submit: (request) => {
+      submits += 1;
+      return mock.submit(request);
+    },
+  });
+  const { call, logs } = await start(t, { providers: { fal: mockFactory(counting) } });
+  const refused = [
+    "https://evil.example",
+    "http://evil.example",
+    "https://127.0.0.1:8787", // https is not the local server
+    "https://localhost",
+    "http://localhost.evil.example",
+    "http://127.0.0.1.evil.example",
+    "http://127.0.0.1@evil.example",
+    "http://evil.example/?http://127.0.0.1",
+    "http://[::1]:8787",
+    "moz-extension://abc",
+    "chrome-extension:evil",
+    "file://",
+    "null",
+    "",
+  ];
+  for (const origin of refused) {
+    const requests: [string, string, unknown?][] = [
+      ["GET", "/health"],
+      ["GET", "/"],
+      ["OPTIONS", "/generate"],
+      ["POST", "/generate", generateBody()],
+      ["GET", "/nowhere"],
+      ["DELETE", "/batches/abc/scenes/def"],
+    ];
+    for (const [method, path, body] of requests) {
+      const res = await call(method, path, body, { Origin: origin });
+      assert.equal(res.status, 403, `${method} ${path} from ${JSON.stringify(origin)}`);
+      assert.deepEqual(res.json, { error: "origin not allowed" });
+      for (const name of CORS_HEADER_NAMES) {
+        assert.equal(res.headers.has(name), false, `${name} from ${JSON.stringify(origin)}`);
+      }
+    }
+  }
+  assert.equal(submits, 0);
+  assert.ok(logs.some((line) => /^POST \/generate 403 \d+ms$/.test(line))); // refusals are logged like any request
+});
+
+test("a refused Origin still gets its 403 when the body is large", async (t) => {
+  const { call } = await start(t);
+  const res = await call("POST", "/generate", "x".repeat(1024 * 1024 + 1), { Origin: "https://evil.example" });
+  assert.equal(res.status, 403);
+  assert.deepEqual(res.json, { error: "origin not allowed" });
+});
+
+test("no Origin header (curl, same-origin GETs) → allowed", async (t) => {
+  const { call } = await start(t, { providers: { fal: mockFactory(new MockProvider()) } });
+  const health = await call("GET", "/health");
+  assert.equal(health.status, 200);
+  assert.equal(health.headers.get("access-control-allow-origin"), "*");
+  assert.equal((await call("POST", "/generate", generateBody())).status, 201);
+  assert.equal((await call("OPTIONS", "/generate")).status, 204);
 });
 
 test("unknown path → 404; wrong method on a known path → 405", async (t) => {

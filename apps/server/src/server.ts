@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { FalProvider, PikaProvider } from "../../../packages/providers/src/index.ts";
 import type { Job, VideoProvider, VideoRequest } from "../../../packages/providers/src/index.ts";
 import { splitScenes } from "./llm.ts";
-import type { ScenePlan } from "./llm.ts";
+import type { MatureMode, ScenePlan } from "./llm.ts";
 import { FfmpegMissingError, stitchClips } from "./stitch.ts";
 import type { FfmpegRunner } from "./stitch.ts";
 import { TEST_PAGE } from "./testpage.ts";
@@ -76,7 +76,7 @@ const MAX_COST_POLLS = 10;
 
 const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
+  "Access-Control-Allow-Methods": "GET,POST,DELETE,OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type",
 };
 
@@ -220,7 +220,7 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     if (!input) {
       return;
     }
-    const { text, targetScenes } = input;
+    const { text, targetScenes, mature } = input;
     if (!isNonEmptyString(text) || text.length > MAX_SPLIT_TEXT_CHARS) {
       return sendJson(res, 400, { error: `text must be a string of 1 to ${MAX_SPLIT_TEXT_CHARS} characters` });
     }
@@ -241,10 +241,14 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     if (targetScenes !== undefined && !(Number.isInteger(targetScenes) && (targetScenes as number) > 0)) {
       return sendJson(res, 400, { error: "targetScenes must be a positive integer" });
     }
+    if (mature !== undefined && mature !== "adapt" && mature !== "off") {
+      return sendJson(res, 400, { error: 'mature must be "adapt" or "off"' });
+    }
     let plan: ScenePlan;
     try {
       plan = await splitScenes(text, { apiKey, baseUrl, model: (llm.model as string).trim() }, llmFetch, {
         targetScenes: targetScenes as number | undefined,
+        mature: mature as MatureMode | undefined,
       });
     } catch (err) {
       return sendJson(res, 502, { error: redact(errorMessage(err, "LLM request failed"), apiKey) });
@@ -559,12 +563,19 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     const queryAt = url.indexOf("?");
     const path = queryAt === -1 ? url : url.slice(0, queryAt);
     const query = queryAt === -1 ? "" : url.slice(queryAt + 1);
-    for (const [name, value] of Object.entries(CORS_HEADERS)) {
-      res.setHeader(name, value);
-    }
     res.on("finish", () => {
       log(`${method} ${path} ${res.statusCode} ${Math.round(performance.now() - started)}ms`);
     });
+    // A page on any other site must not drive this server with the user's keys: a request
+    // that names a foreign origin is refused before routing, and gets no CORS headers.
+    const { origin } = req.headers;
+    if (origin !== undefined && !isAllowedOrigin(origin)) {
+      req.resume(); // the body is not wanted; drain it so the client can read the answer
+      return sendJson(res, 403, { error: "origin not allowed" });
+    }
+    for (const [name, value] of Object.entries(CORS_HEADERS)) {
+      res.setHeader(name, value);
+    }
     route(req, res, method, path, query).catch(() => {
       // Nothing from the failure goes to the client or the log: it may carry request data.
       if (res.headersSent || res.destroyed) {
@@ -574,6 +585,23 @@ export function createServer(opts: ServerOptions = {}): http.Server {
       }
     });
   });
+}
+
+/**
+ * Who may call from a browser: the extension (`chrome-extension://…`) and pages served from
+ * this machine (`http://127.0.0.1` or `http://localhost`, any port).
+ */
+function isAllowedOrigin(origin: string): boolean {
+  if (origin.startsWith("chrome-extension://")) {
+    return true;
+  }
+  let url: URL;
+  try {
+    url = new URL(origin);
+  } catch {
+    return false;
+  }
+  return url.protocol === "http:" && (url.hostname === "127.0.0.1" || url.hostname === "localhost");
 }
 
 /** The public shape of a job: no `raw`, no key. */

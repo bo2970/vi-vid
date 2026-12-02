@@ -5,10 +5,12 @@ import test from "node:test";
 import type { TestContext } from "node:test";
 
 import {
+  MATURE_RULE,
   SPLIT_SYSTEM_PROMPT,
   defaultSceneCount,
   parseScenePlan,
   splitScenes,
+  splitSystemPrompt,
   splitUserMessage,
 } from "../src/llm.ts";
 import type { LlmConfig } from "../src/llm.ts";
@@ -78,7 +80,42 @@ test("the system prompt keeps its contract with the parser", () => {
   assert.match(SPLIT_SYSTEM_PROMPT, /- 3 to 12 scenes, following the requested count\.\n/);
   assert.match(SPLIT_SYSTEM_PROMPT, /Return ONLY a JSON object, no code fences, no commentary:\n/);
   assert.ok(SPLIT_SYSTEM_PROMPT.endsWith(' "scenes": [{"title": "...", "prompt": "..."}, ...]}'));
-  assert.equal(SPLIT_SYSTEM_PROMPT.split("\n").length, 14);
+  assert.equal(SPLIT_SYSTEM_PROMPT.split("\n").length, 17);
+});
+
+test("mature handling: \"adapt\" (the default) carries the implied-moment rule, \"off\" omits it", async () => {
+  // The rule, word for word.
+  assert.equal(
+    MATURE_RULE,
+    "- Mature content: if the text describes sex, nudity, or graphic violence, do NOT depict it.\n" +
+      "  Replace such passages with a tasteful implied moment (a door closing, lights going out, a\n" +
+      "  fade to the next morning) or skip them; merge the result with neighbouring beats. Never\n" +
+      "  write sexual acts, arousal, or nudity into a scene; keep every scene filmable.\n",
+  );
+  const adapt = splitSystemPrompt("adapt");
+  const off = splitSystemPrompt("off");
+  assert.equal(splitSystemPrompt(), adapt);
+  assert.equal(SPLIT_SYSTEM_PROMPT, adapt);
+  assert.equal(adapt.split(MATURE_RULE).length, 2); // exactly once
+  assert.ok(adapt.includes("\n" + MATURE_RULE + "Return ONLY a JSON object")); // a rule line of its own
+  assert.equal(off.includes("Mature content"), false);
+  assert.equal(off.includes("implied moment"), false);
+  // Nothing else differs between the modes.
+  assert.equal(adapt.replace(MATURE_RULE, ""), off);
+  assert.equal(off.split("\n").length, 13);
+  assert.ok(off.endsWith(' "scenes": [{"title": "...", "prompt": "..."}, ...]}'));
+
+  // And that is the prompt the LLM gets.
+  const { fetch, calls } = fakeFetch(() => completion(JSON.stringify(PLAN)));
+  await splitScenes(TEXT, LLM, fetch);
+  await splitScenes(TEXT, LLM, fetch, { mature: "adapt" });
+  await splitScenes(TEXT, LLM, fetch, { mature: "off" });
+  assert.deepEqual(
+    calls.map((call) => call.body.messages[0].content),
+    [adapt, adapt, off],
+  );
+  // The user message is the same in every mode.
+  assert.equal(new Set(calls.map((call) => call.body.messages[1].content)).size, 1);
 });
 
 test("the target count appears in the user message", async () => {
@@ -338,6 +375,11 @@ test("POST /split validates its input → 400, without calling the LLM", async (
     [{ text: TEXT, llm: LLM, targetScenes: 0 }, /targetScenes/],
     [{ text: TEXT, llm: LLM, targetScenes: 2.5 }, /targetScenes/],
     [{ text: TEXT, llm: LLM, targetScenes: "4" }, /targetScenes/],
+    [{ text: TEXT, llm: LLM, mature: "explicit" }, /mature/],
+    [{ text: TEXT, llm: LLM, mature: "OFF" }, /mature/],
+    [{ text: TEXT, llm: LLM, mature: "" }, /mature/],
+    [{ text: TEXT, llm: LLM, mature: false }, /mature/],
+    [{ text: TEXT, llm: LLM, mature: null }, /mature/],
   ];
   for (const [body, expected] of cases) {
     const res = await post("/split", body);
@@ -350,6 +392,28 @@ test("POST /split validates its input → 400, without calling the LLM", async (
 
   // The upper bound is inclusive.
   assert.equal((await post("/split", { text: "x".repeat(100_000), llm: LLM })).status, 200);
+});
+
+test("POST /split: `mature` picks the system prompt — \"adapt\" by default, \"off\" on request", async (t) => {
+  const llm = fakeFetch(() => completion(JSON.stringify(PLAN)));
+  const { post } = await startServer(t, llm.fetch);
+
+  for (const body of [{ text: TEXT, llm: LLM }, { text: TEXT, llm: LLM, mature: "adapt" }, { text: TEXT, llm: LLM, mature: "off" }]) {
+    const res = await post("/split", body);
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.json, PLAN); // the answer has the same shape in every mode
+  }
+  const prompts = llm.calls.map((call) => call.body.messages[0].content);
+  assert.equal(prompts[0], splitSystemPrompt("adapt"));
+  assert.equal(prompts[1], splitSystemPrompt("adapt"));
+  assert.equal(prompts[2], splitSystemPrompt("off"));
+  assert.ok(prompts[0].includes(MATURE_RULE));
+  assert.equal(prompts[2].includes("Mature content"), false);
+  assert.equal(prompts[0].replace(MATURE_RULE, ""), prompts[2]);
+  // `mature` shapes the system prompt only: it is not passed on to the LLM as a field.
+  for (const call of llm.calls) {
+    assert.deepEqual(Object.keys(call.body).sort(), ["messages", "model", "temperature"]);
+  }
 });
 
 test("POST /split: LLM HTTP error, unparseable reply and transport failure → 502", async (t) => {

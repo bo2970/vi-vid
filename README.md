@@ -38,13 +38,21 @@ The local generation API. Zero dependencies; TypeScript runs directly on Node.
   (`Content-Disposition: attachment; filename="vivid-{id}.mp4"`).
 - `GET /` is a test page: pick a provider, paste a key, type a prompt, watch the clip.
 - Keys are BYOK: sent with each request, kept in memory only, never logged or persisted.
+- Browser callers are limited by origin: a request with an `Origin` header is served only when
+  that origin is the extension (`chrome-extension://…`) or a page on this machine
+  (`http://127.0.0.1` / `http://localhost`, any port); anything else gets
+  `403 {"error":"origin not allowed"}` and no CORS headers. Requests without an `Origin`
+  (curl, scripts) are served.
 
 The full-chapter pipeline — split the text into scenes, generate one clip per scene, stitch:
 
-- `POST /split` `{text, llm, targetScenes?}` → `{style, scenes: [{title, prompt}]}`. One call to
-  the caller's own text LLM (any OpenAI-compatible chat API); `text` is 1–100 000 characters,
-  and without `targetScenes` the server asks for one scene per ~1200 characters (3 to 12).
-  An LLM error, timeout (120 s) or unusable reply is a `502`.
+- `POST /split` `{text, llm, targetScenes?, mature?}` → `{style, scenes: [{title, prompt}]}`. One
+  call to the caller's own text LLM (any OpenAI-compatible chat API); `text` is 1–100 000
+  characters, and without `targetScenes` the server asks for one scene per ~1200 characters
+  (3 to 12). An LLM error, timeout (120 s) or unusable reply is a `502`.
+  `mature` is `"adapt"` (default: the LLM is told to turn sex, nudity and graphic violence into
+  an implied moment, or skip it) or `"off"` (that rule is left out of the prompt — for backends
+  that permit mature content; mainstream video providers reject such prompts at generation time).
 - `POST /batches` `{provider, apiKey, scenes: [{prompt, durationSec?, resolution?}], model?}` →
   `201 {id, scenes: [{id, status, error?}]}`. 1–20 scenes, submitted in order; a scene whose
   submit fails is `failed` and the rest carry on. `model` defaults to the provider's first

@@ -22,14 +22,31 @@ export interface ScenePlan {
   scenes: Scene[];
 }
 
+/**
+ * What the plan does with sex, nudity and graphic violence in the text. `"adapt"` tells the
+ * model to imply or skip it; `"off"` gives no instruction at all (for backends that permit it).
+ */
+export type MatureMode = "adapt" | "off";
+
 export interface SplitOptions {
   /** Scenes to ask for. Default: one per ~1200 characters, between 3 and 12. */
   targetScenes?: number;
+  /** Mature-content handling. Default `"adapt"`. */
+  mature?: MatureMode;
   /** Give up on the LLM after this long. Default 120 s. */
   timeoutMs?: number;
 }
 
-export const SPLIT_SYSTEM_PROMPT = `You are a storyboard artist who turns prose into short cinematic video scenes.
+/** The rule `"adapt"` adds to the system prompt; `"off"` leaves it out. */
+export const MATURE_RULE = `- Mature content: if the text describes sex, nudity, or graphic violence, do NOT depict it.
+  Replace such passages with a tasteful implied moment (a door closing, lights going out, a
+  fade to the next morning) or skip them; merge the result with neighbouring beats. Never
+  write sexual acts, arousal, or nudity into a scene; keep every scene filmable.
+`;
+
+/** The system prompt for a mode. The two modes differ by `MATURE_RULE` and nothing else. */
+export function splitSystemPrompt(mature: MatureMode = "adapt"): string {
+  return `You are a storyboard artist who turns prose into short cinematic video scenes.
 Read the text and produce a scene plan for a short video adaptation.
 Rules:
 - 3 to 12 scenes, following the requested count.
@@ -39,10 +56,13 @@ Rules:
 - Keep recurring characters consistent: describe each one's key look once in "style", and
   repeat those key descriptors in every scene prompt where they appear.
 - Skip passages with nothing visual (inner monologue, exposition); merge small beats.
-- No explicit sexual content, no graphic violence; keep it filmable and tasteful.
-Return ONLY a JSON object, no code fences, no commentary:
+${mature === "off" ? "" : MATURE_RULE}Return ONLY a JSON object, no code fences, no commentary:
 {"style": "<one paragraph: overall look + recurring character descriptors>",
  "scenes": [{"title": "...", "prompt": "..."}, ...]}`;
+}
+
+/** The default (`"adapt"`) system prompt. */
+export const SPLIT_SYSTEM_PROMPT = splitSystemPrompt();
 
 export const SPLIT_TEMPERATURE = 0.4;
 export const SPLIT_TIMEOUT_MS = 120_000;
@@ -87,7 +107,7 @@ export async function splitScenes(
         model: llm.model,
         temperature: SPLIT_TEMPERATURE,
         messages: [
-          { role: "system", content: SPLIT_SYSTEM_PROMPT },
+          { role: "system", content: splitSystemPrompt(options.mature) },
           { role: "user", content: splitUserMessage(text, options.targetScenes) },
         ],
       }),
