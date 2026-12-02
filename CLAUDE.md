@@ -4,7 +4,7 @@ ViVid turns text on a web page (a novel, an article) into a video. A browser ext
 the text; a Node server splits it into scenes, generates one clip per scene through a
 video-generation provider, and assembles narration, subtitles and the final cut.
 
-Repo: `github.com/bo2970/vivid` (private).
+Repo: `github.com/bo2970/vi-vid` (private).
 
 ## Read first
 
@@ -32,7 +32,7 @@ Repo: `github.com/bo2970/vivid` (private).
 - Adapter errors: job-level failures (provider rejected / generation failed) become
   `status: "failed"` + `error` — never throw those out of `poll()`. Transport errors may throw.
 - Work directly on `main`. Never branch, never rewrite history. Push `main` to `origin` when a
-  milestone passes: `origin` is `bo2970/vivid` (private), commits authored
+  milestone passes: `origin` is `bo2970/vi-vid` (private), commits authored
   `Bo Lin <bo@nissology.ai>`, and the push key is per-repo (`core.sshCommand`) — do not touch
   global git, ssh or `gh` configuration.
 - `.claude/worktrees/` stays out of git.
