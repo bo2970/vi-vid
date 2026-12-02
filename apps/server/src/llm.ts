@@ -1,0 +1,228 @@
+/**
+ * Scene splitting: one OpenAI-compatible chat call turns a passage of prose into a scene plan
+ * (an overall style plus one visual prompt per scene). The caller brings the LLM (BYOK):
+ * key, base URL and model arrive per request and are never stored here.
+ */
+
+/** Where and how to reach the caller's text LLM. `baseUrl` is the API root, e.g. `https://api.openai.com/v1`. */
+export interface LlmConfig {
+  apiKey: string;
+  baseUrl: string;
+  model: string;
+}
+
+export interface Scene {
+  title: string;
+  prompt: string;
+}
+
+export interface ScenePlan {
+  /** Overall look + recurring character descriptors; `""` when the model gave none. */
+  style: string;
+  scenes: Scene[];
+}
+
+export interface SplitOptions {
+  /** Scenes to ask for. Default: one per ~1200 characters, between 3 and 12. */
+  targetScenes?: number;
+  /** Give up on the LLM after this long. Default 120 s. */
+  timeoutMs?: number;
+}
+
+export const SPLIT_SYSTEM_PROMPT = `You are a storyboard artist who turns prose into short cinematic video scenes.
+Read the text and produce a scene plan for a short video adaptation.
+Rules:
+- 3 to 12 scenes, following the requested count.
+- Each scene: a short title (3-6 words) and ONE vivid English visual prompt, 1-2 sentences,
+  describing people, action, setting, light and mood. Camera language welcome. No dialogue
+  lines, no on-screen text.
+- Keep recurring characters consistent: describe each one's key look once in "style", and
+  repeat those key descriptors in every scene prompt where they appear.
+- Skip passages with nothing visual (inner monologue, exposition); merge small beats.
+- No explicit sexual content, no graphic violence; keep it filmable and tasteful.
+Return ONLY a JSON object, no code fences, no commentary:
+{"style": "<one paragraph: overall look + recurring character descriptors>",
+ "scenes": [{"title": "...", "prompt": "..."}, ...]}`;
+
+export const SPLIT_TEMPERATURE = 0.4;
+export const SPLIT_TIMEOUT_MS = 120_000;
+
+const MIN_SCENES = 3;
+const MAX_SCENES = 12;
+const CHARS_PER_SCENE = 1200;
+/** How much of an upstream error message is passed on. */
+const MAX_UPSTREAM_MESSAGE = 300;
+
+/** The scene count asked for when the caller does not pick one. */
+export function defaultSceneCount(textLength: number): number {
+  return Math.min(MAX_SCENES, Math.max(MIN_SCENES, Math.round(textLength / CHARS_PER_SCENE)));
+}
+
+/** The user message: the text, then the requested scene count. */
+export function splitUserMessage(text: string, targetScenes?: number): string {
+  return `${text}\n\nProduce about ${targetScenes ?? defaultSceneCount(text.length)} scenes.`;
+}
+
+/**
+ * Ask the LLM for a scene plan. Rejects with an `Error` whose message is safe to show —
+ * it never quotes the key — when the call fails, times out, or the reply holds no usable plan.
+ */
+export async function splitScenes(
+  text: string,
+  llm: LlmConfig,
+  fetchImpl: typeof fetch = fetch,
+  options: SplitOptions = {},
+): Promise<ScenePlan> {
+  const timeoutMs = options.timeoutMs ?? SPLIT_TIMEOUT_MS;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let status: number;
+  let body: string;
+  try {
+    // The timer also covers reading the body: a reply that stalls halfway is a timeout too.
+    const res = await fetchImpl(`${llm.baseUrl.replace(/\/+$/, "")}/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${llm.apiKey}` },
+      body: JSON.stringify({
+        model: llm.model,
+        temperature: SPLIT_TEMPERATURE,
+        messages: [
+          { role: "system", content: SPLIT_SYSTEM_PROMPT },
+          { role: "user", content: splitUserMessage(text, options.targetScenes) },
+        ],
+      }),
+      signal: controller.signal,
+    });
+    status = res.status;
+    body = await res.text();
+  } catch (err) {
+    if (controller.signal.aborted) {
+      throw new Error(`LLM request timed out after ${Math.round(timeoutMs / 1000)} s`);
+    }
+    const reason = err instanceof Error && err.message !== "" ? err.message : "no response";
+    throw new Error(`LLM request failed: ${reason}`);
+  } finally {
+    clearTimeout(timer);
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    parsed = undefined;
+  }
+  if (status < 200 || status > 299) {
+    // Only the upstream's own error message is passed on, never the raw body — and with the
+    // key taken out before shortening, so a cut can never leave part of a key behind.
+    const upstream = upstreamError(parsed).split(llm.apiKey).join("[redacted]").slice(0, MAX_UPSTREAM_MESSAGE);
+    throw new Error(`LLM request failed: HTTP ${status}${upstream === "" ? "" : ` (${upstream})`}`);
+  }
+  const reply = replyText(parsed);
+  if (reply === undefined) {
+    throw new Error("LLM reply is not a chat completion");
+  }
+  return parseScenePlan(reply);
+}
+
+/**
+ * Pull the scene plan out of a model reply. Tolerant of what models actually send: code
+ * fences, prose around the JSON, scenes without a title. Throws when no plan can be found.
+ */
+export function parseScenePlan(reply: string): ScenePlan {
+  for (const block of jsonBlocks(reply)) {
+    let value: unknown;
+    try {
+      value = JSON.parse(block);
+    } catch {
+      continue;
+    }
+    const plan = asRecord(value);
+    if (!plan || !Array.isArray(plan.scenes)) {
+      continue;
+    }
+    const scenes: Scene[] = [];
+    for (const entry of plan.scenes) {
+      const scene = asRecord(entry);
+      if (!scene || typeof scene.prompt !== "string" || scene.prompt.trim() === "") {
+        continue;
+      }
+      const title = typeof scene.title === "string" ? scene.title.trim() : "";
+      scenes.push({ title: title === "" ? `Scene ${scenes.length + 1}` : title, prompt: scene.prompt.trim() });
+    }
+    if (scenes.length > 0) {
+      return { style: typeof plan.style === "string" ? plan.style.trim() : "", scenes };
+    }
+  }
+  throw new Error("LLM reply has no usable scene plan");
+}
+
+/**
+ * Every top-level `{...}` block of `text`, in order. Braces inside JSON strings do not count,
+ * so prose and code fences around a block are simply skipped.
+ */
+function* jsonBlocks(text: string): Generator<string> {
+  let from = 0;
+  for (;;) {
+    const start = text.indexOf("{", from);
+    if (start === -1) {
+      return;
+    }
+    let depth = 0;
+    let inString = false;
+    let end = -1;
+    for (let i = start; i < text.length; i += 1) {
+      const ch = text[i];
+      if (inString) {
+        if (ch === "\\") {
+          i += 1;
+        } else if (ch === '"') {
+          inString = false;
+        }
+      } else if (ch === '"') {
+        inString = true;
+      } else if (ch === "{") {
+        depth += 1;
+      } else if (ch === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          end = i;
+          break;
+        }
+      }
+    }
+    if (end === -1) {
+      // Unbalanced from here (a stray brace in prose): try the next opening brace.
+      from = start + 1;
+    } else {
+      yield text.slice(start, end + 1);
+      from = end + 1;
+    }
+  }
+}
+
+/** `choices[0].message.content` of a chat completion, as text. */
+function replyText(completion: unknown): string | undefined {
+  const choices = asRecord(completion)?.choices;
+  const content = Array.isArray(choices) ? asRecord(asRecord(choices[0])?.message)?.content : undefined;
+  if (typeof content === "string") {
+    return content;
+  }
+  // Some compatible APIs answer with content parts instead of a plain string.
+  if (Array.isArray(content)) {
+    return content.map((part) => (typeof asRecord(part)?.text === "string" ? asRecord(part)?.text : "")).join("");
+  }
+  return undefined;
+}
+
+/** The message of an OpenAI-style error body (`{error: {message}}` or `{error: "..."}`). */
+function upstreamError(body: unknown): string {
+  const error = asRecord(body)?.error;
+  const message = typeof error === "string" ? error : asRecord(error)?.message;
+  return typeof message === "string" ? message.trim() : "";
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}

@@ -39,6 +39,39 @@ The local generation API. Zero dependencies; TypeScript runs directly on Node.
 - `GET /` is a test page: pick a provider, paste a key, type a prompt, watch the clip.
 - Keys are BYOK: sent with each request, kept in memory only, never logged or persisted.
 
+The full-chapter pipeline — split the text into scenes, generate one clip per scene, stitch:
+
+- `POST /split` `{text, llm, targetScenes?}` → `{style, scenes: [{title, prompt}]}`. One call to
+  the caller's own text LLM (any OpenAI-compatible chat API); `text` is 1–100 000 characters,
+  and without `targetScenes` the server asks for one scene per ~1200 characters (3 to 12).
+  An LLM error, timeout (120 s) or unusable reply is a `502`.
+- `POST /batches` `{provider, apiKey, scenes: [{prompt, durationSec?, resolution?}], model?}` →
+  `201 {id, scenes: [{id, status, error?}]}`. 1–20 scenes, submitted in order; a scene whose
+  submit fails is `failed` and the rest carry on. `model` defaults to the provider's first
+  model (pika: `pika/pika-h3-flex/text-to-video`, fal: `fal-ai/kling-video/v3/pro/text-to-video`).
+- `GET /batches/{id}` → `{id, status, scenes: [{id, status, videoUrl?, error?, costUsd?}], stitched}`.
+  Polls the unfinished scenes; `status` is `running`, `done`, or `failed` (no scene succeeded).
+  A scene id is also a job id: `GET /jobs/{sceneId}/video` serves that scene's clip.
+- `POST /batches/{id}/stitch` → `{ok, scenes, bytes}`: concatenates the succeeded clips, in
+  scene order. `409` while a scene is still generating or when none succeeded.
+- `GET /batches/{id}/video` → the stitched mp4 (`409` until stitched); `?download=1` → as a
+  download (`Content-Disposition: attachment; filename="vivid-batch-{id}.mp4"`).
+- `POST /batches/{id}/scenes/{sceneId}` `{prompt?}` → generates that scene again (same
+  provider, key and settings; the new prompt if given); `DELETE` on the same path removes
+  the scene. Both discard the stitched video — stitch again afterwards.
+- At most 20 batches are kept, in memory; the oldest is dropped with its key and video.
+
+The `llm` object of `/split` — the key is used for that one call and not kept:
+
+    { "apiKey": "sk-...", "baseUrl": "https://api.openai.com/v1", "model": "gpt-4o-mini" }
+
+`baseUrl` is the API root (`http://` or `https://`); the server posts to
+`{baseUrl}/chat/completions` with `Authorization: Bearer <apiKey>`.
+
+Stitching needs **ffmpeg** on the `PATH` (e.g. `brew install ffmpeg`); without it
+`POST /batches/{id}/stitch` answers `501`. Nothing else needs it — the tests that use the real
+ffmpeg skip themselves when it is missing.
+
 ## `apps/extension`
 
 A minimal Chrome MV3 extension (plain `.js`, no build step): open the popup on any page, paste
