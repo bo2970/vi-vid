@@ -27,7 +27,7 @@ export const TEST_PAGE = `<!doctype html>
   <label>Provider
     <select id="provider">
       <option value="fal">fal</option>
-      <option value="pika">pika</option>
+      <option value="pika" selected>pika</option>
     </select>
   </label>
   <label>API key (sent with the request, not saved anywhere)
