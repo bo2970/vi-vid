@@ -43,7 +43,7 @@ export interface Job {
   error?: string;
   /** Actual charged cost in USD, when the provider reports it. */
   costUsd?: number;
-  /** Provider-specific payload (request echo, raw status). Debugging only. */
+  /** Provider-specific payload. Adapters keep operational handles here (fal: the status/result URLs), so anything that persists a Job must keep it. */
   raw?: unknown;
 }
 
