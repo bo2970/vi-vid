@@ -18,15 +18,20 @@
    `Access-Control-Allow-Methods`. Tests: chrome-extension origin passes; `http://127.0.0.1:9999`
    passes; `https://evil.example` → 403 with no CORS headers; no-Origin passes; OPTIONS from an
    allowed origin → 204 with the headers incl. DELETE.
-2. **Strengthen the split system prompt.** Replace the line
-   `No explicit sexual content, no graphic violence; keep it filmable and tasteful.` with:
-   ```
-   - Mature content: if the text describes sex, nudity, or graphic violence, do NOT depict it.
-     Replace such passages with a tasteful implied moment (a door closing, lights going out, a
-     fade to the next morning) or skip them; merge the result with neighbouring beats. Never
-     write sexual acts, arousal, or nudity into a scene; keep every scene filmable.
-   ```
-   Add a test asserting the system prompt contains the implied-moment rule.
+2. **Mature-content handling becomes an option.** `/split`'s body gains
+   `mature?: "adapt" | "off"` — default `"adapt"`. Any other value → 400.
+   - `"adapt"`: the system prompt includes this rule (exact text):
+     ```
+     - Mature content: if the text describes sex, nudity, or graphic violence, do NOT depict it.
+       Replace such passages with a tasteful implied moment (a door closing, lights going out, a
+       fade to the next morning) or skip them; merge the result with neighbouring beats. Never
+       write sexual acts, arousal, or nudity into a scene; keep every scene filmable.
+     ```
+   - `"off"`: the rule block is omitted from the system prompt (for backends that permit mature
+     content; mainstream video providers will reject the resulting prompts at generation time —
+     that is the caller's concern, add no extra server-side warnings).
+   - Tests: `"adapt"` and the default include the rule; `"off"` omits it; the rest of the
+     system prompt is identical in both modes.
 
 ## Part B — extension 整章模式
 ### grab.js
@@ -39,8 +44,11 @@
 1. Existing single-clip section — unchanged (grab calls `grabPageText(2000)`).
 2. **整章模式** section (new heading, below the single flow):
    - **LLM 設定** (collapsible): baseUrl (default `https://openrouter.ai/api/v1`), model
-     (default `deepseek/deepseek-chat`), API key (password). Persisted in `chrome.storage.local`
-     as `llmBaseUrl`, `llmModel`, `llmApiKey` (same persist/restore pattern as the other fields).
+     (default `deepseek/deepseek-chat`), API key (password), and a `18+ 段落處理` select:
+     `含蓄改編` (`"adapt"`, default) / `忠實呈現` (`"off"`; note text: 需自備無審查模型，主流影片供應商會擋).
+     Persisted in `chrome.storage.local` as `llmBaseUrl`, `llmModel`, `llmApiKey`, `llmMature`
+     (same persist/restore pattern as the other fields); `llmMature` is sent as `mature` in
+     the `/split` body.
    - **Full-text textarea** (editable) + `[抓取全章]` button → `grabPageText(50000)`; below it a
      char count line.
    - `[產生分鏡]` → `POST /split { text, llm: { apiKey, baseUrl, model } }` → render the plan:
