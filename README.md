@@ -23,6 +23,9 @@ plus direct vendor adapters (Kling, MiniMax, Seedance) as volume demands. The co
 
 The fal.ai adapter (`FalProvider`, queue API, key in `FAL_KEY`) exists; it does not report cost yet.
 
+The Pika adapter (`PikaProvider`, media jobs API, key in `PIKA_API_KEY`) exists — also an
+aggregator (Pika's own models plus third-party ones); it reports cost.
+
 ## Run
 
     node --test packages/providers     # hermetic: no network, no keys
