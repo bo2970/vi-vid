@@ -79,7 +79,24 @@ function truncate(clean) {
 export function grabPageText() {
   const limit = 2000;
   const minContainer = 200;
-  const textOf = (element) => element.innerText || element.textContent || "";
+  // Every text read goes through here. `innerText` is "" when the page hides its content
+  // (`visibility: hidden`), and the raw `textContent` fallback can carry `<style>` content:
+  // never let it through — read it from a copy with the non-prose elements removed.
+  const textOf = (element) => {
+    const rendered = element.innerText;
+    if (typeof rendered === "string" && rendered.trim() !== "") {
+      return rendered;
+    }
+    if (typeof element.cloneNode !== "function") {
+      // Not a real DOM node (every Element can clone): nothing to strip.
+      return element.textContent || "";
+    }
+    const clone = element.cloneNode(true);
+    for (const junk of clone.querySelectorAll("style, script, noscript, template")) {
+      junk.remove();
+    }
+    return clone.textContent || "";
+  };
   // In priority order. Each source is only read when the ones before it came up empty.
   const sources = [
     () => {
