@@ -21,6 +21,8 @@ Planned first wave: **fal.ai** as the aggregator (one key → Kling, Seedance, V
 plus direct vendor adapters (Kling, MiniMax, Seedance) as volume demands. The contract is
 `submit → poll → fetch` on async jobs, with per-job cost reporting (`costUsd`).
 
+The fal.ai adapter (`FalProvider`, queue API, key in `FAL_KEY`) exists; it does not report cost yet.
+
 ## Run
 
     node --test packages/providers     # hermetic: no network, no keys
