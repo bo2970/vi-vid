@@ -31,8 +31,9 @@ Repo: `github.com/bo2970/vi-vid` (private).
   (`.env`, ignored; `.env.example` shows the names).
 - Adapter errors: job-level failures (provider rejected / generation failed) become
   `status: "failed"` + `error` — never throw those out of `poll()`. Transport errors may throw.
-- Work directly on `main`. Never branch, never rewrite history. Push `main` to `origin` when a
-  milestone passes: `origin` is `bo2970/vi-vid` (private), commits authored
+- Work directly on `main`. Never branch, never rewrite history. Commit locally; the orchestrator
+  pushes `main` to `origin` after review when a milestone passes — Claude Code never pushes
+  (`git push` is denied globally). `origin` is `bo2970/vi-vid` (private), commits authored
   `Bo Lin <bo@nissology.ai>`, and the push key is per-repo (`core.sshCommand`) — do not touch
   global git, ssh or `gh` configuration.
 - `.claude/worktrees/` stays out of git.
