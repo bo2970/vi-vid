@@ -7,7 +7,7 @@
  * re-evaluate its source in isolation and hold it to the pure rules.
  */
 
-/** Longest text handed to the prompt box: the default `limit`. The full-text mode passes its own. */
+/** The default `limit`: the short grab. The whole-chapter grab passes its own. */
 export const MAX_CHARS = 2000;
 
 /** Containers with less text than this are never the content. */
@@ -15,17 +15,29 @@ export const MIN_CONTAINER_CHARS = 200;
 
 /**
  * The user's selection if there is one, else the article text, else the best text container,
- * else the whole body. Whitespace runs collapse to a single space; the result is cut at `limit`
- * characters (2000 unless the caller says otherwise).
+ * else the whole body. Paragraphs survive: a line break stays a line break and a blank line
+ * stays one blank line, while runs of spaces and tabs collapse to a single space (and vanish
+ * next to a line break). The result is cut at `limit` characters (2000 unless the caller says
+ * otherwise).
  */
 export function pickText(selection, articleText, containerText, bodyText, limit = 2000) {
   for (const candidate of [selection, articleText, containerText, bodyText]) {
-    const clean = typeof candidate === "string" ? candidate.replace(/\s+/g, " ").trim() : "";
+    const clean = typeof candidate === "string" ? tidy(candidate) : "";
     if (clean !== "") {
       return truncate(clean, limit);
     }
   }
   return "";
+}
+
+/** Normalize whitespace without losing the paragraph structure. */
+function tidy(raw) {
+  return raw
+    .replace(/\r\n?/g, "\n")
+    .replace(/[^\S\n]+/g, " ")
+    .replace(/ ?\n ?/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
 }
 
 /**
@@ -144,7 +156,13 @@ export function grabPageText(limit = 2000) {
     () => (document.body ? textOf(document.body) : ""),
   ];
   for (const source of sources) {
-    const clean = source().replace(/\s+/g, " ").trim();
+    // `tidy`, inline: keep line breaks and blank lines, collapse every other whitespace run.
+    const clean = source()
+      .replace(/\r\n?/g, "\n")
+      .replace(/[^\S\n]+/g, " ")
+      .replace(/ ?\n ?/g, "\n")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
     if (clean === "") {
       continue;
     }

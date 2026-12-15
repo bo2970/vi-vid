@@ -5,40 +5,142 @@
 <title>ViVid</title>
 <style>
   body { font: 13px/1.4 system-ui, sans-serif; width: 360px; margin: 0; padding: 12px; }
-  h1 { font-size: 16px; margin: 0 0 4px; }
-  h2 { font-size: 14px; margin: 18px 0 4px; padding-top: 12px; border-top: 1px solid #ddd; }
+  [hidden] { display: none !important; }
+  header, .head { display: flex; align-items: center; justify-content: space-between; }
+  h1 { font-size: 16px; margin: 0; }
+  h2 { font-size: 14px; margin: 0 0 6px; display: flex; align-items: center; gap: 6px; }
   label { display: block; margin-top: 10px; }
   input, select, textarea { display: block; width: 100%; box-sizing: border-box; font: inherit; padding: 4px; }
   textarea { min-height: 96px; resize: vertical; }
-  #notes { min-height: 48px; }
   button { font: inherit; padding: 4px 10px; }
-  .row { display: flex; gap: 6px; align-items: center; margin-top: 4px; }
-  .row input { flex: 1; }
+  #openSettings { padding: 2px 8px; font-size: 16px; line-height: 1.2; }
+  .card { margin-top: 10px; padding: 10px; border: 1px solid #ddd; border-radius: 8px; }
+  .step { display: inline-flex; width: 20px; height: 20px; align-items: center; justify-content: center;
+          border-radius: 50%; background: #222; color: #fff; font-size: 12px; }
+  .optional { font-weight: 400; font-size: 12px; color: #666; }
+  .row { display: flex; gap: 6px; align-items: center; margin-top: 6px; }
+  .row input, .row select, .grow { flex: 1; }
   .row button { white-space: nowrap; }
   .pair { display: flex; gap: 8px; }
   .pair label { flex: 1; }
-  .note { color: #666; font-size: 12px; margin-top: 2px; }
-  #generate { margin-top: 12px; width: 100%; padding: 6px; }
-  #healthResult, #status, #cost { margin-top: 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .note { color: #666; font-size: 12px; margin-top: 4px; }
   .error { color: #b00020; }
+  .bar { margin-top: 8px; padding: 6px 8px; border-radius: 6px; overflow-wrap: anywhere; }
+  .bar.error { background: #fdecee; }
+  .bar.warn { background: #fff4d6; color: #6b4e00; }
+  .bar button { margin-left: 6px; }
+  .primary { margin-top: 10px; width: 100%; padding: 6px; font-weight: 600; }
+  .check { display: flex; align-items: center; gap: 6px; margin-top: 0; }
+  .check input { width: auto; display: inline-block; }
+  #textCount { text-align: right; margin-top: 0; }
+  #notes { min-height: 48px; }
+  #translation { margin-top: 8px; min-height: 120px; background: #fafafa; }
+  #grabStatus, #translateStatus, #status, #cost, #chapterStatus, #healthResult { margin-top: 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .part { margin-top: 4px; display: flex; gap: 6px; align-items: baseline; justify-content: space-between; }
+  .part span { overflow-wrap: anywhere; }
+  .part button { white-space: nowrap; }
   video { display: block; margin-top: 10px; width: 100%; }
   #result a, #chapterResult a { display: inline-block; margin-top: 6px; }
   details { margin-top: 8px; }
   summary { cursor: pointer; }
-  #startBatch { margin-top: 12px; width: 100%; padding: 6px; }
-  #planHeader { margin-top: 12px; font-weight: 600; }
-  #chapterStatus { margin-top: 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  #confirm { margin-top: 10px; padding: 8px; border-radius: 6px; background: #f2f6ff; }
+  #planHeader { font-weight: 600; }
+  #confirm .primary { margin-top: 6px; }
   .scene { margin-top: 10px; padding-top: 8px; border-top: 1px dashed #ddd; }
   .scene-head { display: flex; gap: 6px; align-items: baseline; justify-content: space-between; }
   .scene-title { font-weight: 600; overflow-wrap: anywhere; }
   .scene textarea { min-height: 64px; margin-top: 4px; }
   .scene-status { margin-top: 2px; white-space: pre-wrap; overflow-wrap: anywhere; }
   .scene-status a { margin-left: 6px; }
+  .saved { margin-top: 2px; min-height: 22px; }
+  .saved .note { margin-top: 0; }
+  .saved button { padding: 0 8px; font-size: 12px; }
 </style>
 </head>
 <body>
-<h1>ViVid</h1>
-<form id="form">
+<header>
+  <h1>ViVid</h1>
+  <button id="openSettings" type="button" title="設定" aria-label="設定">⚙</button>
+</header>
+
+<div id="mainView">
+  <div id="serverDown" class="bar error" hidden>
+    <span id="serverDownText"></span>
+    <button id="serverDownSettings" type="button">開啟設定</button>
+  </div>
+  <div id="serverHost" class="bar warn" hidden></div>
+
+  <section class="card">
+    <h2><span class="step">1</span>抓出文本</h2>
+    <textarea id="mainText" spellcheck="false" placeholder="按「抓取全章」，或直接貼上文字"></textarea>
+    <div class="row">
+      <button id="grabFull" type="button">抓取全章</button>
+      <button id="grab" type="button">抓取頁面文字</button>
+      <span id="textCount" class="note grow">0 字</span>
+    </div>
+    <div class="note">抓取全章：最多 50000 字；抓取頁面文字：前 2000 字。頁面上有選取文字時，只抓選取的部分。</div>
+    <div id="grabStatus"></div>
+  </section>
+
+  <section class="card">
+    <h2><span class="step">2</span>翻譯<span class="optional">（可選）</span></h2>
+    <div class="row">
+      <select id="targetLang" aria-label="目標語言"></select>
+      <button id="translate" type="button">翻譯</button>
+    </div>
+    <div class="note">譯文只供閱讀與複製；影片一律用原文製作。</div>
+    <div id="translateStatus"></div>
+    <div id="translateParts"></div>
+    <div id="translationBox" hidden>
+      <textarea id="translation" readonly spellcheck="false"></textarea>
+      <div class="row">
+        <button id="copyTranslation" type="button">複製譯文</button>
+        <button id="retryFailed" type="button" hidden>重試未完成的段落</button>
+        <span id="copyStatus" class="note grow"></span>
+      </div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2><span class="step">3</span>製作影片</h2>
+    <label class="check"><input id="quickSingle" type="checkbox"> 快速單支</label>
+    <div id="modeNote" class="note"></div>
+    <details id="videoAdvanced">
+      <summary>進階</summary>
+      <label for="notes">補充說明</label>
+      <textarea id="notes"></textarea>
+      <div class="note">可選：風格、角色特徵、重點…。只用在「快速單支」；整章的分鏡不會用到。</div>
+    </details>
+    <div id="estimate" class="note"></div>
+    <button id="makeVideo" type="button" class="primary">製作影片</button>
+
+    <div id="singleArea" hidden>
+      <div id="status"></div>
+      <div id="cost"></div>
+      <div id="result"></div>
+    </div>
+    <div id="chapterArea">
+      <div id="confirm" hidden>
+        <div id="planHeader"></div>
+        <button id="startBatch" type="button" class="primary">開始生成</button>
+      </div>
+      <details id="planDetails" hidden>
+        <summary>分鏡（可編輯）</summary>
+        <div id="plan"></div>
+      </details>
+      <div id="chapterStatus"></div>
+      <div id="chapterResult"></div>
+    </div>
+  </section>
+</div>
+
+<div id="settingsView" hidden>
+  <div class="head">
+    <h2>設定</h2>
+    <button id="closeSettings" type="button">完成</button>
+  </div>
+  <div id="settingsNotice" class="bar error" hidden></div>
+
   <label for="serverUrl">Server URL</label>
   <div class="row">
     <input id="serverUrl" type="url" autocomplete="off" spellcheck="false" value="http://127.0.0.1:8787">
@@ -46,84 +148,62 @@
   </div>
   <div id="healthResult"></div>
 
-  <label>Provider
-    <select id="provider">
-      <option value="fal">fal</option>
-      <option value="pika" selected>pika</option>
-    </select>
-  </label>
-
-  <label for="apiKey">API key</label>
+  <label for="apiKey">影片 API key（<span id="providerName">pika</span>）</label>
   <input id="apiKey" type="password" autocomplete="off" spellcheck="false">
-  <div class="note">存在本機瀏覽器，只會送到你設定的 server</div>
-
-  <label>Model
-    <input id="model" type="text" list="models" autocomplete="off" spellcheck="false">
-  </label>
-  <datalist id="models"></datalist>
-
-  <div class="pair">
-    <label>Duration (seconds)
-      <input id="duration" type="number" min="1" step="1" value="3">
-    </label>
-    <label>Resolution
-      <select id="resolution">
-        <option value="480p" selected>480p</option>
-        <option value="720p">720p</option>
-        <option value="1080p">1080p</option>
-      </select>
-    </label>
+  <div class="row saved">
+    <span id="apiKeySaved" class="note grow"></span>
+    <button id="apiKeyClear" type="button" hidden>清除</button>
   </div>
 
-  <label for="mainText">本文</label>
-  <textarea id="mainText"></textarea>
-  <div class="row">
-    <button id="grab" type="button">抓取頁面文字</button>
-  </div>
-  <label for="notes">補充說明</label>
-  <textarea id="notes"></textarea>
-  <div class="note">可選：加上特性（風格、角色特徵、重點…）— 生成以本文為主。</div>
-
-  <button id="generate" type="submit">Generate</button>
-</form>
-<div id="status"></div>
-<div id="cost"></div>
-<div id="result"></div>
-
-<h2>整章模式</h2>
-<div class="note">把整章文字拆成分鏡，每段各生成一支短片，再合併成一支影片。影片的 provider、API key、model、秒數與解析度沿用上方的設定。</div>
-<details id="llmSettings">
-  <summary>LLM 設定</summary>
-  <label for="llmBaseUrl">Base URL</label>
-  <input id="llmBaseUrl" type="url" autocomplete="off" spellcheck="false" value="https://openrouter.ai/api/v1">
-  <label for="llmModel">Model</label>
-  <input id="llmModel" type="text" autocomplete="off" spellcheck="false" value="deepseek/deepseek-chat">
-  <label for="llmApiKey">API key</label>
+  <label for="llmApiKey">文字 LLM API key（OpenRouter 或相容服務）</label>
   <input id="llmApiKey" type="password" autocomplete="off" spellcheck="false">
-  <div class="note">存在本機瀏覽器，只會送到你設定的 server，用來產生分鏡</div>
+  <div class="row saved">
+    <span id="llmApiKeySaved" class="note grow"></span>
+    <button id="llmApiKeyClear" type="button" hidden>清除</button>
+  </div>
+  <div class="note">翻譯與整章分鏡用；「快速單支」不需要。</div>
+  <div class="note">金鑰以明文存在這個瀏覽器（chrome.storage.local），而且每次都會送到上面的 Server URL。畫面上遮住只是不讓旁人看到，不是加密。</div>
+
+  <label for="defaultTargetLang">預設翻譯語言</label>
+  <select id="defaultTargetLang"></select>
+
   <label for="llmMature">18+ 段落處理</label>
   <select id="llmMature">
     <option value="adapt" selected>含蓄改編</option>
     <option value="off">忠實呈現</option>
   </select>
   <div class="note">忠實呈現：需自備無審查模型，主流影片供應商會擋</div>
-</details>
 
-<label for="fullText">全章文字</label>
-<textarea id="fullText"></textarea>
-<div class="row">
-  <button id="grabFull" type="button">抓取全章</button>
+  <details id="settingsAdvanced">
+    <summary>進階（模型）</summary>
+    <label>影片 Provider
+      <select id="provider">
+        <option value="fal">fal</option>
+        <option value="pika" selected>pika</option>
+      </select>
+    </label>
+    <label>影片 Model
+      <input id="model" type="text" list="models" autocomplete="off" spellcheck="false">
+    </label>
+    <datalist id="models"></datalist>
+    <div class="pair">
+      <label>每段秒數
+        <input id="duration" type="number" min="1" step="1" value="3">
+      </label>
+      <label>解析度
+        <select id="resolution">
+          <option value="480p" selected>480p</option>
+          <option value="720p">720p</option>
+          <option value="1080p">1080p</option>
+        </select>
+      </label>
+    </div>
+    <label for="llmBaseUrl">文字 LLM Base URL</label>
+    <input id="llmBaseUrl" type="url" autocomplete="off" spellcheck="false" value="https://openrouter.ai/api/v1">
+    <label for="llmModel">文字 LLM Model</label>
+    <input id="llmModel" type="text" autocomplete="off" spellcheck="false" value="deepseek/deepseek-chat">
+  </details>
 </div>
-<div id="fullCount" class="note">0 字</div>
-<div class="row">
-  <button id="split" type="button">產生分鏡</button>
-</div>
-
-<div id="planHeader"></div>
-<div id="plan"></div>
-<button id="startBatch" type="button" hidden>開始生成</button>
-<div id="chapterStatus"></div>
-<div id="chapterResult"></div>
 <script type="module" src="popup.js"></script>
 </body>
 </html>

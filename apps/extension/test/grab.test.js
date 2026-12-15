@@ -15,9 +15,29 @@ test("pickText falls back to the article, then the container, then the body", ()
   assert.equal(pickText("", "", "", ""), "");
 });
 
-test("pickText collapses whitespace", () => {
-  assert.equal(pickText("  第一章\n\n  夜色\t很深。\r\n He   left.  ", "", "", ""), "第一章 夜色 很深。 He left.");
+test("pickText keeps paragraph breaks and collapses the whitespace around them", () => {
+  // A blank line stays a blank line, a line break stays a line break; runs of spaces and tabs
+  // become one space and never survive next to a line break.
+  assert.equal(pickText("  第一章\n\n  夜色\t很深。\r\n He   left.  ", "", "", ""), "第一章\n\n夜色 很深。\nHe left.");
+  assert.equal(pickText("one\n\n\n\n  \n two", "", "", ""), "one\n\ntwo");
+  assert.equal(pickText("one \t \n two", "", "", ""), "one\ntwo");
+  assert.equal(pickText("one\r\n\r\ntwo\rthree", "", "", ""), "one\n\ntwo\nthree");
+  assert.equal(pickText("a\u00a0\u3000 b", "", "", ""), "a b");
+  assert.equal(pickText("\n\n lead and trail \n\n", "", "", ""), "lead and trail");
+  // Whitespace alone is still nothing: the next source is used.
+  assert.equal(pickText(" \n\n\t ", "the article", "", ""), "the article");
 });
+
+/** What `pickText` does to whitespace, spelled out independently for the comparisons below. */
+function normalize(text) {
+  return text
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) => line.replace(/\s+/g, " ").trim())
+    .join("\n")
+    .replace(/\n{2,}/g, "\n\n")
+    .trim();
+}
 
 test("pickText truncates at 2000 characters", () => {
   assert.equal(MAX_CHARS, 2000);
@@ -43,7 +63,7 @@ test("pickText cuts at the limit argument; 2000 is only the default", () => {
   assert.equal(pickText("x".repeat(10), "", "", "", 10), "x".repeat(10));
   assert.equal(pickText("x".repeat(11), "", "", "", 10), "x".repeat(10));
   // The limit counts collapsed text, and still picks by priority before cutting.
-  assert.equal(pickText("  a \n\n b   c  ", "", "", "", 4), "a b ");
+  assert.equal(pickText("  a \n\n b   c  ", "", "", "", 4), "a\n\nb");
   assert.equal(pickText("", "article text", "container", "body", 7), "article");
   // The surrogate-pair rule follows the limit.
   assert.equal(pickText("x".repeat(49_999) + "😀", "", "", "", 50_000), "x".repeat(49_999));
@@ -174,7 +194,8 @@ test("the injected grabPageText is self-contained and agrees with pickText", () 
   }
   assert.equal(runInjected(cases[1]).length, 2000);
   // Spot checks, so the comparison above cannot pass by both sides being wrong together.
-  assert.equal(runInjected(cases[5]), CHAPTER.replace(/\s+/g, " ").slice(0, 2000));
+  assert.equal(runInjected(cases[5]), normalize(CHAPTER).slice(0, 2000));
+  assert.equal(runInjected(cases[0]), "picked\ntext");
   assert.equal(runInjected(cases[6]), "picked");
   assert.equal(runInjected(cases[7]), "an article");
   assert.equal(runInjected(cases[8]), "the body");
@@ -203,21 +224,22 @@ test("the injected grabPageText takes its limit as an argument and agrees with p
     assert.ok(runInjected(page).length <= 2000);
   }
   // Spot checks, so the comparison above cannot pass by both sides being wrong together.
-  const clean = novel.replace(/\s+/g, " ").trim();
+  const clean = normalize(novel);
   assert.ok(clean.length > 50_000);
+  assert.ok(clean.startsWith("第一章\n\n他推開門，走進了雨裡。\n他推開門"));
   assert.equal(runInjected(pages[0], 50_000), clean.slice(0, 50_000));
   assert.equal(runInjected(pages[3], 50_000).length, 50_000);
   assert.equal(runInjected(pages[3], 100_000), clean);
   assert.equal(runInjected(pages[3]).length, 2000);
   assert.equal(runInjected(pages[4], 50_000), "x".repeat(49_999));
-  assert.equal(runInjected(pages[5], 50_000), "picked text");
+  assert.equal(runInjected(pages[5], 50_000), "picked\ntext");
 });
 
 test("the injected grabPageText source names nothing outside its own body", () => {
   const source = grabPageText.toString();
   assert.match(source, /^function grabPageText\(limit = 2000\) \{/);
   // Its limit is the parameter: the module-level constants would not exist in the page.
-  assert.equal(/\bMAX_CHARS\b|\bMIN_CONTAINER_CHARS\b|\btruncate\(|\bpickText\(|\bpickContainer\(/.test(source), false);
+  assert.equal(/\bMAX_CHARS\b|\bMIN_CONTAINER_CHARS\b|\btruncate\(|\btidy\(|\bpickText\(|\bpickContainer\(/.test(source), false);
 });
 
 test("the injected grabPageText reads a container's textContent when innerText is missing", () => {
@@ -233,4 +255,18 @@ test("the injected grabPageText reads a container's textContent when innerText i
   };
   const injected = new Function("window", "document", `return (${grabPageText.toString()})();`);
   assert.equal(injected(page.window, page.document), pickText("", "", CHAPTER, ""));
+});
+
+test("the injected grabPageText keeps paragraph breaks, the same way pickText does", () => {
+  const chapter = "第一章  夜\r\n\r\n\r\n  他推開門，\t走進了雨裡。 \n她在橋下等。\n\n\n\n「來了？」  ";
+  const expected = "第一章 夜\n\n他推開門， 走進了雨裡。\n她在橋下等。\n\n「來了？」";
+  assert.equal(pickText(chapter, "", "", ""), expected);
+  for (const page of [{ selection: chapter }, { articles: [chapter] }, { containers: [{ text: chapter.repeat(8) }] }, { body: chapter }]) {
+    const source = page.containers ? chapter.repeat(8) : chapter;
+    assert.equal(runInjected(page, 50_000), normalize(source));
+  }
+  assert.equal(runInjected({ body: chapter }, 50_000), expected);
+  // The cut counts the normalized text, and never leaves half a surrogate pair.
+  assert.equal(runInjected({ body: "ab\n\n\n😀" }, 5), "ab\n\n");
+  assert.equal(runInjected({ body: "ab\n\n\n😀" }, 6), "ab\n\n😀");
 });
