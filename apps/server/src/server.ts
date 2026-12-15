@@ -6,8 +6,8 @@ import { join } from "node:path";
 
 import { FalProvider, PikaProvider } from "../../../packages/providers/src/index.ts";
 import type { Job, VideoProvider, VideoRequest } from "../../../packages/providers/src/index.ts";
-import { splitScenes } from "./llm.ts";
-import type { MatureMode, ScenePlan } from "./llm.ts";
+import { LlmRefusalError, MAX_TRANSLATE_CHARS, TRANSLATE_LANGUAGES, isTargetLang, splitScenes, translateText } from "./llm.ts";
+import type { LlmConfig, MatureMode, ScenePlan, Translation } from "./llm.ts";
 import { FfmpegMissingError, stitchClips } from "./stitch.ts";
 import type { FfmpegRunner } from "./stitch.ts";
 import { TEST_PAGE } from "./testpage.ts";
@@ -24,8 +24,10 @@ export interface ServerOptions {
   maxBatches?: number;
   /** Sink for request log lines (`METHOD path status ms`). Default `console.log`. */
   log?: (line: string) => void;
-  /** `fetch` used for the scene-splitting LLM call. Default: the global `fetch`. */
+  /** `fetch` used for the LLM calls (`/split`, `/translate`). Default: the global `fetch`. */
   llmFetch?: typeof fetch;
+  /** Give up on an LLM call after this long. Default: 120 s. */
+  llmTimeoutMs?: number;
   /** Runs ffmpeg for stitching. Default: `ffmpeg` from PATH. */
   ffmpeg?: FfmpegRunner;
 }
@@ -89,7 +91,7 @@ const SCENE_PATH = /^\/batches\/([^/]+)\/scenes\/([^/]+)$/;
  * server drives the adapters with it. Nothing listens until the caller calls `.listen()`.
  *
  * Provider keys live only in the in-memory job and batch records; an LLM key is used for its
- * one `/split` call and not kept at all. Keys are never logged, never persisted and never
+ * one `/split` or `/translate` call and not kept at all. Keys are never logged, never persisted and never
  * sent back.
  */
 export function createServer(opts: ServerOptions = {}): http.Server {
@@ -224,19 +226,9 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     if (!isNonEmptyString(text) || text.length > MAX_SPLIT_TEXT_CHARS) {
       return sendJson(res, 400, { error: `text must be a string of 1 to ${MAX_SPLIT_TEXT_CHARS} characters` });
     }
-    const llm = asRecord(input.llm);
+    const llm = readLlm(input, res);
     if (!llm) {
-      return sendJson(res, 400, { error: "llm must be an object: { apiKey, baseUrl, model }" });
-    }
-    for (const field of ["apiKey", "baseUrl", "model"]) {
-      if (!isNonEmptyString(llm[field])) {
-        return sendJson(res, 400, { error: `llm.${field} must be a non-empty string` });
-      }
-    }
-    const apiKey = (llm.apiKey as string).trim();
-    const baseUrl = (llm.baseUrl as string).trim();
-    if (!isApiBaseUrl(baseUrl)) {
-      return sendJson(res, 400, { error: "llm.baseUrl must be an http:// or https:// URL without query or fragment" });
+      return;
     }
     if (targetScenes !== undefined && !(Number.isInteger(targetScenes) && (targetScenes as number) > 0)) {
       return sendJson(res, 400, { error: "targetScenes must be a positive integer" });
@@ -246,14 +238,46 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     }
     let plan: ScenePlan;
     try {
-      plan = await splitScenes(text, { apiKey, baseUrl, model: (llm.model as string).trim() }, llmFetch, {
+      plan = await splitScenes(text, llm, llmFetch, {
         targetScenes: targetScenes as number | undefined,
         mature: mature as MatureMode | undefined,
+        timeoutMs: opts.llmTimeoutMs,
       });
     } catch (err) {
-      return sendJson(res, 502, { error: redact(errorMessage(err, "LLM request failed"), apiKey) });
+      return sendJson(res, 502, { error: redact(errorMessage(err, "LLM request failed"), llm.apiKey) });
     }
     sendJson(res, 200, { style: plan.style, scenes: plan.scenes });
+  }
+
+  /**
+   * `POST /translate`: one LLM call translates one bounded segment; the caller cuts a longer
+   * text into segments and sends them one by one. The LLM key is not kept.
+   */
+  async function translate(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const input = await readJsonObject(req, res);
+    if (!input) {
+      return;
+    }
+    const { text, targetLang } = input;
+    if (!isNonEmptyString(text) || text.length > MAX_TRANSLATE_CHARS) {
+      return sendJson(res, 400, { error: `text must be a string of 1 to ${MAX_TRANSLATE_CHARS} characters` });
+    }
+    const llm = readLlm(input, res);
+    if (!llm) {
+      return;
+    }
+    if (!isTargetLang(targetLang)) {
+      return sendJson(res, 400, { error: `targetLang must be one of: ${Object.keys(TRANSLATE_LANGUAGES).join(", ")}` });
+    }
+    let translation: Translation;
+    try {
+      translation = await translateText(text, llm, targetLang, llmFetch, { timeoutMs: opts.llmTimeoutMs });
+    } catch (err) {
+      // A refusal is the model's answer to this text (422); everything else is a failed call (502).
+      const status = err instanceof LlmRefusalError ? 422 : 502;
+      return sendJson(res, status, { error: redact(errorMessage(err, "LLM request failed"), llm.apiKey) });
+    }
+    sendJson(res, 200, translation);
   }
 
   /** `POST /batches`: submit one job per scene, in order. */
@@ -500,7 +524,7 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     const batchMatch = BATCH_PATH.exec(path);
     const sceneMatch = SCENE_PATH.exec(path);
     const allowed =
-      path === "/generate" || path === "/split" || path === "/batches"
+      path === "/generate" || path === "/split" || path === "/translate" || path === "/batches"
         ? ["POST"]
         : path === "/" || path === "/health" || jobMatch
           ? ["GET"]
@@ -528,6 +552,9 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     }
     if (path === "/split") {
       return split(req, res);
+    }
+    if (path === "/translate") {
+      return translate(req, res);
     }
     if (path === "/batches") {
       return createBatch(req, res);
@@ -718,6 +745,27 @@ function redact(text: string, apiKey: string): string {
 
 function errorMessage(err: unknown, fallback = "provider request failed"): string {
   return err instanceof Error && err.message !== "" ? err.message : fallback;
+}
+
+/** The `llm` object of a request body, trimmed, or `undefined` after answering 400. */
+function readLlm(input: Record<string, unknown>, res: http.ServerResponse): LlmConfig | undefined {
+  const llm = asRecord(input.llm);
+  if (!llm) {
+    sendJson(res, 400, { error: "llm must be an object: { apiKey, baseUrl, model }" });
+    return undefined;
+  }
+  for (const field of ["apiKey", "baseUrl", "model"]) {
+    if (!isNonEmptyString(llm[field])) {
+      sendJson(res, 400, { error: `llm.${field} must be a non-empty string` });
+      return undefined;
+    }
+  }
+  const baseUrl = (llm.baseUrl as string).trim();
+  if (!isApiBaseUrl(baseUrl)) {
+    sendJson(res, 400, { error: "llm.baseUrl must be an http:// or https:// URL without query or fragment" });
+    return undefined;
+  }
+  return { apiKey: (llm.apiKey as string).trim(), baseUrl, model: (llm.model as string).trim() };
 }
 
 /** An API root that `/chat/completions` can be appended to: http(s), no query, no fragment. */
