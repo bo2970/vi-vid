@@ -2,4 +2,17 @@ export type { Job, JobStatus, ProviderCapabilities, VideoProvider, VideoRequest 
 export { MockProvider } from "./mock.ts";
 export { FalProvider } from "./fal.ts";
 export { PikaProvider } from "./pika.ts";
+export {
+  COMFY_BENCHMARK,
+  COMFY_DEFAULT_BASE_URL,
+  COMFY_DEFAULT_MIN_FREE_BYTES,
+  COMFY_LIMITS,
+  COMFY_MODEL,
+  ComfyProvider,
+  WAN22_TI2V_5B_WORKFLOW,
+  comfyFrames,
+  estimateComfySeconds,
+  estimateComfyTime,
+} from "./comfy.ts";
+export type { ComfyNode, ComfyOptions, ComfyTimeEstimate, ComfyWorkflow } from "./comfy.ts";
 export { waitForVideo } from "./job.ts";
