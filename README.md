@@ -144,6 +144,13 @@ Update the popup and the server together. `POST /translate`, which the three-car
 2026-12-15 used for its middle card, is gone (`404`); the rest of that popup still works
 against this server.
 
+## Local models (planned, not shipped)
+
+The owner wants ViVid to also try generating video with **local models**. Imported `~/video-lab/`
+measurements live in `docs/research/` (36 GB M4 Max: FastMetal-5B, H3 Trim INT6, Qwen4 3-bit
+storyboards); the planned `local` provider and the open decisions are in
+`docs/briefs/011-local-model-track.md`. Cloud BYOK remains the shipped path.
+
 ## Run
 
     node --test packages/providers apps/server apps/extension     # hermetic: no network, no keys

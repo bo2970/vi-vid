@@ -3,6 +3,21 @@
 Product and design calls for ViVid, newest first. The owner makes these calls; agents record
 them here so briefs can cite them.
 
+## 2026-12-16 — Project scope includes local-model video generation
+
+Owner: 「之後這個專案不止開發插件也要嘗試用本地端模型生成影片」 and 「把這個 folder `~/video-lab/` 的內容也涵蓋進去」. Both notes were imported verbatim into
+`docs/research/`; the iPad/KVM note is adjacent hardware context, not part of ViVid's product
+path.
+
+- Cloud BYOK (Pika/fal) stays the shipped route. A `local` provider is a future alternative
+  behind the same `Job` contract — see brief 011. Nothing is implemented yet.
+- Measured context: FastMetal-5B ≈ 11 s compute per finished second (volume tier, weak cross-shot
+  consistency → first-frame anchoring); H3 Trim INT6 ≈ 10.4 min for a 5.17 s clip with native
+  audio (quality tier); Qwen4 3-bit storyboards at 76 tok/s but its alignment can append a refusal
+  to explicit text. Local weights have no prompt moderation; the operator owns 18+ responsibility.
+- Owner decisions needed before implementation: which machine runs inference, which tier first
+  (volume vs quality), where it appears in the UI, and who manages 18–33 GB model storage.
+
 ## 2026-12-16 — Translation is removed; the popup is two functions
 
 The owner's decision: 「算了 翻譯拿掉好了 感覺網頁都已經有翻譯的功能了」 (brief 010). Web pages
