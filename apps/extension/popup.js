@@ -1,18 +1,16 @@
 // Popup wiring: DOM and chrome.* only. The rules live in api.js and grab.js.
 //
-// One flow, three cards sharing one text: ① 抓出文本 → ② 翻譯 (optional, for reading) →
-// ③ 製作影片 (always from the original text). Keys, models and every other knob live in the
-// settings view, which is this same document with the main view hidden — so nothing typed or
-// running is lost by opening it.
+// One flow, two cards sharing one text: ① 抓出文本 → ② 製作影片. Keys, models and every other
+// knob live in the settings view, which is this same document with the main view hidden — so
+// nothing typed or running is lost by opening it.
 import {
   DEFAULT_PROVIDER,
   DEFAULT_SERVER_URL,
-  DEFAULT_TARGET_LANG,
   MAX_COST_POLLS,
   MAX_POLL_ERRORS,
   MODELS,
   PERSISTED,
-  TARGET_LANGS,
+  RETIRED_KEYS,
   batchVideoUrl,
   buildGenerateBody,
   clipText,
@@ -23,16 +21,12 @@ import {
   getBatch,
   getJob,
   health,
-  joinTranslation,
   maskKey,
   pollUntilDone,
   regenerateScene,
   remoteHost,
-  segmentText,
   splitText,
   stitchBatch,
-  translateSegments,
-  translationProgress,
   videoUrl,
 } from "./api.js";
 import { grabPageText } from "./grab.js";
@@ -51,15 +45,14 @@ const DEFAULT_LLM_MODEL = "deepseek/deepseek-chat";
 /** Drafts typed into a textarea are saved this long after the last keystroke. */
 const SAVE_DELAY_MS = 300;
 /**
- * State kept in `chrome.storage.local` next to the fields of `PERSISTED`: the translation, the
- * scene plan with its batch, and the last single clip. No key is ever part of these.
+ * State kept in `chrome.storage.local` next to the fields of `PERSISTED`: the scene plan with
+ * its batch, and the last single clip. No key is ever part of these.
  */
-const TRANSLATION_KEY = "translationDraft";
 const CHAPTER_KEY = "chapterDraft";
 const SINGLE_KEY = "singleJob";
 
 const NEED_VIDEO_KEY = "還沒有影片 API key：請貼在這裡，按「完成」後再試一次。";
-const NEED_LLM_KEY = "翻譯和整章分鏡需要文字 LLM 的 API key：請貼在這裡，按「完成」後再試一次。";
+const NEED_LLM_KEY = "整章分鏡需要文字 LLM 的 API key：請貼在這裡，按「完成」後再試一次。";
 
 const $ = (id) => document.getElementById(id);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -122,7 +115,7 @@ function flushSave(name) {
 async function restore() {
   let saved = {};
   try {
-    saved = await chrome.storage.local.get([...PERSISTED, TRANSLATION_KEY, CHAPTER_KEY, SINGLE_KEY]);
+    saved = await chrome.storage.local.get([...PERSISTED, CHAPTER_KEY, SINGLE_KEY]);
   } catch {
     // Nothing saved yet, or storage is unavailable: the defaults stand.
   }
@@ -290,202 +283,22 @@ function textChanged() {
   const count = $("mainText").value.length;
   const over = count > MAX_SPLIT_CHARS;
   show($("textCount"), over ? `${count} 字（超過上限 ${MAX_SPLIT_CHARS} 字）` : `${count} 字`, over);
-  renderTranslation();
 }
 
-// ---- ② 翻譯: for reading and copying; the video never uses it ---------------------------------
-
-const translation = {
-  /** The text that was translated, and into what. */
-  source: "",
-  targetLang: "",
-  /** `source` cut into segments, and what became of each (see `translateSegments`). */
-  segments: [],
-  results: [],
-  busy: false,
-};
-
-/** The user's own text LLM, or `undefined` after opening the settings because its key is missing. */
-function llmConfig() {
-  if (!requireKey("llmApiKey", NEED_LLM_KEY)) {
-    return undefined;
-  }
-  return {
-    apiKey: $("llmApiKey").value.trim(),
-    baseUrl: $("llmBaseUrl").value.trim() || DEFAULT_LLM_BASE_URL,
-    model: $("llmModel").value.trim() || DEFAULT_LLM_MODEL,
-  };
-}
-
-function languageName(code) {
-  return TARGET_LANGS.find(([value]) => value === code)?.[1] ?? code;
-}
-
-function saveTranslation() {
-  if (translation.segments.length === 0) {
-    storeRemove(TRANSLATION_KEY);
-    return;
-  }
-  storeSet(TRANSLATION_KEY, {
-    source: translation.source,
-    targetLang: translation.targetLang,
-    // A segment caught mid-flight is simply not translated yet.
-    results: translation.results.map((result) =>
-      result?.status === "done" || result?.status === "failed" ? result : { status: "pending" },
-    ),
-  });
-}
-
-function restoreTranslation(saved) {
-  if (!saved || typeof saved.source !== "string" || !Array.isArray(saved.results)) {
-    return;
-  }
-  const segments = segmentText(saved.source);
-  if (segments.length === 0 || segments.length !== saved.results.length) {
-    return; // cut differently than when it was saved: the pieces no longer line up
-  }
-  translation.source = saved.source;
-  translation.targetLang = typeof saved.targetLang === "string" ? saved.targetLang : DEFAULT_TARGET_LANG;
-  translation.segments = segments;
-  translation.results = saved.results;
-  if (TARGET_LANGS.some(([code]) => code === translation.targetLang)) {
-    $("targetLang").value = translation.targetLang;
-  }
-}
-
-function renderTranslation() {
-  const { busy, results, segments } = translation;
-  const has = segments.length > 0;
-  const { total, done, failed, short, costUsd } = translationProgress(results);
-  $("translate").disabled = busy;
-  $("translate").textContent = has ? "重新翻譯" : "翻譯";
-  $("translationBox").hidden = !has;
-  $("retryFailed").hidden = busy || !has || done === total;
-  if (!has) {
-    $("translateParts").replaceChildren();
-    return;
-  }
-  const joined = joinTranslation(results);
-  if ($("translation").value !== joined) {
-    $("translation").value = joined;
-  }
-
-  const language = languageName(translation.targetLang);
-  let line = busy
-    ? `翻譯中（${language}）… ${done}/${total} 段`
-    : done === total
-      ? `翻譯完成（${language}）：${done}/${total} 段`
-      : `已翻譯 ${done}/${total} 段（${language}），${total - done} 段未完成`;
-  if (typeof costUsd === "number") {
-    line += `・花費 $${costUsd.toFixed(4)}`;
-  }
-  if (!busy && translation.source !== $("mainText").value) {
-    line += "\n原文在翻譯之後改過：這是舊文字的譯文。";
-  }
-  show($("translateStatus"), line, !busy && (failed > 0 || short > 0));
-
-  // Only the segments that need a look are listed: the failed ones, and replies too short to be a translation.
-  const rows = [];
-  results.forEach((result, index) => {
-    const failedHere = result?.status === "failed";
-    if (!failedHere && !(result?.status === "done" && result.short)) {
-      return;
-    }
-    const text = document.createElement("span");
-    text.className = "error";
-    text.textContent = failedHere
-      ? `第 ${index + 1} 段失敗：${result.error || "no error reported"}`
-      : `第 ${index + 1} 段的譯文異常地短，可能不是完整的翻譯`;
-    const retry = document.createElement("button");
-    retry.type = "button";
-    retry.textContent = "重試";
-    retry.disabled = busy;
-    retry.addEventListener("click", () => runTranslation([index]));
-    const row = document.createElement("div");
-    row.className = "part";
-    row.append(text, retry);
-    rows.push(row);
-  });
-  $("translateParts").replaceChildren(...rows);
-}
-
-/** 翻譯: cut the text into segments and translate them all, from scratch. */
-async function translateAll() {
-  if (translation.busy) {
-    return;
-  }
-  const text = $("mainText").value;
-  if (text.trim() === "") {
-    show($("translateStatus"), "請先抓取或貼上文字", true);
-    return;
-  }
-  if (!llmConfig()) {
-    return;
-  }
-  translation.source = text;
-  translation.targetLang = $("targetLang").value;
-  translation.segments = segmentText(text);
-  translation.results = [];
-  show($("copyStatus"), "");
-  await runTranslation();
-}
-
-/** Translate the segments in `only`, or without it every segment that is not done yet. */
-async function runTranslation(only) {
-  if (translation.busy || translation.segments.length === 0) {
-    return;
-  }
-  const llm = llmConfig();
-  if (!llm) {
-    return;
-  }
-  translation.busy = true;
-  renderTranslation();
-  try {
-    translation.results = await translateSegments(serverUrl(), translation.segments, {
-      llm,
-      targetLang: translation.targetLang,
-      results: translation.results,
-      only,
-      onUpdate(_index, _result, results) {
-        translation.results = results;
-        renderTranslation();
-        saveSoon(TRANSLATION_KEY, saveTranslation);
-      },
-    });
-  } finally {
-    translation.busy = false;
-    renderTranslation();
-    saveSoon(TRANSLATION_KEY, saveTranslation);
-    flushSave(TRANSLATION_KEY);
-  }
-}
-
-async function copyTranslation() {
-  const box = $("translation");
-  try {
-    await navigator.clipboard.writeText(box.value);
-  } catch {
-    box.select();
-    document.execCommand("copy");
-  }
-  show($("copyStatus"), "已複製");
-}
-
-// ---- ③ 製作影片 ------------------------------------------------------------------------------
+// ---- ② 製作影片 ------------------------------------------------------------------------------
 
 function isSingle() {
   return $("quickSingle").checked;
 }
 
-/** Show the half of ③ that belongs to the chosen path, and what that path will cost. */
+/** Show the half of ② that belongs to the chosen path, and what that path will cost. */
 function updateMode() {
   const single = isSingle();
   $("singleArea").hidden = !single;
   $("chapterArea").hidden = single;
   $("modeNote").textContent = single
-    ? `只用原文的前 ${SINGLE_CHARS} 字生成一支短片；不需要文字 LLM 的 key。`
-    : "整章：先把原文拆成分鏡，確認段數和預估費用後，每段各生成一支短片，再合併成一支影片。";
+    ? `只用文字的前 ${SINGLE_CHARS} 字生成一支短片；不需要文字 LLM 的 key。`
+    : "整章：先把文字拆成分鏡，確認段數和預估費用後，每段各生成一支短片，再合併成一支影片。";
   if (single) {
     const cost = estimateCost([0], $("provider").value, $("duration").value, $("resolution").value);
     $("estimate").textContent = cost === undefined ? "費用依模型而定" : `預估 ≈$${cost.toFixed(2)}（一支短片）`;
@@ -829,7 +642,19 @@ async function batchOp(operation) {
   }
 }
 
-/** 製作影片 (整章): `POST /split` with the original text and the user's own LLM, then show the plan to confirm. */
+/** The user's own text LLM, or `undefined` after opening the settings because its key is missing. */
+function llmConfig() {
+  if (!requireKey("llmApiKey", NEED_LLM_KEY)) {
+    return undefined;
+  }
+  return {
+    apiKey: $("llmApiKey").value.trim(),
+    baseUrl: $("llmBaseUrl").value.trim() || DEFAULT_LLM_BASE_URL,
+    model: $("llmModel").value.trim() || DEFAULT_LLM_MODEL,
+  };
+}
+
+/** 製作影片 (整章): `POST /split` with the text and the user's own LLM, then show the plan to confirm. */
 async function makePlan() {
   const text = $("mainText").value;
   if (text.trim() === "") {
@@ -1096,15 +921,6 @@ function refreshMain() {
   updateChapter();
 }
 
-for (const id of ["targetLang", "defaultTargetLang"]) {
-  for (const [code, label] of TARGET_LANGS) {
-    const option = document.createElement("option");
-    option.value = code;
-    option.textContent = label;
-    $(id).appendChild(option);
-  }
-  $(id).value = DEFAULT_TARGET_LANG;
-}
 $("provider").value = DEFAULT_PROVIDER;
 useProvider();
 
@@ -1136,9 +952,6 @@ $("provider").addEventListener("change", () => {
   useProvider();
   saveField("model"); // the provider's default model replaced whatever was saved
 });
-$("defaultTargetLang").addEventListener("change", () => {
-  $("targetLang").value = $("defaultTargetLang").value;
-});
 // The estimates follow the provider, the duration and the resolution.
 for (const id of ["provider", "duration", "resolution"]) {
   $(id).addEventListener("input", updateChapter);
@@ -1149,17 +962,13 @@ $("mainText").addEventListener("input", textChanged);
 $("grabFull").addEventListener("click", () => grab($("grabFull"), FULL_GRAB_CHARS));
 $("grab").addEventListener("click", () => grab($("grab"), SINGLE_CHARS));
 
-$("translate").addEventListener("click", translateAll);
-$("retryFailed").addEventListener("click", () => runTranslation());
-$("copyTranslation").addEventListener("click", copyTranslation);
-
 $("quickSingle").addEventListener("change", updateMode);
 $("makeVideo").addEventListener("click", () => (isSingle() ? singleOp(startSingle) : chapterOp(makePlan)));
 $("startBatch").addEventListener("click", () => batchOp(startBatch));
 
 const saved = await restore();
-$("targetLang").value = $("defaultTargetLang").value;
-restoreTranslation(saved[TRANSLATION_KEY]);
+// What a removed feature left in storage goes with it.
+chrome.storage.local.remove(RETIRED_KEYS).catch(() => {});
 restoreChapter(saved[CHAPTER_KEY]);
 renderPlan();
 refreshMain();

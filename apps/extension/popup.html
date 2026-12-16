@@ -17,7 +17,6 @@
   .card { margin-top: 10px; padding: 10px; border: 1px solid #ddd; border-radius: 8px; }
   .step { display: inline-flex; width: 20px; height: 20px; align-items: center; justify-content: center;
           border-radius: 50%; background: #222; color: #fff; font-size: 12px; }
-  .optional { font-weight: 400; font-size: 12px; color: #666; }
   .row { display: flex; gap: 6px; align-items: center; margin-top: 6px; }
   .row input, .row select, .grow { flex: 1; }
   .row button { white-space: nowrap; }
@@ -34,11 +33,7 @@
   .check input { width: auto; display: inline-block; }
   #textCount { text-align: right; margin-top: 0; }
   #notes { min-height: 48px; }
-  #translation { margin-top: 8px; min-height: 120px; background: #fafafa; }
-  #grabStatus, #translateStatus, #status, #cost, #chapterStatus, #healthResult { margin-top: 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
-  .part { margin-top: 4px; display: flex; gap: 6px; align-items: baseline; justify-content: space-between; }
-  .part span { overflow-wrap: anywhere; }
-  .part button { white-space: nowrap; }
+  #grabStatus, #status, #cost, #chapterStatus, #healthResult { margin-top: 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
   video { display: block; margin-top: 10px; width: 100%; }
   #result a, #chapterResult a { display: inline-block; margin-top: 6px; }
   details { margin-top: 8px; }
@@ -83,26 +78,7 @@
   </section>
 
   <section class="card">
-    <h2><span class="step">2</span>翻譯<span class="optional">（可選）</span></h2>
-    <div class="row">
-      <select id="targetLang" aria-label="目標語言"></select>
-      <button id="translate" type="button">翻譯</button>
-    </div>
-    <div class="note">譯文只供閱讀與複製；影片一律用原文製作。</div>
-    <div id="translateStatus"></div>
-    <div id="translateParts"></div>
-    <div id="translationBox" hidden>
-      <textarea id="translation" readonly spellcheck="false"></textarea>
-      <div class="row">
-        <button id="copyTranslation" type="button">複製譯文</button>
-        <button id="retryFailed" type="button" hidden>重試未完成的段落</button>
-        <span id="copyStatus" class="note grow"></span>
-      </div>
-    </div>
-  </section>
-
-  <section class="card">
-    <h2><span class="step">3</span>製作影片</h2>
+    <h2><span class="step">2</span>製作影片</h2>
     <label class="check"><input id="quickSingle" type="checkbox"> 快速單支</label>
     <div id="modeNote" class="note"></div>
     <details id="videoAdvanced">
@@ -161,11 +137,8 @@
     <span id="llmApiKeySaved" class="note grow"></span>
     <button id="llmApiKeyClear" type="button" hidden>清除</button>
   </div>
-  <div class="note">翻譯與整章分鏡用；「快速單支」不需要。</div>
+  <div class="note">整章分鏡用；「快速單支」不需要。</div>
   <div class="note">金鑰以明文存在這個瀏覽器（chrome.storage.local），而且每次都會送到上面的 Server URL。畫面上遮住只是不讓旁人看到，不是加密。</div>
-
-  <label for="defaultTargetLang">預設翻譯語言</label>
-  <select id="defaultTargetLang"></select>
 
   <label for="llmMature">18+ 段落處理</label>
   <select id="llmMature">
