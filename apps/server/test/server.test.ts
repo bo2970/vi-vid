@@ -955,3 +955,62 @@ test("a local provider's batch is polled one scene at a time; a cloud batch is s
   assert.equal(failed.status, 502);
   assert.deepEqual(failed.json, { error: "ComfyUI went away" });
 });
+
+test("comfy: a scene that is deleted or replaced, or whose batch is evicted, is dropped from the queue if it had not started", async (t) => {
+  const fake = fakeComfyUi();
+  const { call } = await startLocal(t, fake, { maxBatches: 1 });
+  const scenes = (...prompts: string[]) => prompts.map((prompt) => ({ prompt }));
+  const sent = () => fake.prompts.map((prompt) => prompt.text);
+
+  const batch = await call("POST", "/batches", { provider: "comfy", scenes: scenes("a1", "a2", "a3", "a4") });
+  const [, a2, a3] = batch.json.scenes.map((scene: { id: string }) => scene.id);
+  assert.deepEqual(sent(), ["a1"]);
+
+  // Deleted while waiting: never rendered.
+  assert.equal((await call("DELETE", `/batches/${batch.json.id}/scenes/${a2}`)).status, 200);
+  // Replaced while waiting: only the new prompt is rendered, at the back of the queue.
+  assert.equal((await call("POST", `/batches/${batch.json.id}/scenes/${a3}`, { prompt: "a3, rewritten" })).status, 200);
+
+  fake.finish();
+  await call("GET", `/batches/${batch.json.id}`);
+  fake.finish();
+  await call("GET", `/batches/${batch.json.id}`);
+  assert.deepEqual(sent(), ["a1", "a4", "a3, rewritten"]);
+
+  // A second batch evicts the first (maxBatches: 1): what the first still had waiting goes with it.
+  const again = await call("POST", `/batches/${batch.json.id}/scenes/${a3}`, { prompt: "a3, once more" });
+  assert.equal(again.status, 200, "queued behind the clip that is rendering");
+  const next = await call("POST", "/batches", { provider: "comfy", scenes: scenes("b1", "b2") });
+  assert.equal(next.status, 201);
+  assert.equal((await call("GET", `/batches/${batch.json.id}`)).status, 404);
+
+  fake.finish(); // "a3, rewritten" was already in ComfyUI: it runs to the end
+  await call("GET", `/batches/${next.json.id}`);
+  fake.finish();
+  await call("GET", `/batches/${next.json.id}`);
+  fake.finish();
+  assert.equal((await call("GET", `/batches/${next.json.id}`)).json.status, "done");
+  assert.deepEqual(sent(), ["a1", "a4", "a3, rewritten", "b1", "b2"], "the evicted batch's waiting scene was never sent");
+  assert.equal(fake.state.maxInFlight, 1);
+});
+
+test("abandoning a job never breaks the request: a provider without cancel, or one whose cancel fails, is left alone", async (t) => {
+  let cancelled = 0;
+  const plain = stubProvider({ submit: async () => ({ provider: "stub", jobId: "plain", status: "queued" }) });
+  const failing = {
+    ...stubProvider({ submit: async () => ({ provider: "stub", jobId: "failing", status: "queued" }) }),
+    cancel: async () => {
+      cancelled += 1;
+      throw new Error("cancel blew up");
+    },
+  };
+  const { call } = await start(t, { providers: { pika: () => plain, fal: () => failing } });
+  for (const provider of ["pika", "fal"]) {
+    const batch = await call("POST", "/batches", { provider, apiKey: KEY, model: "m", scenes: [{ prompt: "one" }, { prompt: "two" }] });
+    const [first] = batch.json.scenes.map((scene: { id: string }) => scene.id);
+    const gone = await call("DELETE", `/batches/${batch.json.id}/scenes/${first}`);
+    assert.equal(gone.status, 200, provider);
+    assert.deepEqual(gone.json, { ok: true });
+  }
+  assert.equal(cancelled, 1);
+});

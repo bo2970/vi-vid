@@ -143,6 +143,27 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     }
   }
 
+  /**
+   * A job nobody will ask about again (its scene was deleted or replaced, its batch evicted).
+   * A provider that can drop work it has not started is told so — local generation would
+   * otherwise spend minutes on a clip no one can reach. Best effort: never an error.
+   */
+  function abandonJob(record: JobRecord): void {
+    if (isTerminal(record.job.status)) {
+      return;
+    }
+    try {
+      const provider = providers[record.providerId](record.apiKey) as VideoProvider & {
+        cancel?: (job: Job) => unknown;
+      };
+      if (typeof provider.cancel === "function") {
+        Promise.resolve(provider.cancel(record.job)).catch(() => {});
+      }
+    } catch {
+      // The job is gone from this server either way.
+    }
+  }
+
   /** Poll the provider and keep the refreshed job. Throws on a transport error. */
   async function refreshJob(record: JobRecord): Promise<void> {
     // Terminal jobs are polled too: pika settles the cost after the clip is done. The one
@@ -341,6 +362,7 @@ export function createServer(opts: ServerOptions = {}): http.Server {
         break;
       }
       for (const scene of oldest[1].scenes) {
+        abandonJob(scene.record);
         jobs.delete(scene.id);
       }
       batches.delete(oldest[0]);
@@ -485,6 +507,7 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     if (batches.get(batchId) !== batch || !batch.scenes.includes(scene)) {
       return sendJson(res, 404, { error: "unknown scene" }); // deleted or evicted while submitting
     }
+    abandonJob(scene.record); // the job being replaced, if it had not finished
     scene.request = request;
     scene.record = record;
     scene.costPolls = 0;
@@ -502,6 +525,7 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     if (index === -1) {
       return sendJson(res, 404, { error: "unknown scene" });
     }
+    abandonJob(batch.scenes[index].record);
     batch.scenes.splice(index, 1);
     jobs.delete(sceneId);
     invalidateStitch(batch);
