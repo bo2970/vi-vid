@@ -33,6 +33,14 @@ supply any local model id and use the existing `mature: "off"` (faithful) mode.
   weights to the configured ComfyUI models directory → make that model selectable. Downloads are
   large (10–33 GB) and must show progress/ETA and be cancellable; never silently re-download.
   Do not sum HF `siblings[].size` for the estimate (repo main branch can overstate by ~4×).
+- **Default scene-splitting model = Qwen4-35B-A3B 3-bit**, chosen like the Wan2.2 video default.
+  Evidence in `docs/research/2026-12-12-video-gen-experiments.md`: 76.4 tok/s, 24.6 GB peak,
+  coherent zh-Hant, a usable 4-shot storyboard JSON. Known issue: on explicit source text it
+  emitted the full plan and then appended a canned refusal; keep `mature: "adapt"` default and
+  the cinematic-register framing, and allow any local model id + `mature: "off"` as an override.
+  Runtime: Ollama-compatible `/v1` endpoint (fallback: llama.cpp server if only a GGUF exists) —
+  verify availability on the Spark. The first Spark run must record refusal count and plan
+  quality for three prompts: neutral, explicit, and a long chapter.
 - **Uncensored models**: do not endorse, pin or download a specific "uncensored" model. Accept
   any local model id/base URL the user configures; `mature: "off"` skips the implied-moment
   rule. Document that local open weights have no provider moderation, and that the user owns

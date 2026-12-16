@@ -48,6 +48,11 @@ path.
   consistency → first-frame anchoring); H3 Trim INT6 ≈ 10.4 min for a 5.17 s clip with native
   audio (quality tier); Qwen4 3-bit storyboards at 76 tok/s but its alignment can append a refusal
   to explicit text. Local weights have no prompt moderation; the operator owns 18+ responsibility.
+- Scene-splitting default (2026-12-16): **Qwen4-35B-A3B 3-bit** via an Ollama-compatible local
+  endpoint, chosen like the Wan2.2 video default. Measured on our 36 GB box: 76.4 tok/s,
+  24.6 GB peak, coherent zh-Hant, usable 4-shot storyboard JSON. It appended a canned refusal
+  after an explicit-source plan — keep `mature: "adapt"` default, and let the owner override
+  the model id + `mature: "off"` for unfiltered backends.
 - Owner decisions needed before implementation: which machine runs inference, which tier first
   (volume vs quality), where it appears in the UI, and who manages 18–33 GB model storage.
 
