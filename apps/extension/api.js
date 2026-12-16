@@ -30,6 +30,75 @@ export function isLocal(provider) {
   return typeof provider === "string" && LOCAL_PROVIDERS.includes(provider);
 }
 
+// ---- The text LLM: on this machine (no key) or a cloud service (BYOK) ---------------------------
+
+/**
+ * The local text LLM (brief 014): an Ollama-compatible server on this machine. No API key.
+ * The model is the owner's default for scene splitting, Qwen4-35B-A3B at 3 bits, as a GGUF
+ * Ollama pulls from Hugging Face. NOT VERIFIED to load in Ollama — any model id the local
+ * server knows can be typed in its place (`ollama list` shows them).
+ */
+export const LOCAL_LLM_BASE_URL = "http://127.0.0.1:11434/v1";
+export const LOCAL_LLM_MODEL = "hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-Q3_K_XL";
+/** The cloud option, as before: OpenRouter, with the user's own key. */
+export const CLOUD_LLM_BASE_URL = "https://openrouter.ai/api/v1";
+export const CLOUD_LLM_MODEL = "deepseek/deepseek-chat";
+
+/**
+ * Whether `value` is a URL on this machine: `localhost`, `127.0.0.0/8` or `[::1]`, by the host
+ * as written. The same rule as the server's (`apps/server/src/llm.ts`; a test keeps the two in
+ * step): an LLM there needs no API key.
+ */
+export function isLoopbackUrl(value) {
+  let url;
+  try {
+    url = new URL(text(value).trim());
+  } catch {
+    return false;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    return false;
+  }
+  const host = url.hostname;
+  return host === "localhost" || host === "[::1]" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
+}
+
+/**
+ * The LLM fields of an install that has stored nothing for them. A fresh install is local —
+ * zero keys. One that already holds an LLM key was set up for the cloud before the local
+ * default existed, and stays there: `saved` is what `chrome.storage.local` returned.
+ */
+export function llmDefaults(saved) {
+  const stored = (key) => (typeof saved?.[key] === "string" ? saved[key].trim() : "");
+  const baseUrl = stored("llmBaseUrl") || (stored("llmApiKey") === "" ? LOCAL_LLM_BASE_URL : CLOUD_LLM_BASE_URL);
+  const model = stored("llmModel") || (isLoopbackUrl(baseUrl) ? LOCAL_LLM_MODEL : CLOUD_LLM_MODEL);
+  return { baseUrl, model };
+}
+
+/**
+ * The `llm` object of `POST /split`, from the settings as typed. An empty base URL or model
+ * means what `llmDefaults` says for these settings — the same rule the popup restores by, so
+ * an emptied field is the same LLM now and on the next open.
+ *
+ * - On this machine (`isLoopbackUrl`): `{ baseUrl, model }` — no key is needed, and none is
+ *   sent: a key stored for a cloud service stays home.
+ * - Anywhere else: `{ apiKey, baseUrl, model }`, and a missing key throws an `Error` whose
+ *   `needsKey` is `true`, so the popup can open the settings on that field.
+ */
+export function buildLlm(apiKey, baseUrl, model) {
+  const llm = llmDefaults({ llmApiKey: text(apiKey), llmBaseUrl: text(baseUrl), llmModel: text(model) });
+  if (isLoopbackUrl(llm.baseUrl)) {
+    return llm;
+  }
+  const key = text(apiKey).trim();
+  if (key === "") {
+    const failure = new Error("this text LLM is not on this machine: it needs an API key");
+    failure.needsKey = true;
+    throw failure;
+  }
+  return { apiKey: key, ...llm };
+}
+
 /** Consecutive failed polls that are tolerated; one more and `pollUntilDone` gives up. */
 export const MAX_POLL_ERRORS = 5;
 /** Extra polls after success, waiting for a late-settled cost. */
@@ -208,8 +277,9 @@ export async function health(baseUrl, fetchImpl = fetch) {
 const JSON_POST = { "Content-Type": "application/json", Accept: "application/json" };
 
 /**
- * `POST {baseUrl}/split` with `{ text, llm: { apiKey, baseUrl, model }, mature? }`: one call to
- * the user's own text LLM. Resolves to the scene plan, `{ style, scenes: [{ title, prompt }] }`.
+ * `POST {baseUrl}/split` with `{ text, llm: { baseUrl, model, apiKey? }, mature? }`: one call to
+ * the user's own text LLM (`buildLlm` makes the `llm` object; a local one has no `apiKey`).
+ * Resolves to the scene plan, `{ style, scenes: [{ title, prompt }] }`.
  */
 export async function splitText(baseUrl, body, fetchImpl = fetch) {
   const plan = await call(fetchImpl, `${serverBase(baseUrl)}/split`, {
@@ -398,6 +468,117 @@ export function waitBudgetMs(estimate, defaultMs) {
     return defaultMs;
   }
   return Math.max(defaultMs, estimate.totalSec * 3 * 1000 + LOCAL_WAIT_SLACK_MS);
+}
+
+// ---- Local models: loaded by Hugging Face link --------------------------------------------------
+
+/**
+ * `GET {baseUrl}/models`. Resolves to `{ configured, modelsDir?, families: [{ id, label, repos,
+ * totalBytes, installed?, files? }], download }` — what the server can run locally, which of it
+ * is on disk, and the download that is running (or how the last one ended; `null` for none).
+ */
+export async function listModels(baseUrl, fetchImpl = fetch) {
+  const info = await call(fetchImpl, `${serverBase(baseUrl)}/models`);
+  if (!Array.isArray(info.families)) {
+    throw new Error("server did not return a model list");
+  }
+  return info;
+}
+
+/**
+ * `POST {baseUrl}/models/download` with `{ url }` — a Hugging Face model link. Resolves to the
+ * download, `{ id, model, status, receivedBytes, totalBytes, … }`: `downloading`, or `done`
+ * at once when the model was already there. Rejects with the server's message for a link that
+ * is not one, a model that is not supported, or a server without a models directory.
+ */
+export async function downloadModel(baseUrl, url, fetchImpl = fetch) {
+  const answer = await call(fetchImpl, `${serverBase(baseUrl)}/models/download`, {
+    method: "POST",
+    headers: JSON_POST,
+    body: JSON.stringify({ url: text(url).trim() }),
+  });
+  const download = answer.download;
+  if (download === null || typeof download !== "object" || typeof download.status !== "string") {
+    throw new Error("server did not return a download");
+  }
+  return download;
+}
+
+/** `DELETE {baseUrl}/models/download`: stop the running download. Resolves to `{ ok, cancelled, download }`. */
+export async function cancelModelDownload(baseUrl, fetchImpl = fetch) {
+  return call(fetchImpl, `${serverBase(baseUrl)}/models/download`, { method: "DELETE", headers: { Accept: "application/json" } });
+}
+
+/** Bytes as 「18.1 GB」 / 「620 MB」 (decimal units, like Hugging Face's own file sizes). */
+export function formatBytes(bytes) {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes <= 0) {
+    return "0 MB";
+  }
+  if (bytes >= 1e9) {
+    return `${(bytes / 1e9).toFixed(1)} GB`;
+  }
+  return `${Math.max(1, Math.round(bytes / 1e6))} MB`;
+}
+
+/**
+ * One line for a download as the server reports it: progress with speed and time left while it
+ * runs (the time is an estimate, and says so), then how it ended. `""` for no download.
+ */
+export function describeDownload(download) {
+  if (download === null || typeof download !== "object") {
+    return "";
+  }
+  const received = formatBytes(download.receivedBytes);
+  const total = formatBytes(download.totalBytes);
+  if (download.status === "downloading") {
+    const percent = download.totalBytes > 0 ? Math.min(100, Math.floor((download.receivedBytes / download.totalBytes) * 100)) : 0;
+    let line = `下載中：${received} / ${total}（${percent}%）`;
+    if (typeof download.bytesPerSec === "number" && download.bytesPerSec > 0) {
+      line += `・${formatBytes(download.bytesPerSec)}/s`;
+    }
+    if (typeof download.etaSec === "number") {
+      line += `・剩餘約 ${formatDuration(download.etaSec)}（估計）`;
+    }
+    return line;
+  }
+  if (download.status === "done") {
+    return download.totalBytes > 0 ? `下載完成：${total}` : "模型已經在這台機器上，沒有重新下載";
+  }
+  if (download.status === "cancelled") {
+    return `已取消：已下載的 ${received} 留在磁碟上，再按「下載」會從那裡接續`;
+  }
+  if (download.status === "failed") {
+    return `下載失敗：${text(download.error) || "no error reported"}（已下載的部分會保留，再按「下載」接續）`;
+  }
+  return "";
+}
+
+/**
+ * What the settings say about the local models, one line per family: installed (and so usable),
+ * or what is missing. `info` is the answer of `listModels`.
+ */
+export function describeModels(info) {
+  const families = Array.isArray(info?.families) ? info.families : [];
+  const lines = [];
+  if (info?.configured !== true) {
+    lines.push("這個 server 沒有設定模型資料夾（COMFY_MODELS_DIR），不能從這裡下載模型。");
+  }
+  for (const family of families) {
+    if (family === null || typeof family !== "object") {
+      continue;
+    }
+    const size = formatBytes(family.totalBytes);
+    if (info?.configured !== true) {
+      lines.push(`${family.id}：支援（約 ${size}）`);
+    } else if (family.installed === true) {
+      lines.push(`${family.id}：已安裝，可以使用`);
+    } else {
+      const files = Array.isArray(family.files) ? family.files : [];
+      const missing = files.filter((file) => file?.present !== true).length;
+      lines.push(`${family.id}：尚未安裝（缺 ${missing} / ${files.length} 個檔案，整組約 ${size}）`);
+    }
+  }
+  return lines.join("\n");
 }
 
 // ---- Small rules for the settings view ------------------------------------------------------

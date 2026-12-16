@@ -831,3 +831,587 @@ test("deleteScene sends DELETE to /batches/{id}/scenes/{sceneId}", async () => {
   assert.equal(fetchImpl.calls[0].init.body, undefined);
   await assert.rejects(deleteScene(BASE, "b", "s", fakeFetch([reply(404, { error: "unknown scene" })])), /unknown scene/);
 });
+
+// ---- Zero keys: the local text LLM and models by Hugging Face link (brief 014) ---------------------
+
+import {
+  CLOUD_LLM_BASE_URL,
+  CLOUD_LLM_MODEL,
+  LOCAL_LLM_BASE_URL,
+  LOCAL_LLM_MODEL,
+  buildLlm,
+  cancelModelDownload,
+  describeDownload,
+  describeModels,
+  downloadModel,
+  formatBytes,
+  isLoopbackUrl,
+  listModels,
+  llmDefaults,
+} from "../api.js";
+// The server's own rule and whitelist, to keep the popup's copies honest.
+import { isLoopbackUrl as serverIsLoopbackUrl } from "../../server/src/llm.ts";
+import { MODEL_FAMILIES } from "../../server/src/model-loader.ts";
+
+test("the local text LLM is the default: Ollama's OpenAI-compatible endpoint on this machine, model configurable", () => {
+  assert.equal(LOCAL_LLM_BASE_URL, "http://127.0.0.1:11434/v1");
+  assert.equal(isLoopbackUrl(LOCAL_LLM_BASE_URL), true);
+  assert.ok(LOCAL_LLM_MODEL.length > 0);
+  // The cloud option is what it was.
+  assert.equal(CLOUD_LLM_BASE_URL, "https://openrouter.ai/api/v1");
+  assert.equal(CLOUD_LLM_MODEL, "deepseek/deepseek-chat");
+  assert.equal(isLoopbackUrl(CLOUD_LLM_BASE_URL), false);
+
+  // The settings show both fields, pre-filled with the local default — and outside the 進階 fold.
+  assert.match(POPUP_HTML, new RegExp(`<input id="llmBaseUrl" type="url"[^>]* value="${LOCAL_LLM_BASE_URL.replaceAll(".", "\\.")}">`));
+  assert.ok(POPUP_HTML.includes(`<input id="llmModel" type="text" autocomplete="off" spellcheck="false" value="${LOCAL_LLM_MODEL}">`));
+  const fold = POPUP_HTML.match(/<details id="settingsAdvanced">([\s\S]*?)<\/details>/);
+  assert.ok(fold);
+  for (const id of ["llmBaseUrl", "llmModel"]) {
+    assert.equal(fold[1].includes(`id="${id}"`), false, `${id} is visible without opening 進階`);
+  }
+  for (const id of ["provider", "model", "duration", "resolution"]) {
+    assert.ok(fold[1].includes(`id="${id}"`), id);
+  }
+  // No uncensored model is named anywhere in the extension: the model id is the user's to fill in.
+  for (const source of [POPUP_HTML, POPUP_JS, readFileSync(new URL("../api.js", import.meta.url), "utf8")]) {
+    assert.equal(/uncensored|abliterat|nsfw/i.test(source), false);
+  }
+  assert.equal(/uncensored|abliterat/i.test(LOCAL_LLM_MODEL), false);
+});
+
+test("isLoopbackUrl: the popup and the server agree on what \"this machine\" is", () => {
+  const urls = [
+    "http://127.0.0.1:11434/v1",
+    "http://127.0.0.1:11434/v1/",
+    " http://127.0.0.1:11434/v1 ",
+    "http://localhost:11434/v1",
+    "http://LOCALHOST:8080/v1",
+    "http://[::1]:11434/v1",
+    "http://127.9.9.9/v1",
+    "https://localhost/v1",
+    "https://openrouter.ai/api/v1",
+    "http://192.168.1.50:11434/v1",
+    "http://0.0.0.0:11434/v1",
+    "http://spark.local:11434/v1",
+    "http://localhost.example.com/v1",
+    "http://127.0.0.1.example.com/v1",
+    "http://example.com/127.0.0.1",
+    "ftp://127.0.0.1/v1",
+    "127.0.0.1:11434/v1",
+    "localhost",
+    "",
+  ];
+  for (const url of urls) {
+    assert.equal(isLoopbackUrl(url), serverIsLoopbackUrl(url.trim()), url);
+  }
+  assert.deepEqual(urls.filter((url) => isLoopbackUrl(url)).length, 8);
+  for (const odd of [undefined, null, 7, {}]) {
+    assert.equal(isLoopbackUrl(odd), false);
+  }
+});
+
+test("buildLlm: a loopback base URL needs no key and sends none; any other still requires one", () => {
+  // Local: no key in the body — not an empty one, and not a key that happens to be stored for the cloud.
+  assert.deepEqual(buildLlm("", LOCAL_LLM_BASE_URL, "my-model"), { baseUrl: LOCAL_LLM_BASE_URL, model: "my-model" });
+  assert.deepEqual(buildLlm(undefined, "http://localhost:8080/v1", " any/model:tag "), { baseUrl: "http://localhost:8080/v1", model: "any/model:tag" });
+  const withStoredKey = buildLlm(LLM_KEY, LOCAL_LLM_BASE_URL, "my-model");
+  assert.equal(Object.hasOwn(withStoredKey, "apiKey"), false);
+  assert.equal(JSON.stringify(withStoredKey).includes(LLM_KEY), false);
+  // Empty fields fall back to the local default, and the model to the one that goes with the URL.
+  assert.deepEqual(buildLlm("", "", ""), { baseUrl: LOCAL_LLM_BASE_URL, model: LOCAL_LLM_MODEL });
+  assert.deepEqual(buildLlm("", "  ", undefined), { baseUrl: LOCAL_LLM_BASE_URL, model: LOCAL_LLM_MODEL });
+  assert.deepEqual(buildLlm(LLM_KEY, CLOUD_LLM_BASE_URL, ""), { apiKey: LLM_KEY, baseUrl: CLOUD_LLM_BASE_URL, model: CLOUD_LLM_MODEL });
+
+  // Cloud: the key is required, exactly as before.
+  assert.deepEqual(buildLlm(` ${LLM_KEY} `, CLOUD_LLM_BASE_URL, "deepseek/deepseek-chat"), SPLIT_BODY.llm);
+  for (const base of [CLOUD_LLM_BASE_URL, "http://192.168.1.50:11434/v1", "http://spark.local:11434/v1", "not a url"]) {
+    for (const key of ["", "   ", undefined]) {
+      assert.throws(
+        () => buildLlm(key, base, "m"),
+        (err) => err instanceof Error && err.needsKey === true && /needs an API key/.test(err.message),
+        `${base} ${JSON.stringify(key)}`,
+      );
+    }
+  }
+});
+
+test("a keyless local plan goes to /split without any apiKey field", async () => {
+  const fetchImpl = fakeFetch([reply(200, PLAN)]);
+  const llm = buildLlm("", LOCAL_LLM_BASE_URL, LOCAL_LLM_MODEL);
+  await splitText(BASE, { text: SPLIT_BODY.text, llm, mature: "off" }, fetchImpl);
+  const sent = JSON.parse(fetchImpl.calls[0].init.body);
+  assert.deepEqual(sent, { text: SPLIT_BODY.text, llm: { baseUrl: LOCAL_LLM_BASE_URL, model: LOCAL_LLM_MODEL }, mature: "off" });
+  assert.equal(/apiKey|key/i.test(fetchImpl.calls[0].init.body.replace(SPLIT_BODY.text, "")), false);
+});
+
+test("llmDefaults: a fresh install is local; an install that already holds an LLM key stays on its cloud service", () => {
+  const local = { baseUrl: LOCAL_LLM_BASE_URL, model: LOCAL_LLM_MODEL };
+  const cloud = { baseUrl: CLOUD_LLM_BASE_URL, model: CLOUD_LLM_MODEL };
+  assert.deepEqual(llmDefaults({}), local);
+  assert.deepEqual(llmDefaults(undefined), local);
+  assert.deepEqual(llmDefaults({ apiKey: KEY }), local); // a video key says nothing about the LLM
+  assert.deepEqual(llmDefaults({ llmApiKey: "  " }), local);
+  // Before brief 014 the fields defaulted to OpenRouter and were stored only when edited.
+  assert.deepEqual(llmDefaults({ llmApiKey: LLM_KEY }), cloud);
+  // What is stored always wins, and an unset model follows the base URL.
+  assert.deepEqual(llmDefaults({ llmApiKey: LLM_KEY, llmModel: "openai/gpt-4o-mini" }), { baseUrl: CLOUD_LLM_BASE_URL, model: "openai/gpt-4o-mini" });
+  assert.deepEqual(llmDefaults({ llmApiKey: LLM_KEY, llmBaseUrl: "http://localhost:8080/v1" }), { baseUrl: "http://localhost:8080/v1", model: LOCAL_LLM_MODEL });
+  assert.deepEqual(llmDefaults({ llmBaseUrl: "https://api.openai.com/v1" }), { baseUrl: "https://api.openai.com/v1", model: CLOUD_LLM_MODEL });
+});
+
+const DOWNLOAD = {
+  id: "download-1",
+  model: "wan2.2-ti2v-5b",
+  repo: "Wan-AI/Wan2.2-TI2V-5B",
+  status: "downloading",
+  files: [],
+  receivedBytes: 3_200_000_000,
+  totalBytes: 18_144_966_705,
+  bytesPerSec: 38_000_000,
+  etaSec: 394,
+};
+
+test("listModels, downloadModel and cancelModelDownload talk to /models", async () => {
+  const info = { configured: true, modelsDir: "/home/me/ComfyUI/models", families: [], download: null };
+  const list = fakeFetch([reply(200, info)]);
+  assert.deepEqual(await listModels(`${BASE}/`, list), info);
+  assert.equal(list.calls[0].url, `${BASE}/models`);
+  assert.equal(list.calls[0].init, undefined);
+  await assert.rejects(listModels(BASE, fakeFetch([reply(200, { configured: true })])), /model list/);
+  await assertErrorsPropagate((base, fetchImpl) => listModels(base, fetchImpl));
+
+  const start = fakeFetch([reply(202, { download: DOWNLOAD })]);
+  assert.deepEqual(await downloadModel(BASE, "  https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B  ", start), DOWNLOAD);
+  assert.equal(start.calls[0].url, `${BASE}/models/download`);
+  assert.equal(start.calls[0].init.method, "POST");
+  assert.equal(start.calls[0].init.headers["Content-Type"], "application/json");
+  // The link is sent as typed (trimmed): the server is the one that reads and checks it.
+  assert.deepEqual(JSON.parse(start.calls[0].init.body), { url: "https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B" });
+  await assert.rejects(downloadModel(BASE, "x", fakeFetch([reply(422, { error: "x is not a supported model. Supported: …" })])), {
+    message: "x is not a supported model. Supported: …",
+  });
+  await assert.rejects(downloadModel(BASE, "x", fakeFetch([reply(200, { download: null })])), /did not return a download/);
+  await assert.rejects(downloadModel(BASE, "x", fakeFetch([reply(200, {})])), /did not return a download/);
+  await assertErrorsPropagate((base, fetchImpl) => downloadModel(base, "Wan-AI/Wan2.2-TI2V-5B", fetchImpl));
+
+  const stop = fakeFetch([reply(200, { ok: true, cancelled: true, download: { ...DOWNLOAD, status: "cancelled" } })]);
+  assert.equal((await cancelModelDownload(BASE, stop)).cancelled, true);
+  assert.equal(stop.calls[0].url, `${BASE}/models/download`);
+  assert.equal(stop.calls[0].init.method, "DELETE");
+  assert.equal(stop.calls[0].init.body, undefined);
+  await assertErrorsPropagate((base, fetchImpl) => cancelModelDownload(base, fetchImpl));
+});
+
+test("describeDownload: progress with size, percent, speed and an estimated time left; then how it ended", () => {
+  assert.equal(formatBytes(18_144_966_705), "18.1 GB");
+  assert.equal(formatBytes(620_000_000), "620 MB");
+  assert.equal(formatBytes(1), "1 MB");
+  assert.equal(formatBytes(0), "0 MB");
+  assert.equal(formatBytes(undefined), "0 MB");
+
+  assert.equal(describeDownload(DOWNLOAD), "下載中：3.2 GB / 18.1 GB（17%）・38 MB/s・剩餘約 7 分鐘（估計）");
+  // Before the first bytes there is no speed and no time yet — and no invented one.
+  assert.equal(describeDownload({ ...DOWNLOAD, receivedBytes: 0, bytesPerSec: undefined, etaSec: undefined }), "下載中：0 MB / 18.1 GB（0%）");
+  assert.equal(describeDownload({ ...DOWNLOAD, receivedBytes: 18_144_966_705, etaSec: 0 }), "下載中：18.1 GB / 18.1 GB（100%）・38 MB/s・剩餘約 0 分鐘（估計）");
+
+  assert.equal(describeDownload({ ...DOWNLOAD, status: "done", receivedBytes: 18_144_966_705 }), "下載完成：18.1 GB");
+  // Everything was already there: say that nothing was fetched again.
+  assert.equal(describeDownload({ ...DOWNLOAD, status: "done", receivedBytes: 0, totalBytes: 0 }), "模型已經在這台機器上，沒有重新下載");
+  assert.match(describeDownload({ ...DOWNLOAD, status: "cancelled" }), /^已取消：已下載的 3\.2 GB 留在磁碟上.*接續$/);
+  assert.match(describeDownload({ ...DOWNLOAD, status: "failed", error: "vae/x: HTTP 404" }), /^下載失敗：vae\/x: HTTP 404/);
+  for (const nothing of [null, undefined, "downloading", { status: "?" }]) {
+    assert.equal(describeDownload(nothing), "");
+  }
+});
+
+test("describeModels: installed means usable; otherwise what is missing — and the popup offers what the server supports", () => {
+  const family = {
+    id: "wan2.2-ti2v-5b",
+    label: "Wan2.2 TI2V-5B",
+    totalBytes: 18_144_966_705,
+    installed: false,
+    files: [{ present: true }, { present: false }, { present: false }],
+  };
+  assert.equal(describeModels({ configured: true, families: [family] }), "wan2.2-ti2v-5b：尚未安裝（缺 2 / 3 個檔案，整組約 18.1 GB）");
+  assert.equal(describeModels({ configured: true, families: [{ ...family, installed: true }] }), "wan2.2-ti2v-5b：已安裝，可以使用");
+  const off = describeModels({ configured: false, families: [{ id: family.id, totalBytes: family.totalBytes }] });
+  assert.match(off, /COMFY_MODELS_DIR/);
+  assert.match(off, /wan2\.2-ti2v-5b：支援（約 18\.1 GB）/);
+  assert.equal(describeModels({ configured: true, families: [] }), "");
+  assert.match(describeModels(undefined), /COMFY_MODELS_DIR/);
+
+  // Every model the popup lists as local is one the server's whitelist can load by link, and the other way round.
+  assert.deepEqual(MODEL_FAMILIES.map((entry) => entry.id), MODELS.comfy);
+  // The size the settings quote is the whitelist's: the three files, not the repository.
+  const total = MODEL_FAMILIES[0].files.reduce((sum, file) => sum + file.bytes, 0);
+  assert.equal(formatBytes(total), "18.1 GB");
+  assert.ok(POPUP_HTML.includes("三個檔案約 18 GB"));
+});
+
+test("the settings: no key field for a local LLM, none for local video, a link box for the model — still two cards", () => {
+  // The LLM key sits in one block that the popup hides when the base URL is on this machine.
+  const block = POPUP_HTML.match(/<div id="llmKeyField">([\s\S]*?)\n  <\/div>/);
+  assert.ok(block, "the LLM key field is one block");
+  for (const id of ["llmApiKey", "llmApiKeySaved", "llmApiKeyClear"]) {
+    assert.ok(block[1].includes(`id="${id}"`), id);
+  }
+  assert.match(POPUP_JS, /\$\("llmKeyField"\)\.hidden = localLlm;/);
+  assert.match(POPUP_JS, /\$\("llmLocalNote"\)\.hidden = !localLlm;/);
+  assert.match(POPUP_HTML, /<div id="llmLocalNote" class="note" hidden>[^<]*不需要 API key[^<]*<\/div>/);
+  // The key is demanded through buildLlm's rule and nowhere else: no unconditional requireKey("llmApiKey").
+  assert.equal(POPUP_JS.includes('requireKey("llmApiKey"'), false);
+  assert.match(POPUP_JS, /return buildLlm\(\$\("llmApiKey"\)\.value, \$\("llmBaseUrl"\)\.value, \$\("llmModel"\)\.value\);/);
+
+  // Models by Hugging Face link: one block, shown for the local provider only, with progress and a cancel button.
+  const models = POPUP_HTML.match(/<div id="localModels" hidden>([\s\S]*?)\n  <\/div>/);
+  assert.ok(models, "the model loader is one block, hidden until the local provider is chosen");
+  for (const id of ["hfLink", "hfDownload", "hfCancel", "modelStatus", "hfProgress"]) {
+    assert.ok(models[1].includes(`id="${id}"`), id);
+  }
+  assert.match(POPUP_JS, /\$\("localModels"\)\.hidden = !local;/);
+  // The link box is not a key and is not kept.
+  assert.equal(PERSISTED.includes("hfLink"), false);
+  assert.equal(models[1].includes('type="password"'), false);
+
+  // One click to the zero-key setup; the 18+ note carries the caveat for unfiltered local models.
+  assert.match(POPUP_HTML, /<button id="useLocal" type="button">[^<]*不需要任何 API key<\/button>/);
+  assert.match(POPUP_HTML, /不內建、不推薦、也不會下載任何無審查模型/);
+  assert.match(POPUP_HTML, /法律與道德責任由使用者自負/);
+
+  // Exactly two password fields in the whole popup — the two cloud keys — and still two cards.
+  assert.equal(POPUP_HTML.split('type="password"').length - 1, 2);
+  assert.equal(POPUP_HTML.split("<section").length - 1, 2);
+  assert.equal(POPUP_HTML.split('class="card"').length - 1, 2);
+  // Nothing new is asked of Chrome: the popup talks to the server, and the server to Hugging Face.
+  assert.deepEqual(MANIFEST.host_permissions, ["http://127.0.0.1/*", "http://localhost/*"]);
+  assert.equal(JSON.stringify(MANIFEST).includes("huggingface"), false);
+  assert.equal(/huggingface\.co\/(?!Wan-AI\/Wan2\.2-TI2V-5B")/.test(POPUP_JS), false, "popup.js never calls Hugging Face itself");
+});
+
+// ---- The real popup.js, driven on a stub DOM ---------------------------------------------------------
+
+/**
+ * Load `popup.js` against a minimal stand-in for the DOM, `chrome.*` and `fetch`: the elements
+ * are the ones `popup.html` declares (id, tag, type, initial value, `hidden`, the options of a
+ * select). Evidence about the wiring, not about Chrome.
+ */
+async function openPopup(name, stored, respond) {
+  const elements = new Map();
+  const makeElement = (tagName, attrs = {}) => {
+    const listeners = new Map();
+    const children = [];
+    const element = {
+      tagName: tagName.toUpperCase(),
+      type: attrs.type ?? "",
+      value: attrs.value ?? "",
+      checked: false,
+      hidden: attrs.hidden === true,
+      disabled: false,
+      open: false,
+      textContent: "",
+      options: attrs.options,
+      classList: { toggle() {}, add() {}, remove() {} },
+      addEventListener(type, handler) {
+        listeners.set(type, [...(listeners.get(type) ?? []), handler]);
+      },
+      async fire(type) {
+        for (const handler of listeners.get(type) ?? []) {
+          await handler({ type, target: element });
+        }
+      },
+      append: (...nodes) => children.push(...nodes),
+      appendChild: (node) => children.push(node),
+      replaceChildren: (...nodes) => children.splice(0, children.length, ...nodes),
+      get firstChild() {
+        return children[0];
+      },
+      closest: () => null,
+      focus() {},
+      children,
+    };
+    return element;
+  };
+  for (const [tag, id, rest] of [...POPUP_HTML.matchAll(/<(\w+) id="([^"]+)"([^>]*)>/g)].map((match) => match.slice(1))) {
+    const attrs = { type: /type="([^"]*)"/.exec(rest)?.[1], value: /value="([^"]*)"/.exec(rest)?.[1], hidden: /\shidden\b/.test(rest) };
+    if (tag === "select") {
+      const body = POPUP_HTML.slice(POPUP_HTML.indexOf(`<select id="${id}"`)).split("</select>")[0];
+      attrs.options = [...body.matchAll(/<option value="([^"]*)"( selected)?>/g)].map(([, value, selected]) => ({ value, selected: Boolean(selected) }));
+      attrs.value = attrs.options.find((option) => option.selected)?.value ?? attrs.options[0]?.value;
+    }
+    elements.set(id, makeElement(tag, attrs));
+  }
+  const storage = { ...stored };
+  const requests = [];
+  const globals = {
+    document: {
+      getElementById: (id) => elements.get(id) ?? assert.fail(`popup.js asked for #${id}, which popup.html does not have`),
+      createElement: (tag) => makeElement(tag),
+    },
+    window: { addEventListener() {} },
+    chrome: {
+      storage: {
+        local: {
+          get: async (keys) => Object.fromEntries(keys.filter((key) => Object.hasOwn(storage, key)).map((key) => [key, storage[key]])),
+          set: async (entries) => void Object.assign(storage, entries),
+          remove: async (keys) => {
+            for (const key of [keys].flat()) {
+              delete storage[key];
+            }
+          },
+        },
+      },
+    },
+    fetch: async (url, init = {}) => {
+      const request = { method: init.method ?? "GET", path: new URL(url).pathname, body: init.body === undefined ? undefined : JSON.parse(init.body) };
+      requests.push(request);
+      const [status, body] = respond(request);
+      return reply(status, body);
+    },
+  };
+  const before = Object.fromEntries(Object.keys(globals).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) {
+    Object.defineProperty(globalThis, key, { value, configurable: true, writable: true });
+  }
+  const restoreGlobals = () => {
+    for (const [key, descriptor] of Object.entries(before)) {
+      if (descriptor) {
+        Object.defineProperty(globalThis, key, descriptor);
+      } else {
+        delete globalThis[key];
+      }
+    }
+  };
+  try {
+    // A fresh copy of the module per popup: its state is module-level, like a popup that was just opened.
+    await import(`../popup.js?popup=${name}`);
+  } catch (err) {
+    restoreGlobals();
+    throw err;
+  }
+  /** Let the popup's own promise chains (fetches, storage) run to their end. */
+  const settle = async () => {
+    for (let i = 0; i < 20; i += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  };
+  await settle();
+  return { $: (id) => elements.get(id), storage, requests, settle, close: restoreGlobals };
+}
+
+/** A ViVid server that is up, makes a plan for any `/split`, and has the model list of a Spark with nothing downloaded yet. */
+function localServer(models = {}) {
+  const info = {
+    configured: true,
+    modelsDir: "/home/me/ComfyUI/models",
+    families: [{ id: "wan2.2-ti2v-5b", label: "Wan2.2 TI2V-5B", totalBytes: 18_144_966_705, installed: false, files: [{ present: false }, { present: false }, { present: false }] }],
+    download: null,
+    ...models,
+  };
+  return ({ method, path }) => {
+    if (path === "/health") {
+      return [200, { ok: true, providers: ["fal", "pika", "comfy"] }];
+    }
+    if (path === "/split") {
+      return [200, PLAN];
+    }
+    if (path === "/models") {
+      return [200, info];
+    }
+    if (path === "/models/download" && method === "POST") {
+      info.download = { ...DOWNLOAD, status: "done", receivedBytes: 0, totalBytes: 0 };
+      info.families[0].installed = true;
+      return [200, { download: info.download }];
+    }
+    return [404, { error: `unscripted ${method} ${path}` }];
+  };
+}
+
+test("popup, fresh install: a scene plan is made with no key anywhere — nothing asks for one, nothing sends one", async (t) => {
+  const popup = await openPopup("fresh", {}, localServer());
+  t.after(popup.close);
+  const { $ } = popup;
+
+  // The LLM fields show the local default; the key block is hidden, with the note in its place.
+  assert.equal($("llmBaseUrl").value, LOCAL_LLM_BASE_URL);
+  assert.equal($("llmModel").value, LOCAL_LLM_MODEL);
+  assert.equal($("llmApiKey").value, "");
+  assert.equal($("llmKeyField").hidden, true);
+  assert.equal($("llmLocalNote").hidden, false);
+
+  $("mainText").value = SPLIT_BODY.text;
+  $("llmMature").value = "off";
+  await $("makeVideo").fire("click");
+  await popup.settle();
+
+  // It went straight to the server — the settings did not open to demand a key.
+  assert.equal($("settingsView").hidden, true);
+  assert.equal($("settingsNotice").textContent, "");
+  const split = popup.requests.filter((request) => request.path === "/split");
+  assert.equal(split.length, 1);
+  assert.deepEqual(split[0].body, { text: SPLIT_BODY.text, llm: { baseUrl: LOCAL_LLM_BASE_URL, model: LOCAL_LLM_MODEL }, mature: "off" });
+  assert.match($("chapterStatus").textContent, /^分鏡好了/);
+  assert.equal($("confirm").hidden, false);
+  // Nothing was generated: a plan is only a plan until 開始生成.
+  assert.equal(popup.requests.some((request) => request.path === "/batches" || request.path === "/generate"), false);
+  // And no key was written to storage along the way.
+  assert.equal(Object.keys(popup.storage).some((key) => /key/i.test(key)), false);
+});
+
+test("popup, 全本機模式: one click selects local video and the local LLM; the model is then loaded by pasting a link", async (t) => {
+  const popup = await openPopup("local", { llmBaseUrl: CLOUD_LLM_BASE_URL, llmModel: CLOUD_LLM_MODEL, llmApiKey: LLM_KEY, apiKey: KEY }, localServer());
+  t.after(popup.close);
+  const { $ } = popup;
+
+  // This install was on the cloud: both key fields show, the model block does not.
+  assert.equal($("provider").value, "pika");
+  assert.equal($("llmBaseUrl").value, CLOUD_LLM_BASE_URL);
+  assert.equal($("llmKeyField").hidden, false);
+  assert.equal($("videoKeyField").hidden, false);
+  assert.equal($("localModels").hidden, true);
+
+  await $("openSettings").fire("click");
+  await $("useLocal").fire("click");
+  await popup.settle();
+
+  assert.equal($("provider").value, "comfy");
+  assert.equal($("model").value, "wan2.2-ti2v-5b");
+  assert.equal($("duration").value, "5");
+  assert.equal($("llmBaseUrl").value, LOCAL_LLM_BASE_URL);
+  assert.equal($("llmModel").value, LOCAL_LLM_MODEL);
+  // No key field is left on screen: not for the video, not for the LLM.
+  assert.equal($("videoKeyField").hidden, true);
+  assert.equal($("llmKeyField").hidden, true);
+  assert.equal($("localModels").hidden, false);
+  assert.match($("localStackStatus").textContent, /不需要任何 API key/);
+  // The choice is kept; the stored cloud keys are not touched (and not sent — see below).
+  assert.equal(popup.storage.provider, "comfy");
+  assert.equal(popup.storage.llmBaseUrl, LOCAL_LLM_BASE_URL);
+  assert.equal(popup.storage.llmModel, LOCAL_LLM_MODEL);
+  assert.equal(popup.storage.duration, "5");
+  assert.equal(popup.storage.llmApiKey, LLM_KEY);
+
+  // The model list came from the server: not installed yet.
+  assert.equal($("modelStatus").textContent, "wan2.2-ti2v-5b：尚未安裝（缺 3 / 3 個檔案，整組約 18.1 GB）");
+  assert.equal($("hfCancel").hidden, true);
+
+  // Paste a link, press 下載: the link goes to the server as typed, and the status follows the server's answer.
+  $("hfLink").value = "https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B";
+  await $("hfDownload").fire("click");
+  await popup.settle();
+  const download = popup.requests.filter((request) => request.path === "/models/download");
+  assert.deepEqual(download, [{ method: "POST", path: "/models/download", body: { url: "https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B" } }]);
+  assert.equal($("hfProgress").textContent, "模型已經在這台機器上，沒有重新下載");
+  assert.equal($("modelStatus").textContent, "wan2.2-ti2v-5b：已安裝，可以使用");
+  assert.equal($("hfDownload").disabled, false);
+
+  // Back in the main view, the plan is made keyless: the stored OpenRouter key stays home.
+  await $("closeSettings").fire("click");
+  $("mainText").value = SPLIT_BODY.text;
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  const split = popup.requests.filter((request) => request.path === "/split");
+  assert.equal(split.length, 1);
+  assert.deepEqual(split[0].body.llm, { baseUrl: LOCAL_LLM_BASE_URL, model: LOCAL_LLM_MODEL });
+  for (const request of popup.requests) {
+    assert.equal(JSON.stringify(request).includes(LLM_KEY), false);
+    assert.equal(JSON.stringify(request).includes(KEY), false);
+  }
+});
+
+test("popup, an install from before the local default: a stored LLM key keeps it on OpenRouter, and a cloud LLM still demands its key", async (t) => {
+  // Before brief 014 the base URL and model were stored only when edited: this install has just its key.
+  const legacy = await openPopup("legacy", { llmApiKey: LLM_KEY }, localServer());
+  t.after(legacy.close);
+  assert.equal(legacy.$("llmBaseUrl").value, CLOUD_LLM_BASE_URL);
+  assert.equal(legacy.$("llmModel").value, CLOUD_LLM_MODEL);
+  assert.equal(legacy.$("llmKeyField").hidden, false);
+  // …and that is now written down, so clearing the key later does not move it to another LLM.
+  assert.equal(legacy.storage.llmBaseUrl, CLOUD_LLM_BASE_URL);
+  assert.equal(legacy.storage.llmModel, CLOUD_LLM_MODEL);
+  legacy.$("mainText").value = SPLIT_BODY.text;
+  await legacy.$("makeVideo").fire("click");
+  await legacy.settle();
+  assert.deepEqual(legacy.requests.find((request) => request.path === "/split")?.body.llm, SPLIT_BODY.llm);
+  legacy.close();
+
+  // A cloud base URL without a key: the settings open on the key field, and nothing is sent.
+  const keyless = await openPopup("keyless", { llmBaseUrl: CLOUD_LLM_BASE_URL }, localServer());
+  t.after(keyless.close);
+  keyless.$("mainText").value = SPLIT_BODY.text;
+  await keyless.$("makeVideo").fire("click");
+  await keyless.settle();
+  assert.equal(keyless.requests.some((request) => request.path === "/split"), false);
+  assert.equal(keyless.$("settingsView").hidden, false);
+  assert.match(keyless.$("settingsNotice").textContent, /需要 API key/);
+  assert.equal(keyless.$("llmKeyField").hidden, false);
+
+  // Typing a local base URL instead makes the key field go away, and the plan goes through.
+  keyless.$("llmBaseUrl").value = "http://localhost:11434/v1";
+  await keyless.$("llmBaseUrl").fire("input");
+  assert.equal(keyless.$("llmKeyField").hidden, true);
+  await keyless.$("closeSettings").fire("click");
+  await keyless.$("makeVideo").fire("click");
+  await keyless.settle();
+  assert.deepEqual(keyless.requests.find((request) => request.path === "/split")?.body.llm, {
+    baseUrl: "http://localhost:11434/v1",
+    model: CLOUD_LLM_MODEL, // the model field still holds what was shown; only the URL was changed
+  });
+});
+
+// ---- Found in review before the first commit -------------------------------------------------------
+
+test("an emptied Base URL means the same thing now and on the next open — never \"local\" on screen and the cloud on the wire", async (t) => {
+  // With an LLM key stored, an install without a base URL is a cloud install (llmDefaults). The
+  // request and the settings follow that same rule while the field is empty.
+  assert.deepEqual(buildLlm(LLM_KEY, "", ""), { apiKey: LLM_KEY, baseUrl: CLOUD_LLM_BASE_URL, model: CLOUD_LLM_MODEL });
+  assert.deepEqual(buildLlm(LLM_KEY, "   ", "my/model"), { apiKey: LLM_KEY, baseUrl: CLOUD_LLM_BASE_URL, model: "my/model" });
+  for (const [key, base, model] of [[LLM_KEY, "", ""], ["", "", ""], [LLM_KEY, "", "m"], ["", " ", "m"]]) {
+    const defaults = llmDefaults({ llmApiKey: key, llmBaseUrl: base, llmModel: model });
+    const { apiKey: _apiKey, ...sent } = buildLlm(key, base, model);
+    assert.deepEqual(sent, defaults, JSON.stringify([key, base, model]));
+  }
+
+  const popup = await openPopup("emptied", { llmBaseUrl: CLOUD_LLM_BASE_URL, llmModel: CLOUD_LLM_MODEL, llmApiKey: LLM_KEY }, localServer());
+  t.after(popup.close);
+  const { $ } = popup;
+  await $("openSettings").fire("click");
+  $("llmBaseUrl").value = "";
+  await $("llmBaseUrl").fire("input");
+  await $("llmBaseUrl").fire("change");
+  await popup.settle();
+  // The popup does not claim the text stays on this machine: the key field is still there.
+  assert.equal($("llmKeyField").hidden, false);
+  assert.equal($("llmLocalNote").hidden, true);
+
+  await $("closeSettings").fire("click");
+  $("mainText").value = SPLIT_BODY.text;
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  const sentNow = popup.requests.find((request) => request.path === "/split")?.body.llm;
+  assert.deepEqual(sentNow, { apiKey: LLM_KEY, baseUrl: CLOUD_LLM_BASE_URL, model: CLOUD_LLM_MODEL });
+  popup.close();
+
+  // The next open, from what that session left in storage: the same LLM, shown the same way.
+  const reopened = await openPopup("emptied-reopened", popup.storage, localServer());
+  t.after(reopened.close);
+  assert.equal(reopened.$("llmBaseUrl").value, CLOUD_LLM_BASE_URL);
+  assert.equal(reopened.$("llmKeyField").hidden, false);
+  reopened.$("mainText").value = SPLIT_BODY.text;
+  await reopened.$("makeVideo").fire("click");
+  await reopened.settle();
+  assert.deepEqual(reopened.requests.find((request) => request.path === "/split")?.body.llm, sentNow);
+  reopened.close();
+
+  // Without a stored key the empty field is the local default, on screen and on the wire.
+  const keyless = await openPopup("emptied-keyless", { llmBaseUrl: "http://localhost:8080/v1", llmModel: "m" }, localServer());
+  t.after(keyless.close);
+  keyless.$("llmBaseUrl").value = "";
+  await keyless.$("llmBaseUrl").fire("input");
+  assert.equal(keyless.$("llmKeyField").hidden, true);
+  assert.equal(keyless.$("llmLocalNote").hidden, false);
+  keyless.$("mainText").value = SPLIT_BODY.text;
+  await keyless.$("makeVideo").fire("click");
+  await keyless.settle();
+  assert.deepEqual(keyless.requests.find((request) => request.path === "/split")?.body.llm, { baseUrl: LOCAL_LLM_BASE_URL, model: "m" });
+});

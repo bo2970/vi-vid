@@ -4,8 +4,13 @@
 // knob live in the settings view, which is this same document with the main view hidden — so
 // nothing typed or running is lost by opening it.
 import {
+  CLOUD_LLM_BASE_URL,
+  CLOUD_LLM_MODEL,
   DEFAULT_PROVIDER,
   DEFAULT_SERVER_URL,
+  LOCAL_LLM_BASE_URL,
+  LOCAL_LLM_MODEL,
+  LOCAL_PROVIDERS,
   MAX_COST_POLLS,
   MAX_POLL_ERRORS,
   MODELS,
@@ -13,11 +18,16 @@ import {
   RETIRED_KEYS,
   batchVideoUrl,
   buildGenerateBody,
+  buildLlm,
+  cancelModelDownload,
   clipText,
   composePrompt,
   createBatch,
   deleteScene,
+  describeDownload,
+  describeModels,
   describeTime,
+  downloadModel,
   estimateCost,
   estimateTime,
   formatDuration,
@@ -27,6 +37,9 @@ import {
   health,
   hostPattern,
   isLocal,
+  isLoopbackUrl,
+  listModels,
+  llmDefaults,
   maskKey,
   pollUntilDone,
   regenerateScene,
@@ -49,8 +62,8 @@ const MAX_SPLIT_CHARS = 100000;
 const BATCH_TIMEOUT_MS = 30 * 60 * 1000;
 /** The same for a single cloud clip. */
 const SINGLE_TIMEOUT_MS = 10 * 60 * 1000;
-const DEFAULT_LLM_BASE_URL = "https://openrouter.ai/api/v1";
-const DEFAULT_LLM_MODEL = "deepseek/deepseek-chat";
+/** How often the settings look again at a model download that is running. */
+const MODELS_POLL_MS = 2000;
 /** Drafts typed into a textarea are saved this long after the last keystroke. */
 const SAVE_DELAY_MS = 300;
 /**
@@ -61,7 +74,8 @@ const CHAPTER_KEY = "chapterDraft";
 const SINGLE_KEY = "singleJob";
 
 const NEED_VIDEO_KEY = "還沒有影片 API key：請貼在這裡，按「完成」後再試一次。";
-const NEED_LLM_KEY = "整章分鏡需要文字 LLM 的 API key：請貼在這裡，按「完成」後再試一次。";
+const NEED_LLM_KEY =
+  "這個文字 LLM 不在這台機器上，需要 API key：請貼在這裡，按「完成」後再試一次。（改用本機 LLM 就不需要：按 Base URL 下面的「本機（Ollama）」。）";
 /** Under a local plan's estimate: where the numbers come from, and what the wait is like. */
 const LOCAL_PLAN_NOTE =
   "估計值：依 DGX Spark 的公開實測推算（1280×704，模型已載入），第一段另加模型載入時間。本機一次只生成一段；按下「開始生成」後可以關掉這個視窗，server 會繼續，之後再打開接續。";
@@ -151,6 +165,17 @@ async function restore() {
       useProvider();
     }
   }
+  // An LLM field with nothing stored: local for a fresh install (zero keys); the cloud service
+  // for an install that already holds an LLM key — and there it is written down, so it stays.
+  const defaults = llmDefaults(saved);
+  for (const [key, value] of [["llmBaseUrl", defaults.baseUrl], ["llmModel", defaults.model]]) {
+    if (typeof saved[key] !== "string" || saved[key] === "") {
+      $(key).value = value;
+      if (!isLoopbackUrl(defaults.baseUrl)) {
+        saveField(key);
+      }
+    }
+  }
   return saved;
 }
 
@@ -174,6 +199,8 @@ function useProvider() {
   $("localNote").hidden = !local;
   $("resolution").disabled = local;
   $("duration").max = local ? "5" : "";
+  // Its models are files on the server's machine: the block that loads them by Hugging Face link.
+  $("localModels").hidden = !local;
 }
 
 /** Open the settings view; with `focusId`, on that field, and with `notice` saying why. */
@@ -184,6 +211,7 @@ function showSettings(focusId, notice = "") {
   bar.textContent = notice;
   bar.hidden = notice === "";
   updateKeys();
+  refreshModels();
   if (focusId) {
     const field = $(focusId);
     const fold = field.closest("details");
@@ -195,6 +223,7 @@ function showSettings(focusId, notice = "") {
 }
 
 function showMain() {
+  clearTimeout(modelsTimer); // the download carries on in the server; only the watching stops
   $("settingsView").hidden = true;
   $("mainView").hidden = false;
   refreshMain();
@@ -212,13 +241,109 @@ function requireKey(id, notice) {
   return false;
 }
 
-/** A stored key shows as 「已儲存 ••••末四碼」 with a button that removes it. */
+/** A stored key shows as 「已儲存 ••••末四碼」 with a button that removes it. A local LLM has no key field at all. */
 function updateKeys() {
   for (const id of ["apiKey", "llmApiKey"]) {
     const masked = maskKey($(id).value);
     $(`${id}Saved`).textContent = masked === "" ? "尚未設定" : `已儲存 ${masked}`;
     $(`${id}Clear`).hidden = masked === "";
   }
+  // An empty field is read by the rule the request and the next open go by (`llmDefaults`):
+  // the popup never says "stays on this machine" about an LLM the text would not stay with.
+  const localLlm = isLoopbackUrl(llmDefaults({ llmApiKey: $("llmApiKey").value, llmBaseUrl: $("llmBaseUrl").value }).baseUrl);
+  $("llmKeyField").hidden = localLlm;
+  $("llmLocalNote").hidden = !localLlm;
+}
+
+/** Fill the text-LLM fields with a preset and keep them. */
+function useLlm(baseUrl, model) {
+  $("llmBaseUrl").value = baseUrl;
+  $("llmModel").value = model;
+  saveField("llmBaseUrl");
+  saveField("llmModel");
+  updateKeys();
+}
+
+/**
+ * 全本機模式: one click to the zero-key setup — video through the local provider (ComfyUI),
+ * scene plans through the local LLM, 5 s clips. Nothing here asks for, stores or sends a key.
+ */
+function useLocalStack() {
+  $("provider").value = LOCAL_PROVIDERS[0];
+  useProvider();
+  $("duration").value = "5";
+  for (const key of ["provider", "model", "duration"]) {
+    saveField(key);
+  }
+  useLlm(LOCAL_LLM_BASE_URL, LOCAL_LLM_MODEL);
+  updateChapter();
+  refreshModels();
+  show($("localStackStatus"), "已切換為全本機：影片用本機 ComfyUI，分鏡用本機 LLM，每段 5 秒。不需要任何 API key。");
+}
+
+// ---- Local models, by Hugging Face link ---------------------------------------------------------
+
+let modelsTimer;
+/** Bumped by every look at the models, so an answer that comes back late does not overwrite a newer one. */
+let modelsLook = 0;
+
+/** Show what the server has on disk and how a download is doing; while one runs, look again every 2 s. */
+async function refreshModels() {
+  clearTimeout(modelsTimer);
+  if (!isLocal($("provider").value) || $("settingsView").hidden) {
+    return;
+  }
+  const look = (modelsLook += 1);
+  let info;
+  try {
+    info = await listModels(serverUrl());
+  } catch (err) {
+    if (look === modelsLook) {
+      show($("modelStatus"), `讀不到模型清單：${message(err)}`, true);
+      $("hfDownload").disabled = false;
+    }
+    return;
+  }
+  if (look !== modelsLook) {
+    return;
+  }
+  show($("modelStatus"), describeModels(info));
+  const download = info.download;
+  const running = download?.status === "downloading";
+  show($("hfProgress"), describeDownload(download), download?.status === "failed");
+  $("hfCancel").hidden = !running;
+  $("hfDownload").disabled = running || info.configured !== true;
+  if (running) {
+    modelsTimer = setTimeout(refreshModels, MODELS_POLL_MS);
+  }
+}
+
+/** 下載: hand the pasted link to the server, which checks it against its list and starts fetching. */
+async function startModelDownload() {
+  const button = $("hfDownload");
+  button.disabled = true;
+  show($("hfProgress"), "檢查連結…");
+  try {
+    const download = await downloadModel(serverUrl(), $("hfLink").value);
+    show($("hfProgress"), describeDownload(download));
+  } catch (err) {
+    show($("hfProgress"), `無法下載：${message(err)}`, true);
+    button.disabled = false;
+    return;
+  }
+  await refreshModels();
+}
+
+async function stopModelDownload() {
+  $("hfCancel").disabled = true;
+  try {
+    await cancelModelDownload(serverUrl());
+  } catch (err) {
+    show($("hfProgress"), `取消失敗：${message(err)}`, true);
+  } finally {
+    $("hfCancel").disabled = false;
+  }
+  await refreshModels();
 }
 
 function clearKey(id) {
@@ -337,7 +462,7 @@ function updateMode() {
   $("singleArea").hidden = !single;
   $("chapterArea").hidden = single;
   $("modeNote").textContent = single
-    ? `只用文字的前 ${SINGLE_CHARS} 字生成一支短片；不需要文字 LLM 的 key。`
+    ? `只用文字的前 ${SINGLE_CHARS} 字生成一支短片；不會用到文字 LLM。`
     : "整章：先把文字拆成分鏡，確認段數和預估費用後，每段各生成一支短片，再合併成一支影片。";
   const provider = $("provider").value;
   if (single && isLocal(provider)) {
@@ -719,16 +844,20 @@ async function batchOp(operation) {
   }
 }
 
-/** The user's own text LLM, or `undefined` after opening the settings because its key is missing. */
+/**
+ * The user's own text LLM. One on this machine needs no key and gets none; for any other, a
+ * missing key opens the settings on that field and this returns `undefined`.
+ */
 function llmConfig() {
-  if (!requireKey("llmApiKey", NEED_LLM_KEY)) {
+  try {
+    return buildLlm($("llmApiKey").value, $("llmBaseUrl").value, $("llmModel").value);
+  } catch (err) {
+    if (err?.needsKey !== true) {
+      throw err;
+    }
+    showSettings("llmApiKey", NEED_LLM_KEY);
     return undefined;
   }
-  return {
-    apiKey: $("llmApiKey").value.trim(),
-    baseUrl: $("llmBaseUrl").value.trim() || DEFAULT_LLM_BASE_URL,
-    model: $("llmModel").value.trim() || DEFAULT_LLM_MODEL,
-  };
 }
 
 /** 製作影片 (整章): `POST /split` with the text and the user's own LLM, then show the plan to confirm. */
@@ -746,7 +875,8 @@ async function makePlan() {
   }
   const mature = $("llmMature").value === "off" ? "off" : "adapt";
 
-  show($("chapterStatus"), "產生分鏡中…");
+  // A local LLM that was unloaded reads its weights back in first: say so, or minutes of nothing look like a hang.
+  show($("chapterStatus"), isLoopbackUrl(llm.baseUrl) ? "產生分鏡中…（本機 LLM：第一次要先載入模型，可能需要幾分鐘）" : "產生分鏡中…");
   const plan = await splitText(serverUrl(), { text, llm, mature });
   const scenes = [];
   for (const scene of plan.scenes) {
@@ -1039,13 +1169,22 @@ $("checkHealth").addEventListener("click", async () => {
 });
 $("serverUrl").addEventListener("input", updateServerNote);
 $("serverUrl").addEventListener("change", checkHealth);
+$("serverUrl").addEventListener("change", refreshModels);
 for (const id of ["apiKey", "llmApiKey"]) {
   $(id).addEventListener("input", updateKeys);
   $(`${id}Clear`).addEventListener("click", () => clearKey(id));
 }
+// Whether the LLM key field shows at all follows the base URL.
+$("llmBaseUrl").addEventListener("input", updateKeys);
+$("llmUseLocal").addEventListener("click", () => useLlm(LOCAL_LLM_BASE_URL, LOCAL_LLM_MODEL));
+$("llmUseCloud").addEventListener("click", () => useLlm(CLOUD_LLM_BASE_URL, CLOUD_LLM_MODEL));
+$("useLocal").addEventListener("click", useLocalStack);
+$("hfDownload").addEventListener("click", startModelDownload);
+$("hfCancel").addEventListener("click", stopModelDownload);
 $("provider").addEventListener("change", () => {
   useProvider();
   saveField("model"); // the provider's default model replaced whatever was saved
+  refreshModels();
 });
 // The estimates follow the provider, the duration and the resolution.
 for (const id of ["provider", "duration", "resolution"]) {

@@ -50,6 +50,12 @@
   .saved { margin-top: 2px; min-height: 22px; }
   .saved .note { margin-top: 0; }
   .saved button { padding: 0 8px; font-size: 12px; }
+  .presets { display: flex; gap: 6px; align-items: center; margin-top: 4px; }
+  .presets button { padding: 0 8px; font-size: 12px; }
+  #useLocal { margin-top: 10px; width: 100%; }
+  #localModels { margin-top: 8px; padding: 8px; border: 1px solid #ddd; border-radius: 6px; }
+  #localModels label { margin-top: 0; }
+  #modelStatus, #hfProgress, #localStackStatus { margin-top: 4px; white-space: pre-wrap; overflow-wrap: anywhere; }
 </style>
 </head>
 <body>
@@ -125,6 +131,9 @@
   </div>
   <div id="healthResult"></div>
 
+  <button id="useLocal" type="button">全本機模式：影片與分鏡都在這台機器上，不需要任何 API key</button>
+  <div id="localStackStatus" class="note"></div>
+
   <div id="videoKeyField">
     <label for="apiKey">影片 API key（<span id="providerName">pika</span>）</label>
     <input id="apiKey" type="password" autocomplete="off" spellcheck="false">
@@ -135,13 +144,39 @@
   </div>
   <div id="localNote" class="bar warn" hidden>本機生成（ComfyUI・Wan2.2 TI2V-5B）：不需要影片 API key，也不計費。影片在 Server URL 那台機器上生成，一次一段，5 秒一段約 14 分鐘（估計）；文字和 prompt 會送到那台機器。畫面固定 1280×704、24 fps，每段最長 5 秒，解析度設定不適用。</div>
 
-  <label for="llmApiKey">文字 LLM API key（OpenRouter 或相容服務）</label>
-  <input id="llmApiKey" type="password" autocomplete="off" spellcheck="false">
-  <div class="row saved">
-    <span id="llmApiKeySaved" class="note grow"></span>
-    <button id="llmApiKeyClear" type="button" hidden>清除</button>
+  <div id="localModels" hidden>
+    <label for="hfLink">本機影片模型：貼上 Hugging Face 模型連結</label>
+    <div class="row">
+      <input id="hfLink" type="url" autocomplete="off" spellcheck="false" placeholder="https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B">
+      <button id="hfDownload" type="button">下載</button>
+      <button id="hfCancel" type="button" hidden>取消</button>
+    </div>
+    <div id="modelStatus" class="note"></div>
+    <div id="hfProgress"></div>
+    <div class="note">只支援清單上的模型（目前：Wan2.2 TI2V-5B fp16，三個檔案約 18 GB）。權重下載到 server 那台機器的 ComfyUI models 資料夾；已經有的檔案不會重新下載，中斷後再按「下載」會接續。</div>
   </div>
-  <div class="note">整章分鏡用；「快速單支」不需要。</div>
+
+  <label for="llmBaseUrl">文字 LLM Base URL</label>
+  <input id="llmBaseUrl" type="url" autocomplete="off" spellcheck="false" value="http://127.0.0.1:11434/v1">
+  <div class="presets">
+    <span class="note">快速填入：</span>
+    <button id="llmUseLocal" type="button">本機（Ollama）</button>
+    <button id="llmUseCloud" type="button">OpenRouter</button>
+  </div>
+  <label for="llmModel">文字 LLM Model</label>
+  <input id="llmModel" type="text" autocomplete="off" spellcheck="false" value="hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-Q3_K_XL">
+  <div class="note">整章分鏡用；「快速單支」不需要。可以填本機 LLM server 認得的任何模型 id（`ollama list`）。</div>
+  <div id="llmLocalNote" class="note" hidden>本機 LLM（127.0.0.1 / localhost）：不需要 API key，文字不會離開這台機器。</div>
+
+  <div id="llmKeyField">
+    <label for="llmApiKey">文字 LLM API key（OpenRouter 或相容服務）</label>
+    <input id="llmApiKey" type="password" autocomplete="off" spellcheck="false">
+    <div class="row saved">
+      <span id="llmApiKeySaved" class="note grow"></span>
+      <button id="llmApiKeyClear" type="button" hidden>清除</button>
+    </div>
+    <div class="note">Base URL 不在這台機器上時才需要。</div>
+  </div>
   <div class="note">金鑰以明文存在這個瀏覽器（chrome.storage.local），而且每次都會送到上面的 Server URL。畫面上遮住只是不讓旁人看到，不是加密。</div>
 
   <label for="llmMature">18+ 段落處理</label>
@@ -149,7 +184,7 @@
     <option value="adapt" selected>含蓄改編</option>
     <option value="off">忠實呈現</option>
   </select>
-  <div class="note">忠實呈現：需自備無審查模型，主流影片供應商會擋</div>
+  <div class="note">忠實呈現：不加入「含蓄改編」規則，需要自己設定願意處理原文的模型（上面的 Model 可填任何本機模型 id；ViVid 不內建、不推薦、也不會下載任何無審查模型）。本機開放權重沒有供應商的內容審核：生成內容的法律與道德責任由使用者自負。主流雲端影片供應商仍然會擋。</div>
 
   <details id="settingsAdvanced">
     <summary>進階（模型）</summary>
@@ -176,10 +211,6 @@
         </select>
       </label>
     </div>
-    <label for="llmBaseUrl">文字 LLM Base URL</label>
-    <input id="llmBaseUrl" type="url" autocomplete="off" spellcheck="false" value="https://openrouter.ai/api/v1">
-    <label for="llmModel">文字 LLM Model</label>
-    <input id="llmModel" type="text" autocomplete="off" spellcheck="false" value="deepseek/deepseek-chat">
   </details>
 </div>
 <script type="module" src="popup.js"></script>
