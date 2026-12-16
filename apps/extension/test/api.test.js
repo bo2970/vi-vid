@@ -4,8 +4,11 @@ import test from "node:test";
 import { readFileSync } from "node:fs";
 
 import {
+  DEFAULT_PROVIDER,
   DRAFT_FIELDS,
   LEGACY_FIELDS,
+  LOCAL_BENCHMARK,
+  LOCAL_PROVIDERS,
   MODELS,
   PERSISTED,
   RETIRED_KEYS,
@@ -15,11 +18,15 @@ import {
   clipText,
   composePrompt,
   createBatch,
+  describeTime,
   estimateCost,
+  estimateTime,
+  formatDuration,
   generate,
   getBatch,
   getJob,
   health,
+  isLocal,
   maskKey,
   pollUntilDone,
   regenerateScene,
@@ -27,7 +34,17 @@ import {
   splitText,
   stitchBatch,
   videoUrl,
+  waitBudgetMs,
 } from "../api.js";
+// The adapter's own numbers, to keep the popup's copy of them honest.
+import {
+  COMFY_BENCHMARK,
+  COMFY_LIMITS,
+  COMFY_MODEL,
+  comfyFrames,
+  estimateComfySeconds,
+  estimateComfyTime,
+} from "../../../packages/providers/src/comfy.ts";
 
 const BASE = "http://127.0.0.1:8787";
 const KEY = "sk-test-not-a-real-key";
@@ -586,4 +603,194 @@ test("clipText cuts at the limit without splitting a surrogate pair", () => {
   assert.equal(clipText("ab😀c", 4), "ab😀");
   assert.equal(clipText(undefined, 4), "");
   assert.equal(clipText("字".repeat(2001), 2000).length, 2000);
+});
+
+// ---- Local generation: the comfy provider (brief 013) -------------------------------------------
+
+const MANIFEST = JSON.parse(readFileSync(new URL("../manifest.json", import.meta.url), "utf8"));
+const scenesOf = (n) => Array.from({ length: n }, (_, i) => ({ title: `Scene ${i + 1}`, prompt: "x" }));
+
+test("comfy is a local provider with one model; the cloud path stays the default", () => {
+  assert.deepEqual(LOCAL_PROVIDERS, ["comfy"]);
+  assert.equal(isLocal("comfy"), true);
+  for (const provider of ["pika", "fal", "", "toString", undefined, 7]) {
+    assert.equal(isLocal(provider), false, String(provider));
+  }
+  assert.deepEqual(MODELS.comfy, [COMFY_MODEL]);
+  assert.deepEqual(Object.keys(MODELS), ["fal", "pika", "comfy"]);
+  assert.equal(DEFAULT_PROVIDER, "pika");
+});
+
+test("buildGenerateBody for comfy needs no key, sends none, and leaves the resolution out", () => {
+  const fields = { model: "wan2.2-ti2v-5b", prompt: "a cat walks in", duration: "5", resolution: "480p" };
+  const expected = { provider: "comfy", request: { model: "wan2.2-ti2v-5b", prompt: "a cat walks in", durationSec: 5 } };
+  assert.deepEqual(buildGenerateBody("comfy", "", fields), expected);
+  assert.deepEqual(buildGenerateBody("comfy", undefined, fields), expected);
+  // A key stored for a cloud provider is not sent along to the local machine.
+  const withKey = buildGenerateBody("comfy", KEY, fields);
+  assert.deepEqual(withKey, expected);
+  assert.equal(JSON.stringify(withKey).includes(KEY), false);
+  // The rest is validated like any other provider.
+  assert.throws(() => buildGenerateBody("comfy", "", { ...fields, model: " " }), /model is required/);
+  assert.throws(() => buildGenerateBody("comfy", "", { ...fields, prompt: "" }), /請輸入本文或補充說明/);
+  assert.throws(() => buildGenerateBody("comfy", "", { ...fields, duration: "0" }), /duration must be a positive number/);
+  // The cloud providers are unchanged: key required, resolution sent.
+  assert.throws(() => buildGenerateBody("pika", "", FIELDS), /API key is required/);
+  assert.equal(buildGenerateBody("pika", KEY, FIELDS).request.resolution, "480p");
+});
+
+test("a local batch goes to /batches without an apiKey", async () => {
+  const fetchImpl = fakeFetch([reply(201, { id: "batch-1", scenes: [{ id: "s1", status: "queued" }] })]);
+  const built = buildGenerateBody("comfy", KEY, { model: "wan2.2-ti2v-5b", prompt: "scene one", duration: "5", resolution: "720p" });
+  await createBatch(BASE, {
+    provider: "comfy",
+    apiKey: built.apiKey,
+    model: built.request.model,
+    scenes: [{ prompt: built.request.prompt, durationSec: built.request.durationSec, resolution: built.request.resolution }],
+  }, fetchImpl);
+  assert.deepEqual(JSON.parse(fetchImpl.calls[0].init.body), {
+    provider: "comfy",
+    model: "wan2.2-ti2v-5b",
+    scenes: [{ prompt: "scene one", durationSec: 5 }],
+  });
+});
+
+test("estimateTime: a local clip is estimated from the two frozen benchmark points, labelled 估計", () => {
+  // 5 s (121 frames) ≈ 848 s ≈ 14 min; 2 s (49 frames) ≈ 330 s — the figures of brief 013.
+  assert.deepEqual(estimateTime(scenesOf(1), "comfy", 5), {
+    label: "估計",
+    clips: 1,
+    frames: 121,
+    clipSec: 5,
+    perClipSec: 848,
+    totalSec: 848,
+  });
+  const table = [
+    // [scene count, durationSec, frames, seconds per clip, total seconds]
+    [6, 5, 121, 848, 5088],
+    [6, "5", 121, 848, 5088], // the duration as typed
+    [7, 3, 73, 503, 3521],
+    [3, 2, 49, 330, 990],
+    [1, 1, 25, 168, 168],
+    [2, 4, 97, 675, 1350],
+    [12, 5, 121, 848, 10176],
+    [4, 10, 121, 848, 3392], // longer than the model makes: capped at 5 s
+    [4, "", 121, 848, 3392], // no duration: the workflow's full length
+    [4, undefined, 121, 848, 3392],
+    [0, 5, 121, 848, 0],
+  ];
+  for (const [count, durationSec, frames, perClipSec, totalSec] of table) {
+    const estimate = estimateTime(scenesOf(count), "comfy", durationSec);
+    assert.equal(estimate.label, "估計");
+    assert.deepEqual(
+      [estimate.clips, estimate.frames, estimate.perClipSec, estimate.totalSec],
+      [count, frames, perClipSec, totalSec],
+      JSON.stringify([count, durationSec]),
+    );
+  }
+  // Nothing to go by: a malformed duration, no scene list, or a provider that is not local.
+  for (const duration of ["abc", 0, -3]) {
+    assert.equal(estimateTime(scenesOf(3), "comfy", duration), undefined, String(duration));
+  }
+  assert.equal(estimateTime(undefined, "comfy", 5), undefined);
+  assert.equal(estimateTime(3, "comfy", 5), undefined);
+  for (const provider of ["pika", "fal", undefined]) {
+    assert.equal(estimateTime(scenesOf(3), provider, 5), undefined, String(provider));
+  }
+  // Local generation has no price: the cost estimate stays out of it.
+  assert.equal(estimateCost(scenesOf(3), "comfy", 5, "720p"), undefined);
+});
+
+test("the popup's benchmark numbers are the adapter's: same points, same frames, same seconds", () => {
+  assert.deepEqual(LOCAL_BENCHMARK.points, COMFY_BENCHMARK.points.map((point) => ({ ...point })));
+  assert.equal(LOCAL_BENCHMARK.fps, COMFY_BENCHMARK.fps);
+  assert.equal(LOCAL_BENCHMARK.maxFrames, COMFY_LIMITS.maxFrames);
+  for (const durationSec of [0.1, 0.5, 1, 1.5, 2, 2.5, 3, 4, 5, 6, 10, 60]) {
+    const estimate = estimateTime(scenesOf(1), "comfy", durationSec);
+    assert.equal(estimate.frames, comfyFrames(durationSec), `${durationSec} s → frames`);
+    assert.equal(estimate.perClipSec, estimateComfySeconds(estimate.frames), `${durationSec} s → seconds`);
+    assert.equal(estimate.label, estimateComfyTime(durationSec).label);
+  }
+  assert.equal(estimateTime(scenesOf(1), "comfy", "").perClipSec, estimateComfyTime().seconds);
+});
+
+test("formatDuration and describeTime: N 段 × 約 M 分鐘 ≈ total, as 本機・$0 and an estimate", () => {
+  assert.equal(formatDuration(848), "14 分鐘");
+  assert.equal(formatDuration(503), "8 分鐘");
+  assert.equal(formatDuration(5088), "1 小時 25 分鐘");
+  assert.equal(formatDuration(3600), "1 小時");
+  assert.equal(formatDuration(10176), "2 小時 50 分鐘");
+  assert.equal(formatDuration(20), "1 分鐘"); // never "0 minutes" for something that takes time
+  for (const nothing of [0, -5, Number.NaN, undefined, "848"]) {
+    assert.equal(formatDuration(nothing), "0 分鐘", String(nothing));
+  }
+
+  assert.equal(
+    describeTime(estimateTime(scenesOf(6), "comfy", 5)),
+    "本機・$0・預估時間（估計）：6 段 × 約 14 分鐘 ≈ 1 小時 25 分鐘",
+  );
+  assert.equal(describeTime(estimateTime(scenesOf(1), "comfy", 5)), "本機・$0・預估時間（估計）：1 段 × 約 14 分鐘 ≈ 14 分鐘");
+  assert.equal(describeTime(estimateTime(scenesOf(7), "comfy", 3)), "本機・$0・預估時間（估計）：7 段 × 約 8 分鐘 ≈ 59 分鐘");
+  // Deleting a scene shortens the estimate by one clip.
+  const plan = scenesOf(7);
+  plan.splice(2, 1);
+  assert.match(describeTime(estimateTime(plan, "comfy", 5)), /6 段 × 約 14 分鐘/);
+  assert.equal(describeTime(undefined), "");
+  assert.equal(describeTime(estimateTime(scenesOf(3), "pika", 5)), "");
+});
+
+test("waitBudgetMs: a cloud job keeps its timeout; a local one waits three times its estimate plus half an hour", () => {
+  const MIN = 60 * 1000;
+  assert.equal(waitBudgetMs(undefined, 30 * MIN), 30 * MIN);
+  assert.equal(waitBudgetMs(estimateTime(scenesOf(3), "pika", 5), 30 * MIN), 30 * MIN);
+  // One 5 s clip: 848 s × 3 + 30 min.
+  assert.equal(waitBudgetMs(estimateTime(scenesOf(1), "comfy", 5), 10 * MIN), 848 * 3 * 1000 + 30 * MIN);
+  // Six scenes ≈ 85 min estimated → the popup waits 4 h 44 min, not the cloud path's 30 min.
+  assert.equal(waitBudgetMs(estimateTime(scenesOf(6), "comfy", 5), 30 * MIN), 5088 * 3 * 1000 + 30 * MIN);
+  // Never less than the default.
+  assert.equal(waitBudgetMs(estimateTime(scenesOf(0), "comfy", 5), 45 * MIN), 45 * MIN);
+});
+
+test("the settings offer the local provider without a key field; the main view is still two cards", () => {
+  // One provider select: fal, pika (still the default) and the local one.
+  const options = [...POPUP_HTML.matchAll(/<option value="(fal|pika|comfy)"( selected)?>/g)].map(([, value, selected]) => [value, Boolean(selected)]);
+  assert.deepEqual(options, [["fal", false], ["pika", true], ["comfy", false]]);
+  assert.match(POPUP_HTML, /<option value="comfy">本機（ComfyUI）<\/option>/);
+
+  // The video key sits in one block that the popup hides for a local provider, with a note in its place.
+  const block = POPUP_HTML.match(/<div id="videoKeyField">([\s\S]*?)\n  <\/div>/);
+  assert.ok(block, "the video key field is one block");
+  for (const id of ["apiKey", "apiKeySaved", "apiKeyClear", "providerName"]) {
+    assert.ok(block[1].includes(`id="${id}"`), id);
+  }
+  assert.equal(block[1].includes('id="llmApiKey"'), false, "the LLM key is still asked for: /split needs it");
+  assert.match(POPUP_HTML, /<div id="localNote" class="bar warn" hidden>[^<]*不需要影片 API key[^<]*估計[^<]*<\/div>/);
+  assert.match(POPUP_JS, /\$\("videoKeyField"\)\.hidden = local;/);
+  assert.match(POPUP_JS, /\$\("localNote"\)\.hidden = !local;/);
+  // No key is demanded for a local provider, in either path.
+  assert.equal(POPUP_JS.split('!isLocal(provider) && !requireKey("apiKey", NEED_VIDEO_KEY)').length - 1, 2);
+  assert.equal(POPUP_JS.split('requireKey("apiKey"').length - 1, 2, "and nowhere else is the video key required");
+
+  // The confirm step: the estimate next to 開始生成, with the note that says it is one.
+  const confirm = POPUP_HTML.match(/<div id="confirm" hidden>([\s\S]*?)<\/div>\s*<details id="planDetails"/);
+  assert.ok(confirm);
+  for (const id of ["planHeader", "planNote", "startBatch"]) {
+    assert.ok(confirm[1].includes(`id="${id}"`), id);
+  }
+  assert.match(POPUP_JS, /describeTime\(time\)/);
+  assert.match(POPUP_JS, /LOCAL_PLAN_NOTE =\s*"估計值/);
+  // Generation still starts from that button and nowhere else.
+  assert.equal(POPUP_JS.split("batchOp(startBatch)").length - 1, 1);
+
+  assert.equal(POPUP_HTML.split("<section").length - 1, 2);
+  assert.equal(POPUP_HTML.split('class="card"').length - 1, 2);
+});
+
+test("the manifest lets the popup reach a server on the LAN over http — and asks for nothing else new", () => {
+  assert.deepEqual(MANIFEST.host_permissions, ["http://*/*"]);
+  assert.deepEqual(MANIFEST.permissions, ["storage", "activeTab", "scripting"]);
+  assert.equal(MANIFEST.manifest_version, 3);
+  assert.equal(JSON.stringify(MANIFEST).includes("<all_urls>"), false);
+  assert.equal(Object.hasOwn(MANIFEST, "content_scripts"), false);
+  assert.equal(Object.hasOwn(MANIFEST, "background"), false);
 });

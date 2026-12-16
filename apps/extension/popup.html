@@ -98,6 +98,7 @@
     <div id="chapterArea">
       <div id="confirm" hidden>
         <div id="planHeader"></div>
+        <div id="planNote" class="note" hidden></div>
         <button id="startBatch" type="button" class="primary">開始生成</button>
       </div>
       <details id="planDetails" hidden>
@@ -124,12 +125,15 @@
   </div>
   <div id="healthResult"></div>
 
-  <label for="apiKey">影片 API key（<span id="providerName">pika</span>）</label>
-  <input id="apiKey" type="password" autocomplete="off" spellcheck="false">
-  <div class="row saved">
-    <span id="apiKeySaved" class="note grow"></span>
-    <button id="apiKeyClear" type="button" hidden>清除</button>
+  <div id="videoKeyField">
+    <label for="apiKey">影片 API key（<span id="providerName">pika</span>）</label>
+    <input id="apiKey" type="password" autocomplete="off" spellcheck="false">
+    <div class="row saved">
+      <span id="apiKeySaved" class="note grow"></span>
+      <button id="apiKeyClear" type="button" hidden>清除</button>
+    </div>
   </div>
+  <div id="localNote" class="bar warn" hidden>本機生成（ComfyUI・Wan2.2 TI2V-5B）：不需要影片 API key，也不計費。影片在 Server URL 那台機器上生成，一次一段，5 秒一段約 14 分鐘（估計）；文字和 prompt 會送到那台機器。畫面固定 1280×704、24 fps，每段最長 5 秒，解析度設定不適用。</div>
 
   <label for="llmApiKey">文字 LLM API key（OpenRouter 或相容服務）</label>
   <input id="llmApiKey" type="password" autocomplete="off" spellcheck="false">
@@ -153,6 +157,7 @@
       <select id="provider">
         <option value="fal">fal</option>
         <option value="pika" selected>pika</option>
+        <option value="comfy">本機（ComfyUI）</option>
       </select>
     </label>
     <label>影片 Model

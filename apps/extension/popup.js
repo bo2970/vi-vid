@@ -16,11 +16,15 @@ import {
   clipText,
   composePrompt,
   createBatch,
+  describeTime,
   estimateCost,
+  estimateTime,
+  formatDuration,
   generate,
   getBatch,
   getJob,
   health,
+  isLocal,
   maskKey,
   pollUntilDone,
   regenerateScene,
@@ -28,6 +32,7 @@ import {
   splitText,
   stitchBatch,
   videoUrl,
+  waitBudgetMs,
 } from "./api.js";
 import { grabPageText } from "./grab.js";
 
@@ -38,8 +43,10 @@ const SINGLE_CHARS = 2000;
 const FULL_GRAB_CHARS = 50000;
 /** The server's limit on the text of one `/split`. */
 const MAX_SPLIT_CHARS = 100000;
-/** How long the popup waits for a batch before it stops polling. */
+/** How long the popup waits for a cloud batch before it stops polling; a local one gets `waitBudgetMs`. */
 const BATCH_TIMEOUT_MS = 30 * 60 * 1000;
+/** The same for a single cloud clip. */
+const SINGLE_TIMEOUT_MS = 10 * 60 * 1000;
 const DEFAULT_LLM_BASE_URL = "https://openrouter.ai/api/v1";
 const DEFAULT_LLM_MODEL = "deepseek/deepseek-chat";
 /** Drafts typed into a textarea are saved this long after the last keystroke. */
@@ -53,6 +60,9 @@ const SINGLE_KEY = "singleJob";
 
 const NEED_VIDEO_KEY = "還沒有影片 API key：請貼在這裡，按「完成」後再試一次。";
 const NEED_LLM_KEY = "整章分鏡需要文字 LLM 的 API key：請貼在這裡，按「完成」後再試一次。";
+/** Under a local plan's estimate: where the numbers come from, and what the wait is like. */
+const LOCAL_PLAN_NOTE =
+  "估計值：依 DGX Spark 的公開實測推算（1280×704，模型已載入），第一段另加模型載入時間。本機一次只生成一段；按下「開始生成」後可以關掉這個視窗，server 會繼續，之後再打開接續。";
 
 const $ = (id) => document.getElementById(id);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -156,6 +166,12 @@ function useProvider() {
   }
   $("model").value = models[0] ?? "";
   $("providerName").textContent = $("provider").value;
+  // A local provider has no video key to ask for, and one fixed frame.
+  const local = isLocal($("provider").value);
+  $("videoKeyField").hidden = local;
+  $("localNote").hidden = !local;
+  $("resolution").disabled = local;
+  $("duration").max = local ? "5" : "";
 }
 
 /** Open the settings view; with `focusId`, on that field, and with `notice` saying why. */
@@ -209,11 +225,12 @@ function clearKey(id) {
   updateKeys();
 }
 
-/** The keys go to the server: when that is not this machine, the main view says where. */
+/** The keys and the text go to the server: when that is not this machine, the main view says where. */
 function updateServerNote() {
   const host = remoteHost(serverUrl());
+  const sent = isLocal($("provider").value) ? "文字、prompt 和文字 LLM 的 API key 會送到這台主機" : "你的 API key 會送到這台主機";
   $("serverHost").hidden = host === "";
-  $("serverHost").textContent = host === "" ? "" : `Server：${host} — 你的 API key 會送到這台主機`;
+  $("serverHost").textContent = host === "" ? "" : `Server：${host} — ${sent}`;
 }
 
 /** The server URL the last health check was for. */
@@ -299,9 +316,17 @@ function updateMode() {
   $("modeNote").textContent = single
     ? `只用文字的前 ${SINGLE_CHARS} 字生成一支短片；不需要文字 LLM 的 key。`
     : "整章：先把文字拆成分鏡，確認段數和預估費用後，每段各生成一支短片，再合併成一支影片。";
-  if (single) {
-    const cost = estimateCost([0], $("provider").value, $("duration").value, $("resolution").value);
+  const provider = $("provider").value;
+  if (single && isLocal(provider)) {
+    const time = estimateTime([0], provider, $("duration").value);
+    $("estimate").textContent = time
+      ? `本機・$0・預估時間（${time.label}）：約 ${formatDuration(time.perClipSec)}（一支短片）`
+      : "本機・$0・預估時間依秒數而定";
+  } else if (single) {
+    const cost = estimateCost([0], provider, $("duration").value, $("resolution").value);
     $("estimate").textContent = cost === undefined ? "費用依模型而定" : `預估 ≈$${cost.toFixed(2)}（一支短片）`;
+  } else if (isLocal(provider)) {
+    $("estimate").textContent = chapter.planned ? "" : "產生分鏡只會呼叫文字 LLM；影片要等你確認預估時間、按下「開始生成」才開始。";
   } else {
     $("estimate").textContent = chapter.planned ? "" : "產生分鏡只會呼叫文字 LLM；影片要等你按下「開始生成」才開始計費。";
   }
@@ -357,14 +382,21 @@ function showVideo(base, id) {
 }
 
 function showCost(job) {
+  if (isLocal(job.provider)) {
+    $("cost").textContent = "花費：本機・$0";
+    return;
+  }
   $("cost").textContent = typeof job.costUsd === "number" ? `花費：$${job.costUsd}（USD）` : "花費：供應商未回報";
 }
 
 async function startSingle() {
-  if (!requireKey("apiKey", NEED_VIDEO_KEY)) {
+  const provider = $("provider").value;
+  if (!isLocal(provider) && !requireKey("apiKey", NEED_VIDEO_KEY)) {
     return;
   }
-  const body = buildGenerateBody($("provider").value, $("apiKey").value, {
+  // A local clip takes minutes, not seconds: the wait follows its estimate.
+  const waitMs = waitBudgetMs(estimateTime([0], provider, $("duration").value), SINGLE_TIMEOUT_MS);
+  const body = buildGenerateBody(provider, $("apiKey").value, {
     model: $("model").value,
     prompt: composePrompt(clipText($("mainText").value.trim(), SINGLE_CHARS), $("notes").value),
     duration: $("duration").value,
@@ -377,12 +409,12 @@ async function startSingle() {
   const started = Date.now();
   const job = await generate(base, body);
   // Remembered, so the clip is still reachable when the popup was closed while it rendered.
-  storeSet(SINGLE_KEY, { id: job.id, base, started });
-  await watchSingle(base, job, started);
+  storeSet(SINGLE_KEY, { id: job.id, base, started, waitMs });
+  await watchSingle(base, job, started, waitMs);
 }
 
 /** Follow a submitted job to its end: the status line counts the seconds, the clip plays as soon as it is ready. */
-async function watchSingle(base, submitted, started) {
+async function watchSingle(base, submitted, started, waitMs = SINGLE_TIMEOUT_MS) {
   const status = $("status");
   let job = submitted;
   let state = job.status;
@@ -393,6 +425,7 @@ async function watchSingle(base, submitted, started) {
     if (job.status !== "failed") {
       job = await pollUntilDone(base, job.id, fetch, {
         intervalMs: POLL_MS,
+        timeoutMs: waitMs,
         onUpdate(update) {
           if (update.status === "succeeded") {
             // Play as soon as the clip is ready; the cost may settle a few polls later.
@@ -446,7 +479,8 @@ async function resumeSingle(saved) {
     return;
   }
   const started = typeof saved.started === "number" ? saved.started : Date.now();
-  await singleOp(() => watchSingle(saved.base, { ...job, id: saved.id }, started));
+  const waitMs = typeof saved.waitMs === "number" ? saved.waitMs : SINGLE_TIMEOUT_MS;
+  await singleOp(() => watchSingle(saved.base, { ...job, id: saved.id }, started, waitMs));
 }
 
 // ---- 整章: text → scene plan → one clip per scene → one stitched video --------------------------
@@ -462,6 +496,9 @@ const chapter = {
   /** The batch being generated, and the server it lives on. `""` while there is only a plan. */
   batchId: "",
   base: "",
+  /** Whether that batch is generated locally (one scene at a time, minutes each), and how long to wait for it. */
+  local: false,
+  waitMs: BATCH_TIMEOUT_MS,
   /** One operation at a time; the section's buttons are disabled while it runs. */
   busy: false,
   /** Bumped by every operation, so a background wait left over from an earlier one lets go. */
@@ -482,6 +519,8 @@ function saveChapter() {
     scenes: chapter.scenes.map((scene) => ({ title: scene.title, prompt: scene.prompt, id: scene.id ?? "" })),
     batchId: chapter.batchId,
     base: chapter.base,
+    local: chapter.local,
+    waitMs: chapter.waitMs,
   });
 }
 
@@ -500,6 +539,8 @@ function restoreChapter(saved) {
   const hasBatch = typeof saved.batchId === "string" && saved.batchId !== "" && typeof saved.base === "string";
   chapter.batchId = hasBatch ? saved.batchId : "";
   chapter.base = hasBatch ? saved.base : "";
+  chapter.local = hasBatch && saved.local === true;
+  chapter.waitMs = hasBatch && typeof saved.waitMs === "number" ? saved.waitMs : BATCH_TIMEOUT_MS;
 }
 
 /** Typed text lives in the textareas: take it into the plan before anything re-renders. */
@@ -511,13 +552,26 @@ function syncPrompts() {
   }
 }
 
-/** 「N 段・預估 $X」 next to 開始生成: the one place the user confirms a spend. */
+/**
+ * 「N 段・預估 $X」 next to 開始生成: the one place the user confirms a spend. For a local
+ * provider the spend is time: 「本機・$0・預估時間（估計）：N 段 × 約 M 分鐘 ≈ 總時間」.
+ */
 function updatePlanHeader() {
+  const note = $("planNote");
+  note.hidden = true;
   if (!chapter.planned) {
     $("planHeader").textContent = "";
     return;
   }
-  const cost = estimateCost(chapter.scenes, $("provider").value, $("duration").value, $("resolution").value);
+  const provider = $("provider").value;
+  if (isLocal(provider)) {
+    const time = estimateTime(chapter.scenes, provider, $("duration").value);
+    $("planHeader").textContent = time ? describeTime(time) : `${chapter.scenes.length} 段・本機・$0・預估時間依秒數而定`;
+    note.textContent = LOCAL_PLAN_NOTE;
+    note.hidden = false;
+    return;
+  }
+  const cost = estimateCost(chapter.scenes, provider, $("duration").value, $("resolution").value);
   const estimate = cost === undefined ? "費用依模型而定" : `預估 ≈$${cost.toFixed(2)}`;
   $("planHeader").textContent = `${chapter.scenes.length} 段・${estimate}`;
 }
@@ -686,11 +740,14 @@ async function makePlan() {
   chapter.planned = true;
   chapter.batchId = "";
   chapter.base = "";
+  chapter.local = false;
+  chapter.waitMs = BATCH_TIMEOUT_MS;
   $("chapterResult").replaceChildren();
   $("planDetails").open = false;
   saveChapter();
   renderPlan();
-  show($("chapterStatus"), "分鏡好了：確認段數和預估費用後按「開始生成」。要改內容可以展開「分鏡」。");
+  const what = isLocal($("provider").value) ? "預估時間" : "預估費用";
+  show($("chapterStatus"), `分鏡好了：確認段數和${what}後按「開始生成」。要改內容可以展開「分鏡」。`);
 }
 
 /** 開始生成: one `POST /batches` for the whole plan, then watch it through to the stitched video. */
@@ -704,11 +761,11 @@ async function startBatch() {
     $("planDetails").open = true;
     throw new Error(`第 ${empty + 1} 段的 prompt 是空的`);
   }
-  if (!requireKey("apiKey", NEED_VIDEO_KEY)) {
-    return;
-  }
   // Provider, key, model, duration and resolution come from the settings, validated like a single clip's.
   const provider = $("provider").value;
+  if (!isLocal(provider) && !requireKey("apiKey", NEED_VIDEO_KEY)) {
+    return;
+  }
   const built = chapter.scenes.map((scene) =>
     buildGenerateBody(provider, $("apiKey").value, {
       model: $("model").value,
@@ -732,6 +789,8 @@ async function startBatch() {
   });
   chapter.base = base;
   chapter.batchId = batch.id;
+  chapter.local = isLocal(provider);
+  chapter.waitMs = waitBudgetMs(estimateTime(chapter.scenes, provider, $("duration").value), BATCH_TIMEOUT_MS);
   chapter.scenes.forEach((scene, index) => {
     // The server answers with the scenes in the order they were sent.
     const created = batch.scenes[index];
@@ -796,11 +855,13 @@ async function watchBatch() {
   const status = $("chapterStatus");
   const total = chapter.scenes.length;
   const started = Date.now();
+  const { waitMs } = chapter;
+  const hint = chapter.local ? "（本機一次生成一段；關掉這個視窗也會繼續）" : "";
   let errors = 0;
   while (!chapter.scenes.every(isTerminal)) {
-    show(status, `生成中… ${chapter.scenes.filter(isTerminal).length}/${total} 段完成`);
-    if (Date.now() - started >= BATCH_TIMEOUT_MS) {
-      throw new Error(`等了 ${Math.round(BATCH_TIMEOUT_MS / 60000)} 分鐘仍未完成，已停止等待`);
+    show(status, `生成中… ${chapter.scenes.filter(isTerminal).length}/${total} 段完成${hint}`);
+    if (Date.now() - started >= waitMs) {
+      throw new Error(`等了 ${Math.round(waitMs / 60000)} 分鐘仍未完成，已停止等待`);
     }
     await sleep(POLL_MS);
     let batch;
@@ -848,6 +909,8 @@ async function resumeBatch() {
     // The server was restarted (batches live in its memory): the plan is still good.
     chapter.batchId = "";
     chapter.base = "";
+    chapter.local = false;
+    chapter.waitMs = BATCH_TIMEOUT_MS;
     for (const scene of chapter.scenes) {
       scene.id = "";
       scene.status = undefined;

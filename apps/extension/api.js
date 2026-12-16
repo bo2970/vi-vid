@@ -3,7 +3,7 @@
  * `chrome.*`, no dependencies — the popup wires it up and the tests drive it with a fake fetch.
  */
 
-/** Model suggestions per provider, same as the server's test page. The first one is the default. */
+/** Model suggestions per provider (the cloud ones are the same as the server's test page). The first one is the default. */
 export const MODELS = {
   fal: ["fal-ai/kling-video/v3/pro/text-to-video", "minimax/h3-max/text-to-video"],
   pika: [
@@ -12,10 +12,23 @@ export const MODELS = {
     "alibaba/wan3.0-video/text-to-video",
     "kling/kling-3.0/text-to-video",
   ],
+  // Local generation on the server's own machine (ComfyUI, Wan2.2 TI2V-5B): the one built-in workflow.
+  comfy: ["wan2.2-ti2v-5b"],
 };
 
 export const DEFAULT_SERVER_URL = "http://127.0.0.1:8787";
+/** The cloud path stays the default; local generation is a choice made in the settings. */
 export const DEFAULT_PROVIDER = "pika";
+
+/**
+ * Providers that generate on the server's own machine instead of calling a paid API: no video
+ * API key, no charge — and minutes per clip, one clip at a time.
+ */
+export const LOCAL_PROVIDERS = ["comfy"];
+
+export function isLocal(provider) {
+  return typeof provider === "string" && LOCAL_PROVIDERS.includes(provider);
+}
 
 /** Consecutive failed polls that are tolerated; one more and `pollUntilDone` gives up. */
 export const MAX_POLL_ERRORS = 5;
@@ -63,6 +76,8 @@ export function composePrompt(mainText, notes) {
  * Map the popup's form fields onto the body of `POST /generate`, validating as it goes.
  * `fields` is `{ model, prompt, duration, resolution }` (strings as typed, or a number for
  * the duration). An empty duration or resolution is left out so the provider's default applies.
+ * A local provider takes no key and has one fixed frame: the body carries neither `apiKey`
+ * (a key stored for a cloud provider is not sent along) nor `resolution`.
  * Throws an `Error` with a user-facing message when something is missing or malformed.
  */
 export function buildGenerateBody(provider, apiKey, fields) {
@@ -70,8 +85,9 @@ export function buildGenerateBody(provider, apiKey, fields) {
   if (typeof provider !== "string" || !Object.hasOwn(MODELS, provider)) {
     throw new Error(`unknown provider (expected one of: ${Object.keys(MODELS).join(", ")})`);
   }
+  const local = isLocal(provider);
   const key = text(apiKey).trim();
-  if (key === "") {
+  if (!local && key === "") {
     throw new Error("API key is required");
   }
   const model = text(input.model).trim();
@@ -93,10 +109,10 @@ export function buildGenerateBody(provider, apiKey, fields) {
     request.durationSec = seconds;
   }
   const resolution = text(input.resolution).trim();
-  if (resolution !== "") {
+  if (!local && resolution !== "") {
     request.resolution = resolution;
   }
-  return { provider, apiKey: key, request };
+  return local ? { provider, request } : { provider, apiKey: key, request };
 }
 
 /** `POST {baseUrl}/generate`. Resolves to the new job, `{ id, provider, status, ... }`. */
@@ -278,6 +294,99 @@ export function estimateCost(scenes, provider, durationSec, resolution) {
   const rate = text(resolution).trim() === "480p" ? PIKA_USD_PER_SECOND["480p"] : PIKA_USD_PER_SECOND.other;
   // Whole hundredths of a cent: 0.01 × 3 × 7 is 0.21, not 0.21000000000000002.
   return Math.round(rate * seconds * scenes.length * 10_000) / 10_000;
+}
+
+// ---- Local generation: time, not money --------------------------------------------------------
+
+/**
+ * Warm wall time of one clip on a DGX Spark at 1280×704 — the two benchmark figures frozen by
+ * brief 013, the same ones as `packages/providers/src/comfy.ts` (a test keeps the two in step).
+ * Not measured by this project: everything derived from them is an estimate (估計).
+ */
+export const LOCAL_BENCHMARK = {
+  fps: 24,
+  maxFrames: 121,
+  points: [
+    { frames: 49, seconds: 330 },
+    { frames: 121, seconds: 848 },
+  ],
+};
+
+/** Beyond three times the estimate, the popup waits this much longer: the first clip also loads the model. */
+const LOCAL_WAIT_SLACK_MS = 30 * 60 * 1000;
+
+/**
+ * How long generating `scenes` (the plan's scene list; only its length counts) locally is
+ * expected to take, at `durationSec` seconds each: `{ label: "估計", clips, frames, clipSec,
+ * perClipSec, totalSec }`. A clip is at most 121 frames (5 s); an empty duration means that
+ * full length. `undefined` for a provider that is not local, or a malformed duration.
+ */
+export function estimateTime(scenes, provider, durationSec) {
+  if (!isLocal(provider) || !Array.isArray(scenes)) {
+    return undefined;
+  }
+  const { fps, maxFrames, points } = LOCAL_BENCHMARK;
+  const duration = text(durationSec).trim();
+  let frames = maxFrames;
+  if (duration !== "") {
+    const seconds = Number(duration);
+    if (!Number.isFinite(seconds) || seconds <= 0) {
+      return undefined;
+    }
+    // Wan makes 4k+1 frames.
+    frames = Math.min(maxFrames, Math.max(5, Math.round((seconds * fps) / 4) * 4 + 1));
+  }
+  // The line through the two benchmark points; below the first, a straight scale-down of it.
+  const [low, high] = points;
+  const perClipSec =
+    frames <= low.frames
+      ? Math.round((low.seconds * frames) / low.frames)
+      : Math.round(low.seconds + ((frames - low.frames) * (high.seconds - low.seconds)) / (high.frames - low.frames));
+  return {
+    label: "估計",
+    clips: scenes.length,
+    frames,
+    clipSec: (frames - 1) / fps,
+    perClipSec,
+    totalSec: perClipSec * scenes.length,
+  };
+}
+
+/** Seconds as 「14 分鐘」 or 「1 小時 25 分鐘」, to the nearest minute (anything above zero is at least one). */
+export function formatDuration(seconds) {
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0) {
+    return "0 分鐘";
+  }
+  const minutes = Math.max(1, Math.round(seconds / 60));
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  if (hours === 0) {
+    return `${minutes} 分鐘`;
+  }
+  return rest === 0 ? `${hours} 小時` : `${hours} 小時 ${rest} 分鐘`;
+}
+
+/**
+ * What the confirm step shows for a local plan instead of a price:
+ * 「本機・$0・預估時間（估計）：6 段 × 約 14 分鐘 ≈ 1 小時 25 分鐘」. `""` without an estimate.
+ */
+export function describeTime(estimate) {
+  if (!estimate) {
+    return "";
+  }
+  const each = formatDuration(estimate.perClipSec);
+  return `本機・$0・預估時間（${estimate.label}）：${estimate.clips} 段 × 約 ${each} ≈ ${formatDuration(estimate.totalSec)}`;
+}
+
+/**
+ * How long the popup keeps waiting before it says so: `defaultMs` for a cloud job; for a
+ * local one three times the estimate plus half an hour, and never less than `defaultMs`.
+ */
+export function waitBudgetMs(estimate, defaultMs) {
+  if (!estimate) {
+    return defaultMs;
+  }
+  return Math.max(defaultMs, estimate.totalSec * 3 * 1000 + LOCAL_WAIT_SLACK_MS);
 }
 
 // ---- Small rules for the settings view ------------------------------------------------------
