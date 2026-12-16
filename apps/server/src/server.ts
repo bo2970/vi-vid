@@ -4,20 +4,28 @@ import http from "node:http";
 import os from "node:os";
 import { join } from "node:path";
 
-import { FalProvider, PikaProvider } from "../../../packages/providers/src/index.ts";
-import type { Job, VideoProvider, VideoRequest } from "../../../packages/providers/src/index.ts";
+import { COMFY_MODEL, ComfyProvider, FalProvider, PikaProvider } from "../../../packages/providers/src/index.ts";
+import type { ComfyOptions, Job, VideoProvider, VideoRequest } from "../../../packages/providers/src/index.ts";
 import { splitScenes } from "./llm.ts";
 import type { LlmConfig, MatureMode, ScenePlan } from "./llm.ts";
 import { FfmpegMissingError, stitchClips } from "./stitch.ts";
 import type { FfmpegRunner } from "./stitch.ts";
 import { TEST_PAGE } from "./testpage.ts";
 
-/** Builds an adapter that works with the caller's own API key (BYOK). */
+/** Builds an adapter that works with the caller's own API key (BYOK). A local provider gets `""`. */
 export type ProviderFactory = (apiKey: string) => VideoProvider;
 
 export interface ServerOptions {
-  /** Provider id → adapter factory. Default: the fal and pika adapters. */
+  /** Provider id → adapter factory. Default: the fal and pika adapters, and the local `comfy` one. */
   providers?: Record<string, ProviderFactory>;
+  /** Options for the built-in `comfy` adapter (ComfyUI's address, the memory guard, the workflow). Unused when `providers` is given. */
+  comfy?: ComfyOptions;
+  /**
+   * Providers that generate on this machine instead of calling a paid API. They take no API
+   * key (one that is sent is neither used nor kept), and a batch's scenes are polled one at a
+   * time, never side by side. Default: `["comfy"]`.
+   */
+  localProviders?: readonly string[];
   /** Jobs kept in memory; the oldest is evicted (with its key) on overflow. Default 100. */
   maxJobs?: number;
   /** Batches kept in memory; the oldest is evicted (keys and stitched video included) on overflow. Default 20. */
@@ -59,15 +67,27 @@ interface BatchRecord {
   revision: number;
 }
 
-const DEFAULT_PROVIDERS: Record<string, ProviderFactory> = {
-  fal: (apiKey) => new FalProvider({ apiKey }),
-  pika: (apiKey) => new PikaProvider({ apiKey }),
-};
+/**
+ * The adapters a server has when it is given none. The cloud ones are built per request, with
+ * the caller's key; the local one is a single instance for the whole server — its queue is
+ * what keeps local generation to one job at a time.
+ */
+function defaultProviders(comfy: ComfyOptions = {}): Record<string, ProviderFactory> {
+  const local = new ComfyProvider(comfy);
+  return {
+    fal: (apiKey) => new FalProvider({ apiKey }),
+    pika: (apiKey) => new PikaProvider({ apiKey }),
+    comfy: () => local,
+  };
+}
+
+const DEFAULT_LOCAL_PROVIDERS: readonly string[] = ["comfy"];
 
 /** The model a batch uses when the request names none: the first suggestion of the test page. */
 const DEFAULT_MODELS: Record<string, string> = {
   fal: "fal-ai/kling-video/v3/pro/text-to-video",
   pika: "pika/pika-h3-flex/text-to-video",
+  comfy: COMFY_MODEL,
 };
 
 const MAX_BODY_BYTES = 1024 * 1024;
@@ -92,10 +112,11 @@ const SCENE_PATH = /^\/batches\/([^/]+)\/scenes\/([^/]+)$/;
  *
  * Provider keys live only in the in-memory job and batch records; an LLM key is used for its
  * one `/split` call and not kept at all. Keys are never logged, never persisted and never
- * sent back.
+ * sent back. A local provider (`comfy`) has no key: its record holds `""`.
  */
 export function createServer(opts: ServerOptions = {}): http.Server {
-  const providers = opts.providers ?? DEFAULT_PROVIDERS;
+  const providers = opts.providers ?? defaultProviders(opts.comfy);
+  const localProviders = new Set(opts.localProviders ?? DEFAULT_LOCAL_PROVIDERS);
   const maxJobs = Math.max(1, opts.maxJobs ?? 100);
   const maxBatches = Math.max(1, opts.maxBatches ?? 20);
   const log = opts.log ?? ((line: string) => console.log(line));
@@ -132,7 +153,10 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     }
   }
 
-  /** The `provider` and `apiKey` of a request body, or `undefined` after answering 400. */
+  /**
+   * The `provider` and `apiKey` of a request body, or `undefined` after answering 400.
+   * A local provider needs no key, and one that came along is dropped here.
+   */
   function readCredentials(
     input: Record<string, unknown>,
     res: http.ServerResponse,
@@ -141,6 +165,9 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     if (typeof providerId !== "string" || !Object.hasOwn(providers, providerId)) {
       sendJson(res, 400, { error: `unknown provider (expected one of: ${Object.keys(providers).join(", ")})` });
       return undefined;
+    }
+    if (localProviders.has(providerId)) {
+      return { providerId, apiKey: "" };
     }
     const apiKey = typeof input.apiKey === "string" ? input.apiKey.trim() : "";
     if (apiKey === "") {
@@ -342,7 +369,10 @@ export function createServer(opts: ServerOptions = {}): http.Server {
       return awaitsCost;
     });
     // Every due scene is polled even when one poll fails; the first failure is the answer then.
-    const polls = await Promise.allSettled(due.map((scene) => refreshJob(scene.record)));
+    // Cloud scenes are asked side by side; local ones in turn — one machine, one job at a time.
+    const polls = localProviders.has(batch.providerId)
+      ? await settleInTurn(due.map((scene) => () => refreshJob(scene.record)))
+      : await Promise.allSettled(due.map((scene) => refreshJob(scene.record)));
     for (const poll of polls) {
       if (poll.status === "rejected") {
         return sendJson(res, 502, { error: redact(errorMessage(poll.reason), batch.apiKey) });
@@ -627,6 +657,19 @@ function sceneView(scene: SceneRecord, full: boolean): Record<string, unknown> {
     view.costUsd = job.costUsd;
   }
   return view;
+}
+
+/** `Promise.allSettled` without the concurrency: each task starts when the one before it has settled. */
+async function settleInTurn(tasks: (() => Promise<void>)[]): Promise<PromiseSettledResult<void>[]> {
+  const results: PromiseSettledResult<void>[] = [];
+  for (const task of tasks) {
+    try {
+      results.push({ status: "fulfilled", value: await task() });
+    } catch (reason) {
+      results.push({ status: "rejected", reason });
+    }
+  }
+  return results;
 }
 
 /** Whatever was stitched no longer matches the scenes. */
