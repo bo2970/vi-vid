@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   COMFY_BENCHMARK,
   COMFY_DEFAULT_BASE_URL,
+  COMFY_DEFAULT_MAX_QUEUED,
   COMFY_DEFAULT_MIN_FREE_BYTES,
   COMFY_LIMITS,
   COMFY_MODEL,
@@ -925,4 +926,64 @@ test("comfy: a job the adapter does not know is failed (the queue is memory only
   const done: Job = { ...stranger, status: "succeeded", videoUrl: `${BASE}/view?filename=a.mp4`, costUsd: 0 };
   assert.deepEqual(await comfy.poll(done), done);
   assert.deepEqual(fake.calls, []);
+});
+
+test("comfy: the queue is capped — a submit beyond it is refused, and room comes back as jobs finish", async () => {
+  const fake = fakeComfy();
+  const comfy = provider(fake, { maxQueued: 2 });
+  const first = await comfy.submit({ ...REQ, prompt: "one" }); // sent: not waiting
+  await comfy.submit({ ...REQ, prompt: "two" });
+  await comfy.submit({ ...REQ, prompt: "three" });
+  await assert.rejects(comfy.submit({ ...REQ, prompt: "four" }), /the local queue is full \(2 clips waiting\)/);
+  await assert.rejects(comfy.submit({ ...REQ, prompt: "five" }), /queue is full/);
+  assert.equal(fake.prompts.length, 1);
+
+  fake.finish("prompt-1");
+  await comfy.poll(first); // "two" goes out: one place is free again
+  assert.equal((await comfy.submit({ ...REQ, prompt: "six" })).status, "queued");
+  await assert.rejects(comfy.submit({ ...REQ, prompt: "seven" }), /queue is full/);
+  assert.deepEqual(fake.prompts.map((prompt) => prompt.graph["6"].inputs.text), ["one", "two"]);
+
+  assert.equal(COMFY_DEFAULT_MAX_QUEUED, 40);
+  for (const maxQueued of [0, -1, 1.5, Number.NaN]) {
+    assert.throws(() => new ComfyProvider({ maxQueued }), /maxQueued must be a whole number, 1 or more/);
+  }
+});
+
+test("comfy: cancel drops a job that is still waiting — it is never sent; one ComfyUI already has runs on", async () => {
+  const fake = fakeComfy();
+  const comfy = provider(fake);
+  let a = await comfy.submit({ ...REQ, prompt: "one" });
+  let b = await comfy.submit({ ...REQ, prompt: "two" });
+  let c = await comfy.submit({ ...REQ, prompt: "three" });
+  fake.seen();
+
+  assert.equal(await comfy.cancel(b), true);
+  assert.deepEqual(fake.seen(), [], "dropping a waiting job asks ComfyUI nothing");
+  b = await comfy.poll(b);
+  assert.equal(b.status, "failed");
+  assert.equal(b.error, "comfy: cancelled before it was sent to ComfyUI");
+  assert.equal(b.costUsd, 0);
+  assert.equal(await comfy.cancel(b), false, "only once");
+
+  // The one ComfyUI is working on is not interrupted, and stays in the way until it ends.
+  assert.equal(await comfy.cancel(a), false);
+  a = await comfy.poll(a);
+  assert.equal(a.status, "queued");
+  assert.equal(fake.prompts.length, 1);
+  assert.equal(await comfy.cancel({ provider: "comfy", jobId: "no-such-job", status: "queued" }), false);
+
+  // The queue skips the dropped job: after "one" comes "three".
+  fake.finish("prompt-1");
+  a = await comfy.poll(a);
+  c = await comfy.poll(c);
+  assert.deepEqual(fake.prompts.map((prompt) => prompt.graph["6"].inputs.text), ["one", "three"]);
+
+  // Racing a cancel against the queue moving on never sends a dropped job, and never two at once.
+  const d = await comfy.submit({ ...REQ, prompt: "four" });
+  fake.finish("prompt-2");
+  const [, dropped] = await Promise.all([comfy.poll(c), comfy.cancel(d)]);
+  const sent = fake.prompts.map((prompt) => prompt.graph["6"].inputs.text);
+  assert.equal(sent.includes("four"), !dropped, "dropped, or sent — never both");
+  assert.equal(fake.state.maxInFlight, 1);
 });

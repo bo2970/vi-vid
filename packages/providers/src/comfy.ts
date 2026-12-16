@@ -33,6 +33,8 @@ export const COMFY_DEFAULT_MIN_FREE_BYTES = 32 * 1024 ** 3;
  * 720p frame, its 5 s clip, and a sane step count. A bigger job is how the box freezes.
  */
 export const COMFY_LIMITS = { maxPixels: 1280 * 704, maxFrames: 121, maxSteps: 60 } as const;
+/** Jobs that may wait their turn at once, by default: two full batches. At ~14 min a clip that is already most of a day. */
+export const COMFY_DEFAULT_MAX_QUEUED = 40;
 
 /** One node of a ComfyUI workflow in API format; a link to another node is `[nodeId, outputIndex]`. */
 export interface ComfyNode {
@@ -184,6 +186,8 @@ export interface ComfyOptions {
   fetch?: typeof fetch;
   /** Free memory (bytes) ComfyUI must report before a prompt is sent. Default 32 GiB; `0` switches the guard off. */
   minFreeBytes?: number;
+  /** How many jobs may wait their turn; a `submit()` beyond that is refused. Default 40. */
+  maxQueued?: number;
   /** The workflow to patch and send, in API format. Default: `WAN22_TI2V_5B_WORKFLOW`. */
   workflow?: ComfyWorkflow;
   /** Give up on one API call after this long. Default 30 s. */
@@ -269,6 +273,7 @@ export class ComfyProvider implements VideoProvider {
   #baseUrl: string;
   #fetch: typeof fetch;
   #minFreeBytes: number;
+  #maxQueued: number;
   #workflow: ComfyWorkflow;
   #slots: Slots;
   #timeoutMs: number;
@@ -291,6 +296,10 @@ export class ComfyProvider implements VideoProvider {
     if (!Number.isFinite(this.#minFreeBytes) || this.#minFreeBytes < 0) {
       throw new Error("comfy: minFreeBytes must be a number of bytes, 0 or more");
     }
+    this.#maxQueued = opts.maxQueued ?? COMFY_DEFAULT_MAX_QUEUED;
+    if (!Number.isInteger(this.#maxQueued) || this.#maxQueued < 1) {
+      throw new Error("comfy: maxQueued must be a whole number, 1 or more");
+    }
     this.#workflow = opts.workflow ?? WAN22_TI2V_5B_WORKFLOW;
     this.#slots = findSlots(this.#workflow);
     this.#timeoutMs = opts.timeoutMs ?? 30_000;
@@ -301,11 +310,14 @@ export class ComfyProvider implements VideoProvider {
   /**
    * Queue one clip. Resolves at once: `queued` (waiting its turn, or just sent), or `failed`
    * when ComfyUI refused it (too little memory, a workflow it rejects). Throws when the request
-   * is not one this adapter can run, or when ComfyUI could not be reached for a job whose turn
-   * it was.
+   * is not one this adapter can run, when the queue is full, or when ComfyUI could not be
+   * reached for a job whose turn it was.
    */
   async submit(req: VideoRequest): Promise<Job> {
     const params = toParams(req, this.#workflow, this.#slots);
+    if (this.#waiting.length >= this.#maxQueued) {
+      throw new Error(`comfy: the local queue is full (${this.#waiting.length} clips waiting) — let some finish first`);
+    }
     const { prompt: _prompt, negativePrompt: _negativePrompt, ...kept } = params;
     const entry: Entry = {
       id: randomUUID(),
@@ -354,6 +366,32 @@ export class ComfyProvider implements VideoProvider {
       this.#schedule();
     }
     return this.#view(entry);
+  }
+
+  /**
+   * Drop a job that is still waiting its turn: it becomes `failed` and is never sent. A job
+   * ComfyUI already has runs to its end — this does not interrupt it. Resolves to whether the
+   * job was dropped. Not part of the provider contract: callers check that it is there.
+   */
+  cancel(job: Job): Promise<boolean> {
+    // Behind the same lock as the queue itself, so a job is never dropped half-way through being sent.
+    const run = this.#lock.then(() => {
+      const at = this.#waiting.indexOf(job.jobId);
+      const entry = this.#entries.get(job.jobId);
+      if (at === -1 || !entry) {
+        return false;
+      }
+      this.#waiting.splice(at, 1);
+      entry.status = "failed";
+      entry.error = "comfy: cancelled before it was sent to ComfyUI";
+      entry.graph = undefined;
+      return true;
+    });
+    this.#lock = run.then(
+      () => {},
+      () => {},
+    );
+    return run;
   }
 
   async fetch(job: Job): Promise<Uint8Array> {

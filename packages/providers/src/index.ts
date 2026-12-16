@@ -5,6 +5,7 @@ export { PikaProvider } from "./pika.ts";
 export {
   COMFY_BENCHMARK,
   COMFY_DEFAULT_BASE_URL,
+  COMFY_DEFAULT_MAX_QUEUED,
   COMFY_DEFAULT_MIN_FREE_BYTES,
   COMFY_LIMITS,
   COMFY_MODEL,
