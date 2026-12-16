@@ -6,8 +6,10 @@ import { join } from "node:path";
 
 import { COMFY_MODEL, ComfyProvider, FalProvider, PikaProvider } from "../../../packages/providers/src/index.ts";
 import type { ComfyOptions, Job, VideoProvider, VideoRequest } from "../../../packages/providers/src/index.ts";
-import { splitScenes } from "./llm.ts";
-import type { LlmConfig, MatureMode, ScenePlan } from "./llm.ts";
+import { isLoopbackUrl, llmFetch as defaultLlmFetch, splitScenes } from "./llm.ts";
+import type { LlmConfig, LlmUnloader, LocalLlmHint, MatureMode, ScenePlan } from "./llm.ts";
+import { MODEL_FAMILIES, ModelLoaderError } from "./model-loader.ts";
+import type { ModelLoader } from "./model-loader.ts";
 import { FfmpegMissingError, stitchClips } from "./stitch.ts";
 import type { FfmpegRunner } from "./stitch.ts";
 import { TEST_PAGE } from "./testpage.ts";
@@ -32,10 +34,19 @@ export interface ServerOptions {
   maxBatches?: number;
   /** Sink for request log lines (`METHOD path status ms`). Default `console.log`. */
   log?: (line: string) => void;
-  /** `fetch` used for the scene-splitting LLM call. Default: the global `fetch`. */
+  /** `fetch` used for the scene-splitting LLM call. Default: `llmFetch` — `fetch`, except for an LLM on this machine. */
   llmFetch?: typeof fetch;
-  /** Give up on the scene-splitting LLM call after this long. Default: 120 s. */
+  /** Give up on the scene-splitting LLM call after this long. Default: 120 s, and 10 min for an LLM on this machine. */
   llmTimeoutMs?: number;
+  /**
+   * Frees the local LLM's memory. Run before anything is handed to a local provider — a batch,
+   * a single clip, a regenerated scene: on one memory pool the LLM and the video model must
+   * not be loaded together. When it rejects, nothing is generated and the caller gets a `503`
+   * that says why. Default: none (`main.ts` always sets one; see `createLlmUnloader`).
+   */
+  llmUnload?: LlmUnloader;
+  /** Downloads model weights by Hugging Face link (`/models`). Default: none — `/models/download` answers `501`. */
+  models?: ModelLoader;
   /** Runs ffmpeg for stitching. Default: `ffmpeg` from PATH. */
   ffmpeg?: FfmpegRunner;
 }
@@ -102,6 +113,9 @@ const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Headers": "Content-Type",
 };
 
+/** Local jobs asked about before a keyless `/split` decides whether local generation is still running. */
+const MAX_LOCAL_REFRESH = 40;
+
 const JOB_PATH = /^\/jobs\/([^/]+)(\/video)?$/;
 const BATCH_PATH = /^\/batches\/([^/]+)(?:\/(stitch|video))?$/;
 const SCENE_PATH = /^\/batches\/([^/]+)\/scenes\/([^/]+)$/;
@@ -112,7 +126,8 @@ const SCENE_PATH = /^\/batches\/([^/]+)\/scenes\/([^/]+)$/;
  *
  * Provider keys live only in the in-memory job and batch records; an LLM key is used for its
  * one `/split` call and not kept at all. Keys are never logged, never persisted and never
- * sent back. A local provider (`comfy`) has no key: its record holds `""`.
+ * sent back. A local provider (`comfy`) has no key: its record holds `""`. An LLM on this
+ * machine (a loopback base URL) needs none either — the fully local path has no key at all.
  */
 export function createServer(opts: ServerOptions = {}): http.Server {
   const providers = opts.providers ?? defaultProviders(opts.comfy);
@@ -120,11 +135,95 @@ export function createServer(opts: ServerOptions = {}): http.Server {
   const maxJobs = Math.max(1, opts.maxJobs ?? 100);
   const maxBatches = Math.max(1, opts.maxBatches ?? 20);
   const log = opts.log ?? ((line: string) => console.log(line));
-  const llmFetch = opts.llmFetch ?? fetch;
+  const llmFetch = opts.llmFetch ?? defaultLlmFetch;
   /** Insertion-ordered, so the first entry is the oldest job. */
   const jobs = new Map<string, JobRecord>();
   /** Insertion-ordered as well. */
   const batches = new Map<string, BatchRecord>();
+  /** The local LLM the last keyless `/split` used: no key in it, and all the unloader has to go by. */
+  let lastLocalLlm: LocalLlmHint | undefined;
+  /** Keyless `/split` calls that are waiting for the local LLM right now: it is loaded, and busy. */
+  let localSplits = 0;
+  /** Local generation requests between "unload the LLM" and "the jobs exist": no job shows yet, but the memory is spoken for. */
+  let localStarts = 0;
+  /**
+   * Local jobs this server no longer shows (scene deleted or replaced, batch or job evicted)
+   * that had not ended: a clip ComfyUI already has renders to its end regardless.
+   */
+  let abandonedLocal: JobRecord[] = [];
+
+  /**
+   * Before a local provider is given work: get the local LLM out of memory. Returns a function
+   * to call once the work has been handed over (or has failed to be); `undefined` when
+   * generation may not start — it has then answered `409` or `503`, and nothing must be submitted.
+   */
+  async function readyForLocal(providerId: string, res: http.ServerResponse): Promise<(() => void) | undefined> {
+    if (!localProviders.has(providerId)) {
+      return () => {};
+    }
+    if (localSplits > 0) {
+      // Unloading now would pull the model out from under the plan; starting without unloading would load both.
+      sendJson(res, 409, {
+        error:
+          "not started: a scene plan is still being made by the local LLM, which shares its memory with the video model. " +
+          "Wait for the plan, then start again.",
+      });
+      return undefined;
+    }
+    // From here until the caller is done, a keyless /split is refused: see `split`.
+    localStarts += 1;
+    let released = false;
+    const release = (): void => {
+      if (!released) {
+        released = true;
+        localStarts -= 1;
+      }
+    };
+    if (!opts.llmUnload) {
+      return release;
+    }
+    try {
+      await opts.llmUnload(lastLocalLlm);
+      return release;
+    } catch (err) {
+      release();
+      sendJson(res, 503, {
+        error:
+          `not started: the local LLM could not be unloaded first (${errorMessage(err, "no reason given")}). ` +
+          "This machine has one memory pool for the LLM and the video model, and it freezes when the pool runs out — " +
+          "so nothing was queued. Check that the LLM server is running (or stop it yourself), then try again. " +
+          "If no LLM runs on this machine, start the server with LLM_UNLOAD_URL=off.",
+      });
+      return undefined;
+    }
+  }
+
+  /**
+   * Whether a local provider still has a job that has not ended. Jobs that looked unfinished
+   * the last time anyone asked are asked about again first, one at a time, so a batch that
+   * finished while nobody was polling does not block anything.
+   */
+  async function localGenerationRunning(): Promise<boolean> {
+    const open = [...abandonedLocal, ...jobs.values()].filter(
+      (record) => localProviders.has(record.providerId) && !isTerminal(record.job.status),
+    );
+    for (const record of open.slice(0, MAX_LOCAL_REFRESH)) {
+      try {
+        await refreshJob(record);
+      } catch {
+        // It cannot be asked about: it still counts as running.
+      }
+    }
+    abandonedLocal = abandonedLocal.filter((record) => !isTerminal(record.job.status));
+    return open.some((record) => !isTerminal(record.job.status));
+  }
+
+  /** `record` is about to drop out of `jobs`: if it is a local job that has not ended, it is still watched. */
+  function keepWatching(record: JobRecord): void {
+    if (localProviders.has(record.providerId) && !isTerminal(record.job.status) && !abandonedLocal.includes(record)) {
+      abandonedLocal.push(record);
+    }
+  }
 
   /** Hand `request` to the provider. Throws on a transport error; a rejected job is a result. */
   async function submitJob(providerId: string, apiKey: string, request: VideoRequest): Promise<JobRecord> {
@@ -135,11 +234,12 @@ export function createServer(opts: ServerOptions = {}): http.Server {
   function storeJob(id: string, record: JobRecord): void {
     jobs.set(id, record);
     while (jobs.size > maxJobs) {
-      const oldest = jobs.keys().next().value;
+      const oldest = jobs.entries().next().value;
       if (oldest === undefined) {
         break;
       }
-      jobs.delete(oldest);
+      keepWatching(oldest[1]);
+      jobs.delete(oldest[0]);
     }
   }
 
@@ -152,6 +252,8 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     if (isTerminal(record.job.status)) {
       return;
     }
+    // Dropping it below only works for a job the provider has not started; one it has runs on.
+    keepWatching(record);
     try {
       const provider = providers[record.providerId](record.apiKey) as VideoProvider & {
         cancel?: (job: Job) => unknown;
@@ -219,15 +321,21 @@ export function createServer(opts: ServerOptions = {}): http.Server {
       return sendJson(res, 400, { error: "request.prompt must be a non-empty string" });
     }
 
+    const started = await readyForLocal(providerId, res);
+    if (!started) {
+      return;
+    }
     let record: JobRecord;
+    const id = randomUUID();
     try {
       record = await submitJob(providerId, apiKey, request as unknown as VideoRequest);
+      storeJob(id, record);
     } catch (err) {
       return sendJson(res, 502, { error: redact(errorMessage(err), apiKey) });
+    } finally {
+      started();
     }
 
-    const id = randomUUID();
-    storeJob(id, record);
     const { costUsd: _costUsd, ...view } = jobView(id, record);
     sendJson(res, 201, view);
   }
@@ -284,17 +392,40 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     if (mature !== undefined && mature !== "adapt" && mature !== "off") {
       return sendJson(res, 400, { error: 'mature must be "adapt" or "off"' });
     }
-    let plan: ScenePlan;
-    try {
-      plan = await splitScenes(text, llm, llmFetch, {
-        targetScenes: targetScenes as number | undefined,
-        mature: mature as MatureMode | undefined,
-        timeoutMs: opts.llmTimeoutMs,
-      });
-    } catch (err) {
-      return sendJson(res, 502, { error: redact(errorMessage(err, "LLM request failed"), llm.apiKey) });
+    const local = isLoopbackUrl(llm.baseUrl);
+    if (local) {
+      // An LLM on this machine shares its memory with local video generation: not both at once.
+      // Counted before the first await, so a generation request arriving meanwhile sees it
+      // (`readyForLocal`), and one that is already past its own check is seen here.
+      localSplits += 1;
     }
-    sendJson(res, 200, { style: plan.style, scenes: plan.scenes });
+    try {
+      if (local) {
+        if (localStarts > 0 || (await localGenerationRunning())) {
+          return sendJson(res, 409, {
+            error:
+              "local video generation is still running: the local LLM would load into the same memory pool. " +
+              "Wait until the clips have finished, then make the scene plan.",
+          });
+        }
+        lastLocalLlm = { baseUrl: llm.baseUrl, model: llm.model };
+      }
+      let plan: ScenePlan;
+      try {
+        plan = await splitScenes(text, llm, llmFetch, {
+          targetScenes: targetScenes as number | undefined,
+          mature: mature as MatureMode | undefined,
+          timeoutMs: opts.llmTimeoutMs,
+        });
+      } catch (err) {
+        return sendJson(res, 502, { error: redact(errorMessage(err, "LLM request failed"), llm.apiKey) });
+      }
+      sendJson(res, 200, { style: plan.style, scenes: plan.scenes });
+    } finally {
+      if (local) {
+        localSplits -= 1;
+      }
+    }
   }
 
   /** `POST /batches`: submit one job per scene, in order. */
@@ -339,19 +470,28 @@ export function createServer(opts: ServerOptions = {}): http.Server {
       requests.push(request);
     }
 
+    // The whole batch or none of it: without the LLM out of memory, no scene is queued.
+    const started = await readyForLocal(providerId, res);
+    if (!started) {
+      return;
+    }
     const scenes: SceneRecord[] = [];
-    for (const request of requests) {
-      let record: JobRecord;
-      try {
-        record = await submitJob(providerId, apiKey, request);
-      } catch (err) {
-        // A transport failure costs this scene only: it is failed (and can be regenerated later).
-        const job: Job = { provider: providerId, jobId: "", status: "failed", error: errorMessage(err) };
-        record = { job, apiKey, providerId };
+    try {
+      for (const request of requests) {
+        let record: JobRecord;
+        try {
+          record = await submitJob(providerId, apiKey, request);
+        } catch (err) {
+          // A transport failure costs this scene only: it is failed (and can be regenerated later).
+          const job: Job = { provider: providerId, jobId: "", status: "failed", error: errorMessage(err) };
+          record = { job, apiKey, providerId };
+        }
+        const scene: SceneRecord = { id: randomUUID(), request, record, costPolls: 0 };
+        storeJob(scene.id, record);
+        scenes.push(scene);
       }
-      const scene: SceneRecord = { id: randomUUID(), request, record, costPolls: 0 };
-      storeJob(scene.id, record);
-      scenes.push(scene);
+    } finally {
+      started();
     }
 
     const id = randomUUID();
@@ -497,21 +637,30 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     }
     const request: VideoRequest = { ...scene.request, prompt };
 
+    const started = await readyForLocal(batch.providerId, res);
+    if (!started) {
+      return; // nothing was replaced
+    }
     let record: JobRecord;
     try {
-      record = await submitJob(batch.providerId, batch.apiKey, request);
-    } catch (err) {
-      // Nothing was replaced: the scene keeps its job and the batch its stitched video.
-      return sendJson(res, 502, { error: redact(errorMessage(err), batch.apiKey) });
+      try {
+        record = await submitJob(batch.providerId, batch.apiKey, request);
+      } catch (err) {
+        // Nothing was replaced: the scene keeps its job and the batch its stitched video.
+        return sendJson(res, 502, { error: redact(errorMessage(err), batch.apiKey) });
+      }
+      if (batches.get(batchId) !== batch || !batch.scenes.includes(scene)) {
+        abandonJob(record); // deleted or evicted while submitting: the new job has no scene to belong to
+        return sendJson(res, 404, { error: "unknown scene" });
+      }
+      abandonJob(scene.record); // the job being replaced, if it had not finished
+      scene.request = request;
+      scene.record = record;
+      scene.costPolls = 0;
+      storeJob(scene.id, record);
+    } finally {
+      started();
     }
-    if (batches.get(batchId) !== batch || !batch.scenes.includes(scene)) {
-      return sendJson(res, 404, { error: "unknown scene" }); // deleted or evicted while submitting
-    }
-    abandonJob(scene.record); // the job being replaced, if it had not finished
-    scene.request = request;
-    scene.record = record;
-    scene.costPolls = 0;
-    storeJob(scene.id, record);
     invalidateStitch(batch);
     sendJson(res, 200, sceneView(scene, false));
   }
@@ -532,6 +681,62 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     sendJson(res, 200, { ok: true });
   }
 
+  /**
+   * `GET /models`: the supported model families, which of them are on disk, and the download
+   * that is running (or how the last one ended). Without a models directory the list is still
+   * given — nothing is known to be installed, and nothing can be downloaded.
+   */
+  async function listModels(res: http.ServerResponse): Promise<void> {
+    const loader = opts.models;
+    if (!loader) {
+      const families = MODEL_FAMILIES.map((family) => ({
+        id: family.id,
+        label: family.label,
+        repos: family.repos,
+        totalBytes: family.files.reduce((sum, file) => sum + file.bytes, 0),
+      }));
+      return sendJson(res, 200, { configured: false, families, download: null });
+    }
+    let families: unknown;
+    try {
+      families = await loader.status();
+    } catch (err) {
+      return sendJson(res, err instanceof ModelLoaderError ? err.status : 500, { error: errorMessage(err, "cannot read the models directory") });
+    }
+    sendJson(res, 200, { configured: true, modelsDir: loader.modelsDir, families, download: loader.snapshot() ?? null });
+  }
+
+  /** `POST /models/download` `{url}`: start downloading the model a Hugging Face link means. */
+  async function downloadModel(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const input = await readJsonObject(req, res);
+    if (!input) {
+      return;
+    }
+    const loader = opts.models;
+    if (!loader) {
+      return sendJson(res, 501, {
+        error: "model downloads are not set up: start the server with COMFY_MODELS_DIR=<ComfyUI>/models",
+      });
+    }
+    try {
+      const download = await loader.start(input.url);
+      // 202: under way. 200: every file was already there — nothing was fetched.
+      sendJson(res, download.status === "downloading" ? 202 : 200, { download });
+    } catch (err) {
+      if (err instanceof ModelLoaderError) {
+        return sendJson(res, err.status, { error: err.message });
+      }
+      sendJson(res, 500, { error: errorMessage(err, "the download could not be started") });
+    }
+  }
+
+  /** `DELETE /models/download`: stop the running download; what has arrived is kept for the next attempt. */
+  async function cancelDownload(res: http.ServerResponse): Promise<void> {
+    const loader = opts.models;
+    const cancelled = loader ? await loader.cancel() : false;
+    sendJson(res, 200, { ok: true, cancelled, download: loader?.snapshot() ?? null });
+  }
+
   async function route(
     req: http.IncomingMessage,
     res: http.ServerResponse,
@@ -549,13 +754,15 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     const allowed =
       path === "/generate" || path === "/split" || path === "/batches"
         ? ["POST"]
-        : path === "/" || path === "/health" || jobMatch
-          ? ["GET"]
-          : batchMatch
-            ? [batchMatch[2] === "stitch" ? "POST" : "GET"]
-            : sceneMatch
-              ? ["POST", "DELETE"]
-              : undefined;
+        : path === "/models/download"
+          ? ["POST", "DELETE"]
+          : path === "/" || path === "/health" || path === "/models" || jobMatch
+            ? ["GET"]
+            : batchMatch
+              ? [batchMatch[2] === "stitch" ? "POST" : "GET"]
+              : sceneMatch
+                ? ["POST", "DELETE"]
+                : undefined;
     if (allowed === undefined) {
       return sendJson(res, 404, { error: "not found" });
     }
@@ -578,6 +785,12 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     }
     if (path === "/batches") {
       return createBatch(req, res);
+    }
+    if (path === "/models") {
+      return listModels(res);
+    }
+    if (path === "/models/download") {
+      return method === "DELETE" ? cancelDownload(res) : downloadModel(req, res);
     }
     if (jobMatch) {
       if (!jobMatch[2]) {
@@ -780,14 +993,31 @@ function errorMessage(err: unknown, fallback = "provider request failed"): strin
   return err instanceof Error && err.message !== "" ? err.message : fallback;
 }
 
-/** The `llm` object of a request body, trimmed, or `undefined` after answering 400. */
+/**
+ * The `llm` object of a request body, trimmed, or `undefined` after answering 400.
+ *
+ * The key is required for an LLM anywhere but on this machine. For a loopback base URL
+ * (`isLoopbackUrl`) it may be left out or empty — a local LLM server has none — and the
+ * config then carries `apiKey: ""`. One that is sent anyway is passed on as usual.
+ */
 function readLlm(input: Record<string, unknown>, res: http.ServerResponse): LlmConfig | undefined {
   const llm = asRecord(input.llm);
   if (!llm) {
-    sendJson(res, 400, { error: "llm must be an object: { apiKey, baseUrl, model }" });
+    sendJson(res, 400, { error: "llm must be an object: { baseUrl, model, apiKey } (apiKey is optional for an LLM on this machine)" });
     return undefined;
   }
-  for (const field of ["apiKey", "baseUrl", "model"]) {
+  // A key is needed unless the base URL turns out to be a loopback one — which only a valid URL can.
+  const local = typeof llm.baseUrl === "string" && isApiBaseUrl(llm.baseUrl.trim()) && isLoopbackUrl(llm.baseUrl.trim());
+  const keyGiven = llm.apiKey !== undefined && llm.apiKey !== null && llm.apiKey !== "";
+  if (local ? keyGiven && typeof llm.apiKey !== "string" : !isNonEmptyString(llm.apiKey)) {
+    sendJson(res, 400, {
+      error: local
+        ? "llm.apiKey must be a string (or left out, for an LLM on this machine)"
+        : "llm.apiKey must be a non-empty string (only an LLM on this machine — a 127.0.0.1 or localhost base URL — needs none)",
+    });
+    return undefined;
+  }
+  for (const field of ["baseUrl", "model"]) {
     if (!isNonEmptyString(llm[field])) {
       sendJson(res, 400, { error: `llm.${field} must be a non-empty string` });
       return undefined;
@@ -798,7 +1028,8 @@ function readLlm(input: Record<string, unknown>, res: http.ServerResponse): LlmC
     sendJson(res, 400, { error: "llm.baseUrl must be an http:// or https:// URL without query or fragment" });
     return undefined;
   }
-  return { apiKey: (llm.apiKey as string).trim(), baseUrl, model: (llm.model as string).trim() };
+  const apiKey = typeof llm.apiKey === "string" ? llm.apiKey.trim() : "";
+  return { apiKey, baseUrl, model: (llm.model as string).trim() };
 }
 
 /** An API root that `/chat/completions` can be appended to: http(s), no query, no fragment. */

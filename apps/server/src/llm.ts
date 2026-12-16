@@ -1,14 +1,43 @@
 /**
  * Scene splitting: one OpenAI-compatible chat call turns a passage of prose into a scene plan
- * (an overall style plus one visual prompt per scene). The caller brings the LLM (BYOK):
- * key, base URL and model arrive per request and are never stored here.
+ * (an overall style plus one visual prompt per scene). The caller brings the LLM: base URL and
+ * model arrive per request, with a key (BYOK) for a cloud service or without one for an LLM on
+ * this machine (brief 014). Nothing of it is stored here.
+ *
+ * Also here: `createLlmUnloader`, which frees a local LLM's memory before local video
+ * generation starts — one machine, one memory pool.
  */
+import http from "node:http";
 
-/** Where and how to reach the caller's text LLM. `baseUrl` is the API root, e.g. `https://api.openai.com/v1`. */
+/**
+ * Where and how to reach the caller's text LLM. `baseUrl` is the API root, e.g.
+ * `https://api.openai.com/v1` or `http://127.0.0.1:11434/v1`. `apiKey` is `""` for an LLM that
+ * takes none (a local one): the request then carries no `Authorization` header at all.
+ */
 export interface LlmConfig {
   apiKey: string;
   baseUrl: string;
   model: string;
+}
+
+/**
+ * Whether `value` is a URL on this machine: `localhost`, `127.0.0.0/8` or `[::1]`. Decided on
+ * the host as written — a name that merely resolves to loopback does not count. This is what
+ * lets a `/split` go without an API key: a local LLM server has none to check.
+ */
+export function isLoopbackUrl(value: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    return false;
+  }
+  // `URL` has already normalized the host: lower case, `127.1` → `127.0.0.1`, `[0:0:0:0:0:0:0:1]` → `[::1]`.
+  const host = url.hostname;
+  return host === "localhost" || host === "[::1]" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
 }
 
 export interface Scene {
@@ -66,6 +95,76 @@ export const SPLIT_SYSTEM_PROMPT = splitSystemPrompt();
 
 export const SPLIT_TEMPERATURE = 0.4;
 export const SPLIT_TIMEOUT_MS = 120_000;
+/**
+ * The same for an LLM on this machine: 10 min. The first call after an unload reads tens of GB
+ * of weights back in, and a long chapter is tens of thousands of prompt tokens before the
+ * first scene is written. NOT MEASURED on the Spark — a cautious guess.
+ */
+export const LOCAL_SPLIT_TIMEOUT_MS = 600_000;
+
+/**
+ * The `fetch` the LLM call goes through. Node's built-in `fetch` stops waiting for response
+ * headers after 300 s, whatever deadline the caller set — and a chat completion that is not
+ * streamed sends its headers only once the whole answer is written. A local model that loads
+ * for minutes and then reads a long chapter runs into exactly that. So a plain-`http` LLM on
+ * this machine is reached with `node:http`, which has no deadline of its own: the caller's
+ * `signal` is the only one. Everything else (https, another machine) goes through `fetch` as
+ * before, 300 s limit included.
+ */
+export const llmFetch: typeof fetch = (input, init) => {
+  const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+  if (!isLoopbackUrl(url) || new URL(url).protocol !== "http:") {
+    return fetch(input, init);
+  }
+  return patientHttp(url, init ?? {});
+};
+
+/** One request over `node:http`, answered as a `Response` with the body already read. Redirects are not followed. */
+function patientHttp(url: string, init: RequestInit): Promise<Response> {
+  return new Promise((resolve, reject) => {
+    const signal = init.signal ?? undefined;
+    const fail = (err: unknown): void => reject(signal?.aborted ? (signal.reason ?? err) : err);
+    if (signal?.aborted) {
+      fail(new Error("aborted"));
+      return;
+    }
+    const req = http.request(url, {
+      method: init.method ?? "GET",
+      headers: Object.fromEntries(new Headers(init.headers)),
+      // A connection of its own: the shared agent closes idle sockets on a timer; this one has none.
+      agent: false,
+      signal,
+    });
+    req.on("error", fail);
+    req.on("response", (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (chunk: Buffer) => chunks.push(chunk));
+      res.on("error", fail);
+      res.on("close", () => {
+        if (!res.complete) {
+          fail(new Error("the connection closed before the reply was complete"));
+        }
+      });
+      res.on("end", () => {
+        const status = res.statusCode ?? 0;
+        const headers = new Headers();
+        for (const [name, value] of Object.entries(res.headers)) {
+          if (value !== undefined) {
+            headers.set(name, Array.isArray(value) ? value.join(", ") : value);
+          }
+        }
+        try {
+          // A `Response` cannot be built for every status, nor hold a body with 204/205/304.
+          const bodyless = status === 204 || status === 205 || status === 304;
+          resolve(new Response(bodyless ? null : Buffer.concat(chunks), { status, headers }));
+        } catch {
+          fail(new Error(`unusable HTTP status ${status}`));
+        }
+      });
+    });
+    req.end(typeof init.body === "string" ? init.body : undefined);
+  });
+}
 
 const MIN_SCENES = 3;
 const MAX_SCENES = 12;
@@ -112,7 +211,11 @@ async function chatCompletion(llm: LlmConfig, request: ChatRequest, fetchImpl: t
     // The timer also covers reading the body: a reply that stalls halfway is a timeout too.
     const res = await fetchImpl(`${llm.baseUrl.replace(/\/+$/, "")}/chat/completions`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${llm.apiKey}` },
+      // No key, no header: a local server has nothing to check, and `Bearer ` alone is malformed.
+      headers:
+        llm.apiKey === ""
+          ? { "Content-Type": "application/json" }
+          : { "Content-Type": "application/json", Authorization: `Bearer ${llm.apiKey}` },
       body: JSON.stringify({
         model: llm.model,
         temperature: request.temperature,
@@ -150,7 +253,9 @@ async function chatCompletion(llm: LlmConfig, request: ChatRequest, fetchImpl: t
   if (status < 200 || status > 299) {
     // Only the upstream's own error message is passed on, never the raw body — and with the
     // key taken out before shortening, so a cut can never leave part of a key behind.
-    const upstream = upstreamError(parsed).split(llm.apiKey).join("[redacted]").slice(0, MAX_UPSTREAM_MESSAGE);
+    // (Without a key there is nothing to take out — and splitting on "" would shred the message.)
+    const message = upstreamError(parsed);
+    const upstream = (llm.apiKey === "" ? message : message.split(llm.apiKey).join("[redacted]")).slice(0, MAX_UPSTREAM_MESSAGE);
     throw new Error(`LLM request failed: HTTP ${status}${upstream === "" ? "" : ` (${upstream})`}`);
   }
   const choices = asRecord(parsed)?.choices;
@@ -165,7 +270,7 @@ async function chatCompletion(llm: LlmConfig, request: ChatRequest, fetchImpl: t
 export async function splitScenes(
   text: string,
   llm: LlmConfig,
-  fetchImpl: typeof fetch = fetch,
+  fetchImpl: typeof fetch = llmFetch,
   options: SplitOptions = {},
 ): Promise<ScenePlan> {
   const reply = await chatCompletion(
@@ -174,7 +279,7 @@ export async function splitScenes(
       system: splitSystemPrompt(options.mature),
       user: splitUserMessage(text, options.targetScenes),
       temperature: SPLIT_TEMPERATURE,
-      timeoutMs: options.timeoutMs ?? SPLIT_TIMEOUT_MS,
+      timeoutMs: options.timeoutMs ?? (isLoopbackUrl(llm.baseUrl) ? LOCAL_SPLIT_TIMEOUT_MS : SPLIT_TIMEOUT_MS),
     },
     fetchImpl,
   );
@@ -257,6 +362,166 @@ function* jsonBlocks(text: string): Generator<string> {
       yield text.slice(start, end + 1);
       from = end + 1;
     }
+  }
+}
+
+// ---- Unloading a local LLM ------------------------------------------------------------------------
+
+/** The local LLM the last keyless `/split` went to: where the unloader looks when it is told nothing else. */
+export interface LocalLlmHint {
+  baseUrl: string;
+  model: string;
+}
+
+/** Frees the local LLM's memory. Resolves once it is out; rejects, with a message safe to show, when that cannot be confirmed. */
+export type LlmUnloader = (hint?: LocalLlmHint) => Promise<void>;
+
+export const OLLAMA_DEFAULT_URL = "http://127.0.0.1:11434";
+
+export interface LlmUnloadOptions {
+  /**
+   * How the LLM server is told to let go of its model.
+   * - `"ollama"` (default): `GET {url}/api/ps` lists what is loaded, `POST {url}/api/generate
+   *   {model, keep_alive: 0}` unloads each, and `/api/ps` is asked again until it is empty.
+   * - `"post"`: one `POST {url}` with `body` as JSON; a 2xx answer counts as unloaded. For a
+   *   server with its own unload route (llama.cpp's router mode, a script of yours).
+   */
+  kind?: "ollama" | "post";
+  /**
+   * `"ollama"`: the server root. Default: the root of the last keyless `/split`'s base URL
+   * (its `/v1` dropped), else `http://127.0.0.1:11434`. `"post"`: the full URL, required.
+   */
+  url?: string;
+  /** `"post"` only: the JSON body. Default `{}`. */
+  body?: unknown;
+  /** Injectable for hermetic tests. Default: the global `fetch`. */
+  fetch?: typeof fetch;
+  /** Give up on one call after this long. Default 15 s. */
+  timeoutMs?: number;
+  /** `"ollama"`: how many times `/api/ps` is asked again while a model is still listed. Default 20. */
+  settleChecks?: number;
+  /** `"ollama"`: the pause between those checks. Default 500 ms. */
+  settleDelayMs?: number;
+}
+
+/**
+ * Build the hook a server runs before local video generation starts (`ServerOptions.llmUnload`).
+ *
+ * Why it exists: the DGX Spark has one memory pool for the LLM and the video model, and it
+ * freezes instead of failing when the pool runs out. So "could not confirm the LLM is out" is
+ * an error here, never a shrug: the caller refuses to start generating.
+ */
+export function createLlmUnloader(options: LlmUnloadOptions = {}): LlmUnloader {
+  const kind = options.kind ?? "ollama";
+  if (kind !== "ollama" && kind !== "post") {
+    throw new Error('LLM unload: kind must be "ollama" or "post"');
+  }
+  const fixedUrl = options.url === undefined ? undefined : checkUnloadUrl(options.url);
+  if (kind === "post" && fixedUrl === undefined) {
+    throw new Error('LLM unload: kind "post" needs the URL to post to');
+  }
+  const doFetch = options.fetch ?? fetch;
+  const timeoutMs = options.timeoutMs ?? 15_000;
+  const settleChecks = Math.max(1, options.settleChecks ?? 20);
+  const settleDelayMs = Math.max(0, options.settleDelayMs ?? 500);
+
+  /** One call, body read as JSON (or `undefined`). Throws a message that names the URL. */
+  async function call(method: "GET" | "POST", url: string, body?: unknown): Promise<{ status: number; json: unknown }> {
+    const init: RequestInit = { method, redirect: "manual", signal: AbortSignal.timeout(timeoutMs) };
+    if (body !== undefined) {
+      init.headers = { "Content-Type": "application/json" };
+      init.body = JSON.stringify(body);
+    }
+    let status: number;
+    let text: string;
+    try {
+      const res = await doFetch(url, init);
+      status = res.status;
+      text = await res.text();
+    } catch (err) {
+      const timedOut = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
+      const reason = timedOut ? `no answer within ${Math.round(timeoutMs / 1000)} s` : err instanceof Error && err.message !== "" ? err.message : "no response";
+      throw new Error(`${method} ${url} failed (${reason})`);
+    }
+    if (status < 200 || status > 299) {
+      throw new Error(`${method} ${url} answered HTTP ${status}`);
+    }
+    let json: unknown;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      json = undefined;
+    }
+    return { status, json };
+  }
+
+  /** The models Ollama has in memory right now, by name. */
+  async function loaded(root: string): Promise<string[]> {
+    const { json } = await call("GET", `${root}/api/ps`);
+    const models = asRecord(json)?.models;
+    if (!Array.isArray(models)) {
+      throw new Error(`GET ${root}/api/ps did not answer like Ollama (no "models" list) — for another LLM server set LLM_UNLOAD_KIND=post and LLM_UNLOAD_URL`);
+    }
+    const names: string[] = [];
+    for (const entry of models) {
+      const model = asRecord(entry);
+      const name = typeof model?.name === "string" && model.name !== "" ? model.name : model?.model;
+      if (typeof name !== "string" || name === "") {
+        // Something is loaded and cannot be asked to leave: that is not "nothing loaded".
+        throw new Error(`GET ${root}/api/ps lists a loaded model without a name — it cannot be unloaded by name; stop it yourself, or set LLM_UNLOAD_KIND=post and LLM_UNLOAD_URL`);
+      }
+      names.push(name);
+    }
+    return names;
+  }
+
+  return async (hint) => {
+    if (kind === "post") {
+      await call("POST", fixedUrl as string, options.body ?? {});
+      return;
+    }
+    const root = fixedUrl ?? (hint ? ollamaRoot(hint.baseUrl) : undefined) ?? OLLAMA_DEFAULT_URL;
+    let names = await loaded(root);
+    if (names.length === 0) {
+      return;
+    }
+    for (const model of names) {
+      await call("POST", `${root}/api/generate`, { model, keep_alive: 0 });
+    }
+    // The answer to keep_alive: 0 comes before the memory is back: wait until the list is empty.
+    for (let check = 0; check < settleChecks; check += 1) {
+      names = await loaded(root);
+      if (names.length === 0) {
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, settleDelayMs));
+    }
+    throw new Error(`${root} still has ${names.join(", ")} in memory after being asked to unload`);
+  };
+}
+
+/** A plain http(s) URL for the unloader, trailing slashes dropped. Throws on anything else. */
+function checkUnloadUrl(value: string): string {
+  const trimmed = typeof value === "string" ? value.trim().replace(/\/+$/, "") : "";
+  let url: URL | undefined;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    url = undefined;
+  }
+  const plain = url !== undefined && url.username === "" && url.password === "" && !trimmed.includes("#");
+  if (!url || (url.protocol !== "http:" && url.protocol !== "https:") || !plain) {
+    throw new Error("LLM unload: the URL must be an http:// or https:// URL without credentials or fragment");
+  }
+  return trimmed;
+}
+
+/** The server root behind an OpenAI-compatible base URL: `http://127.0.0.1:11434/v1` → `http://127.0.0.1:11434`. */
+function ollamaRoot(baseUrl: string): string | undefined {
+  try {
+    return new URL(baseUrl).origin;
+  } catch {
+    return undefined;
   }
 }
 
