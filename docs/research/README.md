@@ -10,6 +10,8 @@ are kept verbatim so the measurements and repro commands survive with the repo.
   commands and the novel→video end-to-end runs.
 - `ipad-init-findings.md` — **adjacent BLE-KVM hardware track**. Kept for completeness of the
   imported folder; it is not part of ViVid's product path.
+- `diffusersjs-2026-12-16.md` — the owner's later reference: HF's browser/WebGPU preview library
+  and the "paste HF link → compatibility check" idea. Video in the preview = Wan 2.1 only.
 
 ## What this means for the product
 
