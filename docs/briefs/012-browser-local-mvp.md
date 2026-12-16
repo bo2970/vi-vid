@@ -1,6 +1,13 @@
 # Brief 012 — browser-local generation MVP (Diffusers.js)
 
-## Owner direction
+> **SUPERSEDED (2026-12-16) — do not implement.** The owner clarified: 「我不是想要整合Diffusers.js
+> 而是它讓我有了這樣的靈感 在我們插件上用本地算力來進行生成影片」. Diffusers.js was inspiration,
+> not an integration target. The real goal is **local-compute video generation in the plugin**,
+> platform-agnostic, with real runs on the owner's DGX Spark. This brief is kept only as a record
+> of the discarded approach; a new brief will replace it after the owner picks the model tier and
+> where the generation server runs.
+
+## Owner direction (historical)
 
 「2吧？不一定會在macbook上跑，你做好之後我可以在 DGX spark 上跑」 — the owner chose the MVP
 option of the Diffusers.js assessment. Real generation will be run by the owner on an
