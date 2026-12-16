@@ -69,17 +69,7 @@ The full-chapter pipeline — split the text into scenes, generate one clip per 
   the scene. Both discard the stitched video — stitch again afterwards.
 - At most 20 batches are kept, in memory; the oldest is dropped with its key and video.
 
-Translation, for reading — the video is always made from the original text:
-
-- `POST /translate` `{text, llm, targetLang}` → `{text, costUsd?}`. One call to the caller's own
-  text LLM for one segment: `text` is 1–3000 characters (longer → `400`; the caller cuts a
-  chapter into segments and sends them one by one), `targetLang` is one of `zh-TW`, `zh-CN`,
-  `en`, `ja`. `costUsd` is there when the LLM API reports what the call cost (`usage.cost`).
-  A reply cut off by the token limit (`finish_reason: "length"`) is a `502`, not half a
-  translation; so are an LLM error, a redirect, a timeout (120 s) and an empty reply. A refusal
-  or a content filter is a `422`.
-
-The `llm` object of `/split` and `/translate` — the key is used for that one call and not kept:
+The `llm` object of `/split` — the key is used for that one call and not kept:
 
     { "apiKey": "sk-...", "baseUrl": "https://api.openai.com/v1", "model": "gpt-4o-mini" }
 
@@ -92,19 +82,14 @@ ffmpeg skip themselves when it is missing.
 
 ## `apps/extension`
 
-A Chrome MV3 extension (plain `.js`, no build step). The popup is one flow of three steps
+A Chrome MV3 extension (plain `.js`, no build step). The popup is one flow of two steps
 that share one text, with everything else behind the gear:
 
 1. **抓出文本** — "抓取全章" puts the page's text into the box (the selection if there is one,
    else the article, else the best text container, else the page body — cut at 50 000
    characters); "抓取頁面文字" takes the first 2000 only. Paragraph breaks are kept. Or paste
    / edit the text yourself.
-2. **翻譯（可選）** — pick 繁體中文 / 简体中文 / English / 日本語 and "翻譯". The text is cut
-   into segments on paragraph boundaries (2000 characters each) and sent to `POST /translate`
-   three at a time; the status counts `n/m 段`, a failed segment is listed with its own
-   "重試", and a reply far too short to be a translation is flagged. The result is for reading
-   and "複製譯文" — **the video is always made from the original text.**
-3. **製作影片** — the whole chapter by default: "製作影片" asks the LLM for a scene plan
+2. **製作影片** — the whole chapter by default: "製作影片" asks the LLM for a scene plan
    (`POST /split`), then shows `N 段・預估 ≈$X` next to "開始生成". Nothing is spent on video
    before that button. "分鏡（可編輯）" below it opens the plan: edit any prompt, "刪除" a
    scene. "開始生成" submits the batch, and when every scene has finished the clips that
@@ -127,10 +112,10 @@ Setting it up:
      view only shows a red bar when it fails);
    - the video API key and the text-LLM API key. A stored key shows as `已儲存 ••••` plus
      its last four characters, with "清除";
-   - the default translation language and "18+ 段落處理" — "含蓄改編" (`mature: "adapt"`,
-     the default) implies or skips mature passages in the scene plan; "忠實呈現"
-     (`mature: "off"`) leaves that rule out — it needs an uncensored model of your own, and
-     mainstream video providers will still reject such prompts;
+   - "18+ 段落處理" — "含蓄改編" (`mature: "adapt"`, the default) implies or skips mature
+     passages in the scene plan; "忠實呈現" (`mature: "off"`) leaves that rule out — it needs
+     an uncensored model of your own, and mainstream video providers will still reject such
+     prompts;
    - under "進階（模型）": video provider, model, seconds per clip, resolution, and the text
      LLM's base URL and model (any OpenAI-compatible chat API; the defaults are OpenRouter,
      `https://openrouter.ai/api/v1`, with `deepseek/deepseek-chat`).
@@ -144,9 +129,9 @@ Stitching runs **ffmpeg** on the server's machine (`brew install ffmpeg`). Witho
 popup shows the stitch error, and each scene's clip stays available through its "片段" link.
 
 The popup does the polling, so a batch only moves the UI along while the popup is open — but
-closing it loses nothing: the text, the translation, the scene plan and the running batch (or
-single clip) are picked up again the next time it opens, as long as the server is still
-running (jobs and batches live in the server's memory).
+closing it loses nothing: the text, the scene plan and the running batch (or single clip) are
+picked up again the next time it opens, as long as the server is still running (jobs and
+batches live in the server's memory).
 
 Everything in the settings (keys included) and the drafts are kept in `chrome.storage.local`
 on this browser, in plain text; hiding the keys behind the gear does not encrypt them. The keys
@@ -155,9 +140,9 @@ the main view names its host. The extension may talk to `http://127.0.0.1` and
 `http://localhost` out of the box — a server hosted anywhere else needs its origin added to
 `host_permissions` in `apps/extension/manifest.json` (then reload the extension).
 
-A popup from this version against an older server works for video; "翻譯" answers
-「請更新 server」 (that server has no `/translate`). An older popup against this server works
-as before: the API only grew.
+Update the popup and the server together. `POST /translate`, which the three-card popup of
+2026-12-15 used for its middle card, is gone (`404`); the rest of that popup still works
+against this server.
 
 ## Run
 
