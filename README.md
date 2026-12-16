@@ -26,6 +26,10 @@ The fal.ai adapter (`FalProvider`, queue API, key in `FAL_KEY`) exists; it does 
 The Pika adapter (`PikaProvider`, media jobs API, key in `PIKA_API_KEY`) exists — also an
 aggregator (Pika's own models plus third-party ones); it reports cost.
 
+The ComfyUI adapter (`ComfyProvider`, id `comfy`) generates **locally**: Wan2.2 TI2V-5B through
+the HTTP API of a ComfyUI on the same machine as the server. No key, `costUsd: 0`, one job at a
+time, with a free-memory check before each one. See "Local generation on a DGX Spark" below.
+
 ## `apps/server`
 
 The local generation API. Zero dependencies; TypeScript runs directly on Node.
@@ -33,7 +37,12 @@ The local generation API. Zero dependencies; TypeScript runs directly on Node.
     node apps/server/src/main.ts       # http://127.0.0.1:8787 (override with HOST / PORT)
 
 - `POST /generate` `{provider, apiKey, request}` → a job; `GET /jobs/{id}` → its status (and
-  `costUsd` once the provider settles it); `GET /jobs/{id}/video` → the clip; `GET /health`.
+  `costUsd` once the provider settles it); `GET /jobs/{id}/video` → the clip; `GET /health`
+  → `{ok, providers: ["fal", "pika", "comfy"]}`.
+- `provider: "comfy"` is local generation: `apiKey` is not needed (one that is sent is neither
+  used nor kept), `request.model` is `wan2.2-ti2v-5b`, and jobs run one at a time — a job
+  that has to wait is `queued`. Too little free memory is a `failed` job that says so; a
+  ComfyUI that cannot be reached is a `502`, and so is a full queue (40 clips waiting).
 - `GET /jobs/{id}/video?download=1` → the same clip as a download
   (`Content-Disposition: attachment; filename="vivid-{id}.mp4"`).
 - `GET /` is a test page: pick a provider, paste a key, type a prompt, watch the clip.
@@ -56,7 +65,9 @@ The full-chapter pipeline — split the text into scenes, generate one clip per 
 - `POST /batches` `{provider, apiKey, scenes: [{prompt, durationSec?, resolution?}], model?}` →
   `201 {id, scenes: [{id, status, error?}]}`. 1–20 scenes, submitted in order; a scene whose
   submit fails is `failed` and the rest carry on. `model` defaults to the provider's first
-  model (pika: `pika/pika-h3-flex/text-to-video`, fal: `fal-ai/kling-video/v3/pro/text-to-video`).
+  model (pika: `pika/pika-h3-flex/text-to-video`, fal: `fal-ai/kling-video/v3/pro/text-to-video`,
+  comfy: `wan2.2-ti2v-5b`). With `comfy` the scenes are generated strictly one after another,
+  in order, and `apiKey` is left out.
 - `GET /batches/{id}` → `{id, status, scenes: [{id, status, videoUrl?, error?, costUsd?}], stitched}`.
   Polls the unfinished scenes; `status` is `running`, `done`, or `failed` (no scene succeeded).
   A scene id is also a job id: `GET /jobs/{sceneId}/video` serves that scene's clip.
@@ -66,7 +77,9 @@ The full-chapter pipeline — split the text into scenes, generate one clip per 
   download (`Content-Disposition: attachment; filename="vivid-batch-{id}.mp4"`).
 - `POST /batches/{id}/scenes/{sceneId}` `{prompt?}` → generates that scene again (same
   provider, key and settings; the new prompt if given); `DELETE` on the same path removes
-  the scene. Both discard the stitched video — stitch again afterwards.
+  the scene. Both discard the stitched video — stitch again afterwards. With `comfy`, a
+  scene that was still waiting its turn is dropped from the queue by either (and when its
+  batch is evicted); one that ComfyUI has already started runs to the end.
 - At most 20 batches are kept, in memory; the oldest is dropped with its key and video.
 
 The `llm` object of `/split` — the key is used for that one call and not kept:
@@ -118,12 +131,17 @@ Setting it up:
      prompts;
    - under "進階（模型）": video provider, model, seconds per clip, resolution, and the text
      LLM's base URL and model (any OpenAI-compatible chat API; the defaults are OpenRouter,
-     `https://openrouter.ai/api/v1`, with `deepseek/deepseek-chat`).
+     `https://openrouter.ai/api/v1`, with `deepseek/deepseek-chat`). The provider list is
+     `fal`, `pika` (the default) and `本機（ComfyUI）`: choosing the local one hides the video
+     API key field (there is no key), fixes the frame at 1280×704 and caps a clip at 5 s.
 
    An action that needs a key you have not entered opens the settings on that field.
 
 The cost estimate is pika's list price (`$0.01 × seconds × clips` at 480p, `$0.02` at other
-resolutions); fal's price depends on the model.
+resolutions); fal's price depends on the model. With the local provider there is no price:
+the confirm step shows time instead — `本機・$0・預估時間（估計）：6 段 × 約 14 分鐘 ≈ 1 小時 25 分鐘`
+— and nothing is generated before "開始生成", exactly as with a paid provider. The figure is
+an estimate from two public benchmark points (see below), not a measurement.
 
 Stitching runs **ffmpeg** on the server's machine (`brew install ffmpeg`). Without it the
 popup shows the stitch error, and each scene's clip stays available through its "片段" link.
@@ -136,20 +154,129 @@ batches live in the server's memory).
 Everything in the settings (keys included) and the drafts are kept in `chrome.storage.local`
 on this browser, in plain text; hiding the keys behind the gear does not encrypt them. The keys
 are sent to the server URL you set and nowhere else — when that server is not on this machine,
-the main view names its host. The extension may talk to `http://127.0.0.1` and
-`http://localhost` out of the box — a server hosted anywhere else needs its origin added to
-`host_permissions` in `apps/extension/manifest.json` (then reload the extension).
+the main view names its host. Out of the box the extension may reach `http://127.0.0.1` and
+`http://localhost` only. Any other `http://` host is an *optional* permission
+(`optional_host_permissions`): when the Server URL names another machine, "檢查連線" makes
+Chrome ask to allow **that one host**, and nothing wider is ever requested. (If that prompt
+does not appear in your browser, the fallback is to add `"http://*/*"` to `host_permissions`
+in `apps/extension/manifest.json` and reload.) An `https://` server still needs its origin
+added there by hand. **Everything goes to the Server URL in clear text over `http`** — the
+text you grabbed, the prompts, and the text-LLM key (and the video key, with a cloud
+provider). Point it only at a machine and a network you trust.
 
 Update the popup and the server together. `POST /translate`, which the three-card popup of
 2026-12-15 used for its middle card, is gone (`404`); the rest of that popup still works
 against this server.
 
-## Local models (planned, not shipped)
+## Local generation on a DGX Spark (ComfyUI + Wan2.2 TI2V-5B)
 
-The owner wants ViVid to also try generating video with **local models**. Imported `~/video-lab/`
-measurements live in `docs/research/` (36 GB M4 Max: FastMetal-5B, H3 Trim INT6, Qwen4 3-bit
-storyboards); the planned `local` provider and the open decisions are in
-`docs/briefs/011-local-model-track.md`. Cloud BYOK remains the shipped path.
+Cloud BYOK (pika/fal) is still the default. Local generation is an explicit choice: the same
+Node server runs **on the Spark**, next to ComfyUI, and the extension's Server URL points at
+it. Text → split → batch → stitch → download work the same; what changes is that a clip costs
+**time instead of money**.
+
+> **Status: built and tested against a simulated ComfyUI only.** No model was downloaded and
+> nothing was generated while building this (brief 013). The first real run is the owner's —
+> expect to adjust the memory threshold, and possibly the workflow, after it.
+
+### What to expect
+
+- **≈ 14 minutes for a 5 s clip (估計).** Wan2.2 TI2V-5B fp16 at 1280×704, 121 frames, 24 fps:
+  about 848 s once the model is loaded; 49 frames (2 s) about 330 s. Those two figures are
+  the public DGX Spark benchmarks brief 013 froze; every time the popup shows is derived from
+  them and labelled 估計. The first clip also loads the model. The built-in workflow runs 30
+  steps (the brief's choice; ComfyUI's own template has 20) — if the benchmarks were taken at
+  another step count, real times differ in proportion.
+- **A chapter takes hours.** Six 5 s scenes ≈ 1 h 25 min. Scenes run **one at a time**, in
+  order. After "開始生成" the popup can be closed: the server moves on to the next scene by
+  itself. Reopen it later — it picks the batch up and stitches when the last scene is done.
+  Keep the Node server running: the queue and the batches live in its memory.
+- **⚠ Unified memory: running out freezes the box.** The GB10 has one pool (≈ 121.7 GiB) shared
+  by CPU and GPU, and no clean out-of-memory — the machine stops responding. That is why jobs
+  are serialized and why there is a guard: before each clip the server asks ComfyUI
+  (`GET /system_stats`) and **refuses to start** when less than `COMFY_MIN_FREE_GB` (default
+  32) is free; the scene fails with the numbers instead of the box freezing. The default is a
+  cautious guess, not a measurement. Do not run other large models on the Spark while a
+  chapter is generating, and do not queue prompts in the ComfyUI page at the same time (the
+  server waits while ComfyUI is busy with anything else).
+- **Text encoder: fp8, not int8.** Use `umt5_xxl_fp8_e4m3fn_scaled.safetensors` (it is what
+  fits comfortably next to the fp16 model). An int8-quantized text encoder is reported to give
+  black frames with this model — brief 013 records it; it was not reproduced here.
+
+### Setup on the Spark
+
+1. **ComfyUI**, following NVIDIA's DGX Spark playbook
+   (`github.com/NVIDIA/dgx-spark-playbooks`, `nvidia/comfy-ui`): a Python venv, PyTorch for
+   CUDA 13 (`pip3 install torch torchvision --index-url https://download.pytorch.org/whl/cu130`),
+   `git clone` ComfyUI (the playbook pins `--branch v0.28.2`), `pip install -r requirements.txt`.
+   Start it with `python main.py` — it listens on `127.0.0.1:8188`, which is all ViVid needs.
+   (The playbook adds `--listen 0.0.0.0` so the ComfyUI page opens from another machine; that
+   also lets anyone on the network queue prompts.)
+2. **Three model files** (≈ 17 GB; allow ~40 GB of disk with ComfyUI, its Python environment
+   and the clips it writes). Names and folders as in ComfyUI's official Wan2.2 5B template:
+
+       ComfyUI/models/diffusion_models/wan2.2_ti2v_5B_fp16.safetensors          (9.3 GB)
+       ComfyUI/models/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors      (6.3 GB)
+       ComfyUI/models/vae/wan2.2_vae.safetensors                                (1.3 GB)
+
+   The first and third are in `Comfy-Org/Wan_2.2_ComfyUI_Repackaged` on Hugging Face
+   (`split_files/diffusion_models/`, `split_files/vae/`); the text encoder is in
+   `Comfy-Org/Wan_2.1_ComfyUI_repackaged` (`split_files/text_encoders/`). Before going through
+   ViVid, run ComfyUI's own Wan2.2 5B video template (`video_wan2_2_5B_ti2v`) once in its
+   page: if that renders, the files are in place.
+3. **This repo, Node and ffmpeg** on the Spark: a Node that runs TypeScript directly (Node 24
+   or newer), and `sudo apt install ffmpeg` for stitching. Then:
+
+       HOST=0.0.0.0 node apps/server/src/main.ts        # http://<spark-ip>:8787
+
+   | variable | default | meaning |
+   | --- | --- | --- |
+   | `COMFY_BASE_URL` | `http://127.0.0.1:8188` | where ComfyUI listens |
+   | `COMFY_MIN_FREE_GB` | `32` | free memory a clip needs before it starts; `0` turns the guard off |
+   | `COMFY_WORKFLOW_FILE` | (built-in) | a workflow exported from ComfyUI in API format, used instead of the built-in one |
+
+   With `HOST=0.0.0.0` the server is reachable by every machine on the network and has **no
+   login**: anyone who can reach port 8787 can queue clips. Keep it on a network you trust —
+   or leave `HOST` alone and tunnel instead: `ssh -L 8787:127.0.0.1:8787 <spark>`, with the
+   extension's Server URL left at `http://127.0.0.1:8787` (nothing crosses the LAN in clear).
+4. **The extension**: reload it at `chrome://extensions` (the manifest changed). In 設定 set
+   **Server URL** to `http://<spark-ip>:8787` and press "檢查連線". Chrome asks whether ViVid
+   may reach that host — allow it — and the check should then list
+   `providers: fal, pika, comfy`. Under "進階（模型）" choose **本機（ComfyUI）** and set
+   **每段秒數** to `5`. No video API key is needed; the text-LLM key still is (for the scene
+   plan), and it is sent to the Spark's server, which makes the LLM call.
+5. **A first trial**: tick "快速單支" and make one clip before a whole chapter. Watch memory on
+   the Spark (`free -h`) during it, and set `COMFY_MIN_FREE_GB` from what you see.
+
+### When something goes wrong
+
+- **`refusing to start — only N GiB free …`**: the guard. Stop what else is using memory. On
+  the Spark the file cache can count as used; NVIDIA's playbook gives
+  `sudo sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches'`. Then press "重生" on the scene.
+- **`ComfyUI rejected the workflow — … node 37 (UNETLoader): Value not in list …`**: a model
+  file is missing or named differently; the message names the node and the input. If your
+  ComfyUI version wants the workflow written differently, build it in ComfyUI, use
+  "Export (API)", and point `COMFY_WORKFLOW_FILE` at the file. It needs one `KSampler` whose
+  positive prompt, size/length and seed the server can fill in; anything else is yours.
+- **`cannot reach ComfyUI at …`**: ComfyUI is not running, or `COMFY_BASE_URL` is wrong.
+- **A scene stays `queued`**: ComfyUI is busy with a prompt that is not ViVid's, or an earlier
+  scene is still rendering.
+- **Black clips**: check the text encoder is the fp8 file above, not an int8 one.
+
+### Limits of this first version
+
+- Text-to-video only, 16:9 (1280×704) or 9:16, at most 5 s per clip, no audio.
+- Nothing interrupts a clip that ComfyUI has started: it renders to the end (interrupt it in
+  the ComfyUI page if you must). Scenes still **waiting** are dropped when they are no longer
+  wanted — "重新生成全部" on a local batch drops what the old batch had waiting before queueing
+  the new scenes. To clear everything at once, restart the Node server: its queue is memory only.
+- At most 40 clips wait at a time; beyond that a new one is refused until some finish.
+- Clips accumulate in `ComfyUI/output/video/vivid_*.mp4`; delete them when you are done.
+- Restarting the Node server forgets queued scenes and batches; the plan in the popup stays.
+- The server's test page (`GET /`) still lists only the cloud providers.
+
+Earlier local-model measurements (36 GB M4 Max) are in `docs/research/`; the track's history
+is in `docs/briefs/011-local-model-track.md` and brief 013.
 
 ## Run
 

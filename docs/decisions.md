@@ -3,6 +3,38 @@
 Product and design calls for ViVid, newest first. The owner makes these calls; agents record
 them here so briefs can cite them.
 
+## 2026-12-16 — Local generation runs on the DGX Spark, through ComfyUI
+
+The owner's decisions (brief 013), verbatim: model tier 「Wan2.2 TI2V-5B fp16（720p 畫質較好，
+5s ≈14min）」; placement 「直接在 DGX Spark 上跑，插件的 Server URL 指向 Spark（推薦）」.
+Diffusers.js was inspiration only and is not integrated; brief 012 is superseded.
+
+- **Where the compute is**: the existing Node server runs on the Spark next to ComfyUI; the
+  extension's Server URL points at it. A new provider adapter, `comfy`, speaks ComfyUI's HTTP
+  API behind the same `Job` contract. Nothing runs in the browser. The cloud BYOK path is
+  unchanged and stays the default; local is an explicit provider choice in the settings.
+- **Quality tier**: Wan2.2 TI2V-5B **fp16** at 1280×704, 121 frames, 24 fps, 30 steps, with
+  the **fp8** text encoder (`umt5_xxl_fp8_e4m3fn_scaled`) — not an int8 one (black frames).
+  About 14 minutes per 5 s clip on the Spark, so a chapter takes hours.
+- **One job at a time**: the GB10 has one unified memory pool and no clean out-of-memory —
+  it freezes. The adapter keeps its own queue and gives ComfyUI the next prompt only when
+  ComfyUI is idle and `/system_stats` reports enough free memory (default 32 GiB, configurable,
+  not yet measured); otherwise the scene fails with a reason. A local batch is never fanned out.
+- **Time is the spend**: the confirm step shows `本機・$0・預估時間（估計）：N 段 × 約 M 分鐘 ≈ 總時間`
+  and still nothing starts before "開始生成". The figures come from two public benchmark
+  points (49 frames ≈ 330 s, 121 frames ≈ 848 s, warm) and are always labelled 估計.
+- **Host access is asked for, one host at a time**: the manifest keeps `127.0.0.1` and
+  `localhost` and lists `http://*/*` only under `optional_host_permissions`; "檢查連線" requests
+  the single host of the Server URL. Brief 013 expected a static `http://*/*`; this is the
+  narrower reading of its "minimum" (the static line is the documented fallback).
+- **Consequences accepted for now**: the server on the Spark listens on the LAN without a
+  login, and text, prompts and the LLM key cross the LAN in clear `http`. An SSH tunnel
+  avoids both and is documented as the alternative. A login for the server is an open
+  decision for the owner. A clip ComfyUI has started cannot be interrupted from ViVid; only
+  scenes still waiting are dropped (at most 40 wait at once).
+- **Not verified**: nothing was generated and no model downloaded while building this; the
+  owner runs the first real trial. See `docs/briefs/013-local-spark-report.md`.
+
 ## 2026-12-16 — Project scope includes local-model video generation
 
 Owner: 「之後這個專案不止開發插件也要嘗試用本地端模型生成影片」 and 「把這個 folder `~/video-lab/` 的內容也涵蓋進去」. Both notes were imported verbatim into
@@ -10,7 +42,8 @@ Owner: 「之後這個專案不止開發插件也要嘗試用本地端模型生�
 path.
 
 - Cloud BYOK (Pika/fal) stays the shipped route. A `local` provider is a future alternative
-  behind the same `Job` contract — see brief 011. Nothing is implemented yet.
+  behind the same `Job` contract — see brief 011. (Implemented later the same day as the
+  `comfy` provider: the entry above.)
 - Measured context: FastMetal-5B ≈ 11 s compute per finished second (volume tier, weak cross-shot
   consistency → first-frame anchoring); H3 Trim INT6 ≈ 10.4 min for a 5.17 s clip with native
   audio (quality tier); Qwen4 3-bit storyboards at 76 tok/s but its alignment can append a refusal
