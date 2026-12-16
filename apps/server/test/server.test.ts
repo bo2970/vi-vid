@@ -586,69 +586,26 @@ test("GET / serves the self-contained test page", async (t) => {
   assert.doesNotMatch(res.text, /localStorage|sessionStorage|document\.cookie|indexedDB/);
 });
 
-// ---- /translate: routing, preflight and origin --------------------------------------------------
+// ---- /translate is gone (brief 010) --------------------------------------------------------------
 
-const TRANSLATE_REQUEST = {
-  text: "He walked into the rain.",
-  llm: { apiKey: "sk-llm-SECRET-9876543210", baseUrl: "https://llm.example/v1", model: "test-model" },
-  targetLang: "zh-TW",
-};
-
-/** An LLM stand-in that counts its calls and answers with a fixed translation. */
-function countingLlm(): { fetch: typeof fetch; calls: () => number } {
-  let calls = 0;
-  const fetchImpl = (async () => {
-    calls += 1;
-    return Response.json({ choices: [{ finish_reason: "stop", message: { role: "assistant", content: "他走進了雨裡。" } }] });
+test("/translate is not a route any more: 404 for every method, and the LLM is never called", async (t) => {
+  let llmCalls = 0;
+  const llmFetch = (async () => {
+    llmCalls += 1;
+    return Response.json({ choices: [{ message: { role: "assistant", content: "unused" } }] });
   }) as typeof fetch;
-  return { fetch: fetchImpl, calls: () => calls };
-}
-
-test("the preflight for POST /translate → 204 with the CORS headers, and the POST that follows is routed", async (t) => {
-  const llm = countingLlm();
-  const { call } = await start(t, { llmFetch: llm.fetch });
-  for (const origin of ["chrome-extension://abcdefghijklmnopabcdefghijklmnop", "http://127.0.0.1:9999"]) {
-    const preflight = await call("OPTIONS", "/translate", undefined, {
-      Origin: origin,
-      "Access-Control-Request-Method": "POST",
-      "Access-Control-Request-Headers": "content-type",
-    });
-    assert.equal(preflight.status, 204, origin);
-    assert.equal(preflight.text, "");
-    assert.equal(preflight.headers.get("access-control-allow-origin"), "*");
-    assert.ok(preflight.headers.get("access-control-allow-methods")?.split(",").includes("POST"));
-    assert.equal(preflight.headers.get("access-control-allow-headers"), "Content-Type");
-
-    const res = await call("POST", "/translate", TRANSLATE_REQUEST, { Origin: origin });
-    assert.equal(res.status, 200, origin);
-    assert.deepEqual(res.json, { text: "他走進了雨裡。" });
-    assert.equal(res.headers.get("access-control-allow-origin"), "*");
+  const { call } = await start(t, { llmFetch });
+  const body = {
+    text: "He walked into the rain.",
+    llm: { apiKey: "sk-llm-SECRET-9876543210", baseUrl: "https://llm.example/v1", model: "test-model" },
+    targetLang: "zh-TW",
+  };
+  for (const method of ["POST", "GET", "DELETE"]) {
+    const res = await call(method, "/translate", method === "POST" ? body : undefined);
+    // Not a 405: the path is in no list of allowed methods, so no `Allow` header either.
+    assert.equal(res.status, 404, method);
+    assert.deepEqual(res.json, { error: "not found" });
+    assert.equal(res.headers.has("allow"), false, method);
   }
-  assert.equal(llm.calls(), 2);
-
-  // `/translate` is in the list of POST paths: any other method is a 405 that says so, not a 404.
-  const wrong = await call("GET", "/translate");
-  assert.equal(wrong.status, 405);
-  assert.equal(wrong.headers.get("allow"), "POST,OPTIONS");
-  assert.equal(wrong.headers.get("access-control-allow-origin"), "*");
-});
-
-test("/translate from any other Origin → 403 without CORS headers, and the LLM is never called", async (t) => {
-  const llm = countingLlm();
-  const { call, logs, seen } = await start(t, { llmFetch: llm.fetch });
-  for (const origin of ["https://evil.example", "http://127.0.0.1.evil.example", "https://localhost", "null", ""]) {
-    for (const method of ["POST", "OPTIONS"]) {
-      const res = await call(method, "/translate", method === "POST" ? TRANSLATE_REQUEST : undefined, { Origin: origin });
-      assert.equal(res.status, 403, `${method} from ${JSON.stringify(origin)}`);
-      assert.deepEqual(res.json, { error: "origin not allowed" });
-      for (const name of CORS_HEADER_NAMES) {
-        assert.equal(res.headers.has(name), false, `${name} from ${JSON.stringify(origin)}`);
-      }
-    }
-  }
-  assert.equal(llm.calls(), 0);
-  assert.ok(logs.some((line) => /^POST \/translate 403 \d+ms$/.test(line)));
-  for (const text of [...seen, ...logs]) {
-    assert.equal(text.includes(TRANSLATE_REQUEST.llm.apiKey), false);
-  }
+  assert.equal(llmCalls, 0);
 });
