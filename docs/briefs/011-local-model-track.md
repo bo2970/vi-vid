@@ -27,7 +27,9 @@ in CI. Cloud BYOK remains the default; switching providers must not change the e
 ## Open questions for the owner (decide before implementation)
 
 1. Which machine runs local inference — the locked Mac Studio via KVM, or the owner's own
-   machine? This decides where the server runs and how (or whether) keys/billing are abstracted.
+   machine? The owner later said the **browser-local path (brief 012)** will run on an
+   SSH-reachable **DGX Spark (Linux/NVIDIA)**, not necessarily a Mac; the host for this
+   Node/MLX Python track is still open. Affects server placement and key/billing abstraction.
 2. First tier: FastMetal (volume) or H3 Trim (quality + audio)?
 3. UI: a hidden `local` provider in settings, or an explicit 本機模型 toggle in the 影片 card?
 4. Who manages the 18–33 GB model download and storage?
