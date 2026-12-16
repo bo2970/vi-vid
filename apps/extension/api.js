@@ -268,6 +268,17 @@ export async function regenerateScene(baseUrl, id, sceneId, body, fetchImpl = fe
   });
 }
 
+/**
+ * `DELETE {baseUrl}/batches/{id}/scenes/{sceneId}`: remove that scene from the batch. With a
+ * local provider a scene that has not started is dropped from the queue as well.
+ */
+export async function deleteScene(baseUrl, id, sceneId, fetchImpl = fetch) {
+  return call(fetchImpl, `${batchUrl(baseUrl, id)}/scenes/${encodeURIComponent(sceneId)}`, {
+    method: "DELETE",
+    headers: { Accept: "application/json" },
+  });
+}
+
 /** Where the stitched video of batch `id` is served; with `download`, as a save-as answer. */
 export function batchVideoUrl(baseUrl, id, download = false) {
   return `${batchUrl(baseUrl, id)}/video${download ? "?download=1" : ""}`;
@@ -421,6 +432,30 @@ export function remoteHost(serverUrl) {
   }
   const local = url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "[::1]";
   return local ? "" : url.host || typed;
+}
+
+/**
+ * The host-permission pattern Chrome has to grant before the popup may reach `serverUrl`, or
+ * `""` when none is needed (`127.0.0.1` and `localhost` are in the manifest) or none can be
+ * asked for (not `http://`, not a URL). The manifest lists every other http host as an
+ * optional permission only, so the popup requests the one host the user typed — nothing wider.
+ * The pattern names the host alone: a match pattern has no port.
+ */
+export function hostPattern(serverUrl) {
+  let url;
+  try {
+    url = new URL(text(serverUrl).trim());
+  } catch {
+    return "";
+  }
+  if (url.protocol !== "http:" || url.hostname === "" || url.hostname === "127.0.0.1" || url.hostname === "localhost") {
+    return "";
+  }
+  // A `*` typed into the URL would turn the request into a wildcard: one literal host, or nothing.
+  if (url.hostname.includes("*")) {
+    return "";
+  }
+  return `http://${url.hostname}/*`;
 }
 
 /** The first `limit` characters of `value`, never ending on half a surrogate pair. */

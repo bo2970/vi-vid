@@ -16,6 +16,7 @@ import {
   clipText,
   composePrompt,
   createBatch,
+  deleteScene,
   describeTime,
   estimateCost,
   estimateTime,
@@ -24,6 +25,7 @@ import {
   getBatch,
   getJob,
   health,
+  hostPattern,
   isLocal,
   maskKey,
   pollUntilDone,
@@ -255,6 +257,10 @@ async function checkHealth() {
     }
   } catch (err) {
     problem = `連線失敗：${message(err)}`;
+    if (hostPattern(base) !== "") {
+      // Not this machine: Chrome may be what is in the way, and only a click can ask it.
+      problem += "（區網主機：請在設定按「檢查連線」，並允許 ViVid 存取這台主機）";
+    }
   }
   if (checkedUrl !== base) {
     return; // a newer check, for another URL, is under way
@@ -263,6 +269,23 @@ async function checkHealth() {
   show(out, problem === "" ? ok : problem, problem !== "");
   $("serverDown").hidden = problem === "";
   $("serverDownText").textContent = problem === "" ? "" : `連不上 server（${base}）— ${problem}`;
+}
+
+/**
+ * A server that is not this machine needs Chrome's leave. The manifest asks for other hosts
+ * only as an optional permission; this requests it for the one host in the Server URL — and
+ * has to run inside a click, which is why 檢查連線 does it. Resolves to whether it was granted.
+ */
+async function allowServerHost() {
+  const pattern = hostPattern(serverUrl());
+  if (pattern === "" || !chrome.permissions?.request) {
+    return true;
+  }
+  try {
+    return await chrome.permissions.request({ origins: [pattern] });
+  } catch {
+    return false;
+  }
 }
 
 // ---- ① 抓出文本 ------------------------------------------------------------------------------
@@ -777,6 +800,12 @@ async function startBatch() {
   const base = serverUrl();
 
   show($("chapterStatus"), "送出中…");
+  // 重新生成全部, locally: what the old batch still has waiting would render first — for nobody.
+  if (chapter.batchId !== "" && chapter.local) {
+    const { base: oldBase, batchId: oldId } = chapter;
+    const waiting = chapter.scenes.filter((scene) => scene.id && !isTerminal(scene));
+    await Promise.allSettled(waiting.map((scene) => deleteScene(oldBase, oldId, scene.id)));
+  }
   const batch = await createBatch(base, {
     provider,
     apiKey: built[0].apiKey,
@@ -1004,7 +1033,10 @@ window.addEventListener("pagehide", () => {
 $("openSettings").addEventListener("click", () => ($("settingsView").hidden ? showSettings() : showMain()));
 $("closeSettings").addEventListener("click", showMain);
 $("serverDownSettings").addEventListener("click", () => showSettings("serverUrl"));
-$("checkHealth").addEventListener("click", checkHealth);
+$("checkHealth").addEventListener("click", async () => {
+  await allowServerHost(); // asked first, inside the click; the check then says what came of it
+  await checkHealth();
+});
 $("serverUrl").addEventListener("input", updateServerNote);
 $("serverUrl").addEventListener("change", checkHealth);
 for (const id of ["apiKey", "llmApiKey"]) {

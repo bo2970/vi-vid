@@ -18,6 +18,7 @@ import {
   clipText,
   composePrompt,
   createBatch,
+  deleteScene,
   describeTime,
   estimateCost,
   estimateTime,
@@ -26,6 +27,7 @@ import {
   getBatch,
   getJob,
   health,
+  hostPattern,
   isLocal,
   maskKey,
   pollUntilDone,
@@ -786,11 +788,46 @@ test("the settings offer the local provider without a key field; the main view i
   assert.equal(POPUP_HTML.split('class="card"').length - 1, 2);
 });
 
-test("the manifest lets the popup reach a server on the LAN over http — and asks for nothing else new", () => {
-  assert.deepEqual(MANIFEST.host_permissions, ["http://*/*"]);
+test("the manifest grants only this machine up front; any other http host is optional, asked for one host at a time", () => {
+  assert.deepEqual(MANIFEST.host_permissions, ["http://127.0.0.1/*", "http://localhost/*"]);
+  assert.deepEqual(MANIFEST.optional_host_permissions, ["http://*/*"]);
   assert.deepEqual(MANIFEST.permissions, ["storage", "activeTab", "scripting"]);
   assert.equal(MANIFEST.manifest_version, 3);
   assert.equal(JSON.stringify(MANIFEST).includes("<all_urls>"), false);
   assert.equal(Object.hasOwn(MANIFEST, "content_scripts"), false);
   assert.equal(Object.hasOwn(MANIFEST, "background"), false);
+});
+
+test("hostPattern names the one host Chrome must grant — none for this machine, none for what cannot be asked", () => {
+  assert.equal(hostPattern("http://192.168.1.50:8787"), "http://192.168.1.50/*");
+  assert.equal(hostPattern(" http://192.168.1.50:8787/ "), "http://192.168.1.50/*");
+  assert.equal(hostPattern("http://spark.local:8787"), "http://spark.local/*");
+  assert.equal(hostPattern("http://10.0.0.7"), "http://10.0.0.7/*");
+  assert.equal(hostPattern("http://[::1]:8787"), "http://[::1]/*"); // not in the manifest's two entries
+  // Already granted by the manifest.
+  for (const local of ["http://127.0.0.1:8787", "http://localhost:8787", "http://LOCALHOST:9000/"]) {
+    assert.equal(hostPattern(local), "", local);
+  }
+  // Nothing the optional `http://*/*` could cover, or not a URL at all.
+  for (const other of ["https://spark.example:8787", "ftp://192.168.1.50", "192.168.1.50:8787", "javascript:alert(1)", "", undefined]) {
+    assert.equal(hostPattern(other), "", String(other));
+  }
+  // Never wider than one host: no wildcard comes out of it, whatever goes in.
+  for (const typed of ["http://*/", "http://*.example.com:8787", "http://192.168.1.50:8787/*"]) {
+    assert.equal(hostPattern(typed).includes("*/*"), false, typed);
+    assert.equal(hostPattern(typed).startsWith("http://*"), false, typed);
+  }
+  // The popup asks from the 檢查連線 click, for that pattern only.
+  assert.match(POPUP_JS, /chrome\.permissions\.request\(\{ origins: \[pattern\] \}\)/);
+  assert.equal(POPUP_JS.split("chrome.permissions.request(").length - 1, 1);
+  assert.match(POPUP_JS, /\$\("checkHealth"\)\.addEventListener\("click", async \(\) => \{\s*await allowServerHost\(\);/);
+});
+
+test("deleteScene sends DELETE to /batches/{id}/scenes/{sceneId}", async () => {
+  const fetchImpl = fakeFetch([reply(200, { ok: true })]);
+  assert.deepEqual(await deleteScene(BASE, "batch 1", "scene/2", fetchImpl), { ok: true });
+  assert.equal(fetchImpl.calls[0].url, `${BASE}/batches/batch%201/scenes/scene%2F2`);
+  assert.equal(fetchImpl.calls[0].init.method, "DELETE");
+  assert.equal(fetchImpl.calls[0].init.body, undefined);
+  await assert.rejects(deleteScene(BASE, "b", "s", fakeFetch([reply(404, { error: "unknown scene" })])), /unknown scene/);
 });
