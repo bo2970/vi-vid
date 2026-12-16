@@ -3,6 +3,57 @@
 Product and design calls for ViVid, newest first. The owner makes these calls; agents record
 them here so briefs can cite them.
 
+## 2026-12-16 — Zero keys: one machine, a local LLM, models by link, no built-in uncensored model
+
+The owner's direction (brief 014), verbatim: 「好。露骨原文有沒有可以繞過的未審查版？」 — approving
+the fully local plan and asking for the option of an unfiltered model for explicit source text.
+
+- **One machine, no LAN.** Browser + extension, the Node server, ComfyUI and the local LLM all
+  run on the Spark; everything listens on `127.0.0.1`. No `HOST=0.0.0.0`, no token, no SSH
+  tunnel in the data path. This supersedes the remote placement of the entry below as the
+  default (it still works, and its consequences still apply to it).
+- **Zero keys on the local path.** A text LLM on this machine needs no key: for a loopback
+  base URL (`127.x.x.x`, `localhost`, `[::1]` — by the host as written) the server accepts an
+  omitted or empty `llm.apiKey` and sends no `Authorization` header, and the popup shows no
+  key field and sends no key. Any other base URL still requires one: cloud stays BYOK
+  (2026-12-02 below is unchanged for it). The `comfy` provider never had a key.
+- **Local LLM default: Qwen4-35B-A3B, 3-bit, through Ollama's `/v1`.** Chosen like the Wan2.2
+  video default, on the measurements in `docs/research/`. Those were taken with the MLX build
+  on a Mac; on the Spark the default id is the 3-bit GGUF
+  `hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-Q3_K_XL`, **not yet verified to load in Ollama** — the
+  documented fallback is Ollama's own 4-bit tag. The model id is a setting, not a constant.
+  A fresh install defaults to the local LLM; an install that already holds an LLM key stays
+  on its cloud service. The video provider's default is still `pika`; "全本機模式" switches
+  both in one click.
+- **No hardcoded uncensored model.** ViVid does not ship, pin, recommend or download one, and
+  no such model is named in the code, the installer or the UI. What exists instead: the
+  model id and base URL are the user's to set, and `mature: "off"` ("忠實呈現") leaves the
+  implied-moment rule out of the prompt. Documented with it: local open weights have no
+  provider moderation, and the legal and ethical responsibility for the content is the user's.
+  `mature: "adapt"` stays the default.
+- **Models by Hugging Face link, from a whitelist.** A pasted link selects a supported family
+  (today only Wan2.2 TI2V-5B fp16); what is fetched and where it is written come from the
+  whitelist, never from the link. Sizes are the whitelisted files' own (18.1 GB), not a sum
+  over the repository. Progress and ETA are shown, a download can be cancelled and resumed,
+  and a file that is already there is never fetched again. Generating never downloads.
+- **Memory orchestration is mandatory.** One pool, no clean out-of-memory: before any local
+  generation the server unloads the local LLM (Ollama `keep_alive: 0`, confirmed through
+  `/api/ps`; a configurable POST for other servers) and **refuses to generate when it cannot
+  confirm it**. While local clips render, a scene plan from a local LLM is refused. This goes
+  one step past the brief's "before a batch" (single clips and regenerated scenes too) — the
+  same reasoning applies to them. The reverse holds as well: while a local scene plan is
+  being made, local generation is refused rather than unloading the LLM under it. A clip
+  ComfyUI has started counts as running until it ends, even after its scene was deleted.
+- **A local LLM is not called through Node's `fetch`.** `fetch` gives up after 300 s without
+  response headers, whatever deadline is set, and a local model can take longer than that for
+  one chapter. A plain-http LLM on this machine is reached with `node:http` (no new
+  dependency); the 10-minute deadline is then the one that applies. Cloud LLMs are unchanged.
+- **One installer, untested.** `scripts/spark-install.sh` follows NVIDIA's playbooks (a venv,
+  not a container — that is what the ComfyUI playbook is). It was not run on a Spark.
+- **Not verified**: nothing was installed, downloaded or generated while building this. The
+  first Spark run records, for a neutral, an explicit and a long text: plan or no plan,
+  refusal or not, time, peak memory. See `docs/briefs/014-zero-key-local-report.md`.
+
 ## 2026-12-16 — Local generation runs on the DGX Spark, through ComfyUI
 
 The owner's decisions (brief 013), verbatim: model tier 「Wan2.2 TI2V-5B fp16（720p 畫質較好，

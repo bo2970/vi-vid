@@ -58,10 +58,15 @@ The full-chapter pipeline — split the text into scenes, generate one clip per 
 - `POST /split` `{text, llm, targetScenes?, mature?}` → `{style, scenes: [{title, prompt}]}`. One
   call to the caller's own text LLM (any OpenAI-compatible chat API); `text` is 1–100 000
   characters, and without `targetScenes` the server asks for one scene per ~1200 characters
-  (3 to 12). An LLM error, timeout (120 s) or unusable reply is a `502`.
+  (3 to 12). An LLM error, timeout (120 s; 10 min for an LLM on this machine; `LLM_TIMEOUT_SEC`
+  sets it) or unusable reply is a `502`. A plan followed by a refusal is still a plan: only the
+  JSON is read.
   `mature` is `"adapt"` (default: the LLM is told to turn sex, nudity and graphic violence into
   an implied moment, or skip it) or `"off"` (that rule is left out of the prompt — for backends
   that permit mature content; mainstream video providers reject such prompts at generation time).
+  While local clips are still rendering (or being started), a `/split` to an LLM **on this
+  machine** is a `409`: the LLM would load into the memory the video model is using. A clip
+  whose scene was deleted or replaced after ComfyUI started on it still counts until it ends.
 - `POST /batches` `{provider, apiKey, scenes: [{prompt, durationSec?, resolution?}], model?}` →
   `201 {id, scenes: [{id, status, error?}]}`. 1–20 scenes, submitted in order; a scene whose
   submit fails is `failed` and the rest carry on. `model` defaults to the provider's first
@@ -82,12 +87,41 @@ The full-chapter pipeline — split the text into scenes, generate one clip per 
   batch is evicted); one that ComfyUI has already started runs to the end.
 - At most 20 batches are kept, in memory; the oldest is dropped with its key and video.
 
-The `llm` object of `/split` — the key is used for that one call and not kept:
+The `llm` object of `/split` — a key is used for that one call and not kept:
 
-    { "apiKey": "sk-...", "baseUrl": "https://api.openai.com/v1", "model": "gpt-4o-mini" }
+    { "apiKey": "sk-...", "baseUrl": "https://api.openai.com/v1", "model": "gpt-4o-mini" }   # cloud: BYOK
+    { "baseUrl": "http://127.0.0.1:11434/v1", "model": "<a model your local server has>" }  # local: no key
 
 `baseUrl` is the API root (`http://` or `https://`); the server posts to
-`{baseUrl}/chat/completions` with `Authorization: Bearer <apiKey>`.
+`{baseUrl}/chat/completions`. **An LLM on this machine needs no key**: when the host of
+`baseUrl` is `127.0.0.1` (any `127.x.x.x`), `localhost` or `[::1]`, `apiKey` may be left out or
+empty, and the request then carries no `Authorization` header at all. Any other host still
+requires `apiKey` (sent as `Authorization: Bearer <apiKey>`) — `400` without it. "This
+machine" goes by the host as written: an Ollama elsewhere on the LAN is not it.
+
+Local models and memory (brief 014 — see "Zero keys" below):
+
+- `GET /models` → `{configured, modelsDir?, families: [{id, label, repos, totalBytes, installed,
+  files}], download}`: the models the local provider can run, which are on disk, and the
+  download that is running (or how the last one ended).
+- `POST /models/download` `{url}` — a Hugging Face model link → `202 {download}` (under way) or
+  `200 {download}` (everything was already there; nothing was fetched). `400` for a link that
+  is not a Hugging Face model link, `422` for a model that is not on the supported list, `409`
+  while another model is downloading, `507` without the disk space, `501` when the server was
+  started without `COMFY_MODELS_DIR`. `DELETE /models/download` cancels; what has arrived
+  stays as `<file>.part` and the next attempt continues from there.
+- Before anything is handed to a local provider (`/generate`, `/batches`, a regenerated scene)
+  the server **unloads the local LLM**. If that cannot be confirmed, nothing is queued and the
+  answer is `503` with the reason. While a `/split` to an LLM on this machine is still
+  waiting for its answer, local generation is refused with `409` instead: the LLM is loaded
+  and busy, and is not pulled out from under the plan.
+
+| variable | default | meaning |
+| --- | --- | --- |
+| `COMFY_MODELS_DIR` | (unset: downloads off) | ComfyUI's `models/` directory, absolute path |
+| `LLM_UNLOAD_URL` | the last local `/split`'s server, else `http://127.0.0.1:11434` | the LLM server to unload before local generation; `off` disables it — only for a machine with no local LLM at all |
+| `LLM_UNLOAD_KIND` | `ollama` | `ollama`: `GET /api/ps`, then `POST /api/generate {model, keep_alive: 0}` per loaded model, then `/api/ps` again until it is empty. `post`: one `POST` to `LLM_UNLOAD_URL` with `LLM_UNLOAD_BODY` (JSON, default `{}`); 2xx counts as unloaded — for llama.cpp's router mode or a script of your own |
+| `LLM_TIMEOUT_SEC` | `120`, local `600` | how long `/split` waits for the LLM. Above 300 it only takes effect for a plain-`http` LLM on this machine: any other goes through Node's `fetch`, which gives up after 300 s without response headers |
 
 Stitching needs **ffmpeg** on the `PATH` (e.g. `brew install ffmpeg`); without it
 `POST /batches/{id}/stitch` answers `501`. Nothing else needs it — the tests that use the real
@@ -123,19 +157,29 @@ Setting it up:
 3. Click the ViVid toolbar button, then the gear. **設定** holds:
    - the server URL and "檢查連線" (the check also runs every time the popup opens; the main
      view only shows a red bar when it fails);
-   - the video API key and the text-LLM API key. A stored key shows as `已儲存 ••••` plus
-     its last four characters, with "清除";
+   - **全本機模式** — one click to the zero-key setup: video through `本機（ComfyUI）`, scene
+     plans through the local LLM, 5 s clips. No key field is left on screen afterwards;
+   - the video API key (cloud providers only). A stored key shows as `已儲存 ••••` plus its
+     last four characters, with "清除";
+   - **本機影片模型** (shown with the local provider): paste a Hugging Face model link, press
+     "下載", watch `下載中：3.2 GB / 18.1 GB（17%）・38 MB/s・剩餘約 7 分鐘（估計）`, "取消" to
+     stop. Below it: which models are installed;
+   - the text LLM's **Base URL** and **Model** (any OpenAI-compatible chat API). The default
+     is local — `http://127.0.0.1:11434/v1` (Ollama) — with "本機（Ollama）" and "OpenRouter"
+     buttons that fill both fields. The **text-LLM API key** field shows only when the Base
+     URL is not on this machine; for `127.0.0.1` / `localhost` there is no key field, no key
+     is asked for and none is sent (a key stored for a cloud service stays where it is);
    - "18+ 段落處理" — "含蓄改編" (`mature: "adapt"`, the default) implies or skips mature
-     passages in the scene plan; "忠實呈現" (`mature: "off"`) leaves that rule out — it needs
-     an uncensored model of your own, and mainstream video providers will still reject such
-     prompts;
-   - under "進階（模型）": video provider, model, seconds per clip, resolution, and the text
-     LLM's base URL and model (any OpenAI-compatible chat API; the defaults are OpenRouter,
-     `https://openrouter.ai/api/v1`, with `deepseek/deepseek-chat`). The provider list is
-     `fal`, `pika` (the default) and `本機（ComfyUI）`: choosing the local one hides the video
-     API key field (there is no key), fixes the frame at 1280×704 and caps a clip at 5 s.
+     passages in the scene plan; "忠實呈現" (`mature: "off"`) leaves that rule out — see
+     "Unfiltered local models" below;
+   - under "進階（模型）": video provider, model, seconds per clip, resolution. The provider
+     list is `fal`, `pika` (the default) and `本機（ComfyUI）`: choosing the local one hides
+     the video API key field (there is no key), fixes the frame at 1280×704 and caps a clip
+     at 5 s.
 
-   An action that needs a key you have not entered opens the settings on that field.
+   An action that needs a key you have not entered opens the settings on that field. An
+   install that already holds a text-LLM key from before the local default keeps OpenRouter
+   (`https://openrouter.ai/api/v1`, `deepseek/deepseek-chat`) until you change it.
 
 The cost estimate is pika's list price (`$0.01 × seconds × clips` at 480p, `$0.02` at other
 resolutions); fal's price depends on the model. With the local provider there is no price:
@@ -168,7 +212,204 @@ Update the popup and the server together. `POST /translate`, which the three-car
 2026-12-15 used for its middle card, is gone (`404`); the rest of that popup still works
 against this server.
 
+## Zero keys: everything on one DGX Spark
+
+The fully local path (brief 014): the browser with the extension, the ViVid server, ComfyUI and
+a local LLM all run **on the Spark itself**. Text → scene plan → clips → one stitched video,
+and **no API key anywhere** — nothing to paste, nothing stored, nothing sent to a provider.
+Everything listens on `127.0.0.1`; nothing is opened to the network. (Cloud BYOK is unchanged
+and still there: it is what the extension does when you pick `pika` or `fal`.)
+
+> **Status: built and tested against simulations only.** While building this nothing was
+> installed, downloaded or generated, and no Spark was touched. The installer in particular is
+> **UNTESTED on real Spark hardware** — it passes `bash -n` and its own `--dry-run`, nothing
+> more. The first real run is the owner's; the checklist below says what to write down.
+
+### 1. Install (once)
+
+    git clone <this repo> ~/vivid && cd ~/vivid
+    scripts/spark-install.sh --dry-run     # prints every step and command; changes nothing
+    scripts/spark-install.sh               # asks once, then installs (sudo for apt, Ollama, one systemd file)
+
+What it sets up, in this order — each step is skipped when it is already done:
+
+1. **apt packages**: `ffmpeg` (stitching), `git`, `curl`, `python3-venv`, `xz-utils`.
+2. **Node.js 24** — only when no `node` ≥ 24 is on the `PATH`: the official `linux-arm64`
+   tarball into `~/vivid-stack/node`, checked against Node's published SHA-256 list.
+3. **ComfyUI**, as NVIDIA's DGX Spark playbook does it (`nvidia/comfy-ui`): a venv, PyTorch
+   for CUDA 13 (`--index-url https://download.pytorch.org/whl/cu130`), ComfyUI `v0.28.2`,
+   its requirements — in `~/vivid-stack`.
+4. **Ollama** (its official installer), with `OLLAMA_CONTEXT_LENGTH=65536` set in
+   `/etc/systemd/system/ollama.service.d/vivid.conf`, then `ollama pull` of the scene-split
+   model. (Ollama's default context is 4096 tokens and its OpenAI-compatible endpoint cannot
+   raise it per request: without that setting a chapter would be cut down to its tail before
+   the model reads it.)
+5. **Two systemd user services**: `vivid-comfyui` (ComfyUI on `127.0.0.1:8188`) and
+   `vivid-server` (this server on `127.0.0.1:8787`, with `COMFY_MODELS_DIR` and
+   `LLM_UNLOAD_URL` set). It then checks that all three answer.
+
+| setting | default | |
+| --- | --- | --- |
+| `VIVID_STACK_DIR` | `~/vivid-stack` | ComfyUI, its venv, Node — and later the models and clips |
+| `VIVID_LLM_MODEL` | `hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-Q3_K_XL` | the model `ollama pull` fetches |
+| `VIVID_LLM_CTX` | `65536` | Ollama's context window, tokens |
+| `COMFY_TAG` | `v0.28.2` | the ComfyUI version (the playbook's pin) |
+| `COMFY_MIN_FREE_GB` | `32` | free memory a clip needs before it starts |
+
+**Expected disk — about 70 GB** (estimates; the installer wants 80 GB free): ComfyUI with its
+Python environment ≈ 15 GB, the video model 18.1 GB, the scene-split LLM ≈ 31 GB, Node 0.2 GB,
+plus the clips ComfyUI writes. **Expected memory**: the LLM holds roughly 25–35 GB while it is
+loaded; the video path wants `COMFY_MIN_FREE_GB` free before each clip. Neither figure was
+measured on a Spark.
+
+**Rollback**: `scripts/spark-install.sh --uninstall` stops and removes the two services,
+removes the Ollama setting, and — after asking — deletes `~/vivid-stack` (ComfyUI, **every
+downloaded model and every clip**). Left for you, because other things may use them:
+`ollama rm <model>`; Ollama itself (`sudo systemctl stop ollama; sudo systemctl disable ollama;
+sudo rm /usr/local/bin/ollama; sudo rm -rf /usr/share/ollama; sudo userdel ollama` — NVIDIA's
+playbook); `sudo apt-get remove ffmpeg`. The exact commands are also in `--help`.
+
+The services stop when you log out; `sudo loginctl enable-linger $USER` keeps them running.
+Logs: `journalctl --user -u vivid-server.service -f`.
+
+### 2. The extension
+
+In Chrome **on the Spark**: `chrome://extensions` → Developer mode → Load unpacked →
+`~/vivid/apps/extension`. Open ViVid → ⚙ → **全本機模式**. Server URL stays
+`http://127.0.0.1:8787`. That is the whole configuration: no key field is shown.
+
+### 3. The video model, by Hugging Face link
+
+Still in 設定, under **本機影片模型**: paste a model link and press "下載".
+
+    https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B
+
+- The link is checked first: it must be a Hugging Face **model** link (`huggingface.co/<owner>/<model>`,
+  with or without `/tree/…`, `/blob/…`; `hf.co/…`; or a bare `<owner>/<model>`), and the model
+  must be on the **supported list**. Today that list has one entry — **Wan2.2 TI2V-5B fp16** —
+  which answers to `Wan-AI/Wan2.2-TI2V-5B`, `Comfy-Org/Wan-2.2` and its older name
+  `Comfy-Org/Wan_2.2_ComfyUI_Repackaged`. Anything else is refused with the list of what is
+  supported. (The list lives in `apps/server/src/model-loader.ts`; a model needs a workflow
+  the `comfy` adapter can drive, so adding one is a code change.)
+- What is downloaded is fixed by the list, not by the link: the three files ComfyUI's official
+  Wan2.2 5B template loads, into `COMFY_MODELS_DIR` (`~/vivid-stack/ComfyUI/models`):
+
+      diffusion_models/wan2.2_ti2v_5B_fp16.safetensors         10.0 GB   Comfy-Org/Wan-2.2
+      vae/wan2.2_vae.safetensors                                1.4 GB   Comfy-Org/Wan-2.2
+      text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors      6.7 GB   Comfy-Org/Wan-2.1
+
+  **18.1 GB** in all. That figure is those three files, read from the file listings — not the
+  size of the repositories, which hold hundreds of GB of other models.
+- **Progress and time left** are shown while it runs (the time is an estimate from the speed so
+  far). "取消" stops it; what has arrived stays on disk as `<file>.part`, and "下載" again
+  continues from there. The download runs in the server: closing the popup does not stop it.
+- **Nothing is downloaded twice.** A file that is already in place — from an earlier download,
+  or put there by hand — is left alone, and pasting the link again answers "模型已經在這台機器上，
+  沒有重新下載" without contacting Hugging Face. Generating never downloads anything.
+- Before the first byte, free disk space is checked (the missing bytes plus 1 GB).
+- When all three files are there the list shows `wan2.2-ti2v-5b：已安裝，可以使用` — that is
+  the model id the local provider uses.
+- No Hugging Face token: these repositories are public. The file contents are not checked
+  against a published hash — only their length against what the server announced.
+
+### 4. Make a video
+
+"快速單支" first — one clip, about 14 minutes (估計) — and watch `free -h` meanwhile. Then a
+chapter: 抓取全章 → 製作影片 (the local LLM writes the scene plan; the first call loads the
+model and can take minutes) → check the plan and the estimated time → 開始生成.
+
+### Memory: one pool, so one model at a time
+
+The GB10 has a single memory pool (≈ 121.7 GiB) for CPU and GPU, and it **freezes instead of
+failing** when the pool runs out. So the server never lets the LLM and the video model be
+loaded together:
+
+- **Before a local batch, a single local clip or a regenerated scene**, the server unloads the
+  local LLM: Ollama is asked what it has loaded (`GET /api/ps`), each model is released
+  (`POST /api/generate {"model": …, "keep_alive": 0}`), and the server waits until Ollama
+  lists nothing. Only then is the first clip handed to ComfyUI.
+- **If the unload cannot be confirmed** — Ollama not answering, a model that will not leave —
+  **nothing is generated**: the popup shows `not started: the local LLM could not be unloaded
+  first (…)`. That is deliberate; the alternative is a frozen box.
+- **While clips are rendering**, a new scene plan from the local LLM is refused (`409`) —
+  it would load the LLM back in next to the video model. Once the last clip is done, the next
+  製作影片 loads it again by itself.
+- Clips still run **one at a time**, each behind the free-memory guard (`COMFY_MIN_FREE_GB`).
+- Another LLM server than Ollama: point `LLM_UNLOAD_URL` at whatever unloads it and set
+  `LLM_UNLOAD_KIND=post` (see the table in the server section). `LLM_UNLOAD_URL=off` switches
+  the unload off — only when no LLM runs on the machine at all.
+
+### The local scene-split model
+
+The owner's default is **Qwen4-35B-A3B at 3 bits**, served by Ollama's OpenAI-compatible
+endpoint (`http://127.0.0.1:11434/v1`). What was measured — 76.4 tok/s, 24.6 GB peak, coherent
+zh-Hant, a usable storyboard JSON (`docs/research/2026-12-12-video-gen-experiments.md`) — was
+measured with the **MLX** 3-bit build on a 36 GB Mac. MLX does not run on the Spark, and
+Ollama's own library has this model only at 4 bits and up. So the default model id is the
+3-bit GGUF, pulled by Ollama straight from Hugging Face:
+
+    hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-Q3_K_XL        # 30.9 GB, a split GGUF
+
+**Not verified to load in Ollama.** If `ollama pull` refuses it, the same model at 4 bits is
+in Ollama's library — `ollama pull qwen4:35b-a3b-q4_K_M` (≈ 37 GB) — or run the GGUF with
+llama.cpp's server and put its address in "文字 LLM Base URL". Either way, type the id you
+ended up with into "文字 LLM Model": the field takes **any** model id the local server knows
+(`ollama list`).
+
+Known behaviour, from the research notes: on explicit source text this model wrote the full
+plan and then **appended a canned refusal**. The server reads only the JSON plan, so that
+still works; "含蓄改編" (the default) also keeps the prompt in a register the model accepts.
+
+**First run on the Spark — please record** (this decides whether the default stays): for three
+texts — a neutral passage, an explicit one, and a long chapter (the full 50 000 characters) —
+whether a plan came back, how many scenes, whether the reply carried a refusal (and whether
+the plan survived it), how long it took, and `free -h` at the peak. The long chapter is also
+the test of the 65 536-token context — sized by an estimate of about one token per Chinese
+character, not measured: if the plan covers only the end of the chapter, raise `VIVID_LLM_CTX`
+(Ollama cuts an over-long prompt silently). The server itself accepts up to 100 000
+characters per `/split`, which this context is not sized for.
+
+### Unfiltered local models
+
+"忠實呈現" (`mature: "off"`) leaves the implied-moment rule out of the prompt, so the scene
+plan follows the source text as it is. Whether the model goes along is up to the model:
+
+- **ViVid does not ship, pin, recommend or download any "uncensored" model.** The installer
+  pulls the default above and nothing else. "文字 LLM Model" and "文字 LLM Base URL" accept
+  whatever you configure on your own machine; that choice is yours.
+- **Local open weights have no provider moderation.** With a cloud API somebody else's policy
+  stands between a prompt and a result; on your own hardware nothing does — not for the LLM,
+  and not for the video model.
+- **The legal and ethical responsibility for what is generated is the user's**: what the
+  source text is, whether it may be adapted, what the output depicts, and where it goes.
+- Mainstream cloud video providers still reject such prompts, whatever wrote them.
+
+### When something goes wrong (zero-key path)
+
+- **`not started: the local LLM could not be unloaded first (GET http://127.0.0.1:11434/api/ps failed …)`**:
+  Ollama is not running (`systemctl status ollama`), or the LLM is another server — set
+  `LLM_UNLOAD_URL` / `LLM_UNLOAD_KIND`.
+- **`LLM request failed: connect ECONNREFUSED 127.0.0.1:11434`** on 製作影片: nothing answers
+  at the LLM Base URL. `curl http://127.0.0.1:11434/api/version`.
+- **`not started: a scene plan is still being made by the local LLM`**: wait for the plan (or
+  for its error), then press 開始生成 / 快速單支 again.
+- **`LLM request failed: HTTP 404 (model '…' not found …)`**: the model id in the settings is
+  not one the local server has: `ollama list`, then `ollama pull <id>` or fix the field.
+- **`LLM request timed out after 600 s`**: the model is too slow for a chapter this long —
+  shorten the text, or raise `LLM_TIMEOUT_SEC` in `vivid-server.service`.
+- **`這個 server 沒有設定模型資料夾（COMFY_MODELS_DIR）`**: the server was started by hand
+  without it. `COMFY_MODELS_DIR=~/vivid-stack/ComfyUI/models` — as an absolute path.
+- **`… is not a supported model. Supported: …`**: the link is fine, the model is not on the list.
+- **`not enough disk space …`**: free some, or move `VIVID_STACK_DIR` to a bigger volume.
+- **`下載失敗：… the download ended at N of M bytes`**: the connection dropped. "下載" again
+  continues from byte N.
+
 ## Local generation on a DGX Spark (ComfyUI + Wan2.2 TI2V-5B)
+
+> The section above is the one-machine, zero-key setup and the recommended one. What follows
+> is brief 013's description of the `comfy` provider itself — still accurate — and its
+> **remote** setup (browser on another machine, server on the Spark), which still works but
+> crosses the LAN in clear text and is no longer the default.
 
 Cloud BYOK (pika/fal) is still the default. Local generation is an explicit choice: the same
 Node server runs **on the Spark**, next to ComfyUI, and the extension's Server URL points at
@@ -212,8 +453,10 @@ it. Text → split → batch → stitch → download work the same; what changes
    Start it with `python main.py` — it listens on `127.0.0.1:8188`, which is all ViVid needs.
    (The playbook adds `--listen 0.0.0.0` so the ComfyUI page opens from another machine; that
    also lets anyone on the network queue prompts.)
-2. **Three model files** (≈ 17 GB; allow ~40 GB of disk with ComfyUI, its Python environment
-   and the clips it writes). Names and folders as in ComfyUI's official Wan2.2 5B template:
+2. **Three model files** (18.1 GB; allow ~40 GB of disk with ComfyUI, its Python environment
+   and the clips it writes) — by hand as below, or with `COMFY_MODELS_DIR` set, by pasting
+   the Hugging Face link in the extension (see "Zero keys" above). Names and folders as in
+   ComfyUI's official Wan2.2 5B template (sizes in GiB):
 
        ComfyUI/models/diffusion_models/wan2.2_ti2v_5B_fp16.safetensors          (9.3 GB)
        ComfyUI/models/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors      (6.3 GB)
@@ -243,8 +486,9 @@ it. Text → split → batch → stitch → download work the same; what changes
    **Server URL** to `http://<spark-ip>:8787` and press "檢查連線". Chrome asks whether ViVid
    may reach that host — allow it — and the check should then list
    `providers: fal, pika, comfy`. Under "進階（模型）" choose **本機（ComfyUI）** and set
-   **每段秒數** to `5`. No video API key is needed; the text-LLM key still is (for the scene
-   plan), and it is sent to the Spark's server, which makes the LLM call.
+   **每段秒數** to `5`. No video API key is needed. The text LLM is reached **from the
+   Spark's server**: `http://127.0.0.1:11434/v1` in the settings means the Ollama on the
+   Spark (no key); a cloud LLM still needs its key, which is then sent to the Spark's server.
 5. **A first trial**: tick "快速單支" and make one clip before a whole chapter. Watch memory on
    the Spark (`free -h`) during it, and set `COMFY_MIN_FREE_GB` from what you see.
 
