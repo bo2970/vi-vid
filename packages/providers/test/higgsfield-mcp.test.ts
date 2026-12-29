@@ -18,7 +18,9 @@ globalThis.fetch = (input, init) => {
 };
 
 import {
+  HIGGSFIELD_MCP_BATCH_MAX,
   HIGGSFIELD_MCP_DEFAULTS,
+  HIGGSFIELD_MCP_MAX_IMAGE_BYTES,
   HIGGSFIELD_MCP_MODEL,
   HIGGSFIELD_MCP_PROTOCOL_VERSION,
   HiggsfieldMcpProvider,
@@ -752,6 +754,445 @@ test("calls made side by side share one session", async (t) => {
   assert.equal(fake.rpc("notifications/initialized").length, 1);
   assert.deepEqual(fake.calls("jobs_wait").map((args) => args.jobs[0].job_id).sort(), ["gen-1", "gen-2", "gen-3"]);
   assert.equal(new Set(fake.rpc("tools/call").map((request) => request.body.id)).size, 3, "each call has an id of its own");
+});
+
+// ---- Brief 020: the methods beyond the contract — batch, models, credits, a reference image ------------
+
+type ToolAnswer = ToolResult | { rpcError: { code: number; message: string } } | { http: number };
+
+/**
+ * The fake MCP server with more tools: `tools[name](args, nth)` answers the `nth` call (from 1)
+ * of that tool — a tool result, a JSON-RPC error, or a bare HTTP status. A tool that is not
+ * named is answered as the fake answers any tool it does not have.
+ */
+function withTools(t: TestContext, tools: Record<string, (args: any, nth: number) => ToolAnswer>, options: FakeOptions = {}): Promise<FakeMcp> {
+  const counts = new Map<string, number>();
+  return fakeMcp(t, {
+    ...options,
+    intercept: (seen, res) => {
+      const { id, method, params } = seen.body ?? {};
+      if (method !== "tools/call" || !Object.hasOwn(tools, params.name)) {
+        return false;
+      }
+      const nth = (counts.get(params.name) ?? 0) + 1;
+      counts.set(params.name, nth);
+      const answer = tools[params.name](params.arguments, nth);
+      if ("http" in answer) {
+        res.writeHead(answer.http as number, { "Content-Type": "text/plain" }).end(`upstream said no (${TOKEN})`);
+      } else if ("rpcError" in answer) {
+        json(res, 200, { jsonrpc: "2.0", id, error: answer.rpcError });
+      } else {
+        json(res, 200, { jsonrpc: "2.0", id, result: answer });
+      }
+      return true;
+    },
+  });
+}
+
+/** `generate_video_batch` as the brief describes it: a job per clip, and `wait_args` that name each by its index — here in reverse order. */
+function batchAnswer(args: any, nth: number): ToolResult {
+  const jobs = args.items.map((_: unknown, index: number) => ({ index, job_id: `b${nth}-gen-${index}` }));
+  return structured({
+    results: args.items.map((item: any, index: number) => ({ index, id: `b${nth}-gen-${index}`, status: "queued", params: item.params })),
+    cost: 20 * args.items.length,
+    request_id: `batch-request-${nth}`,
+    wait_args: { jobs: [...jobs].reverse() },
+  });
+}
+
+const clips = (count: number): VideoRequest[] => Array.from({ length: count }, (_, n) => ({ model: HIGGSFIELD_MCP_MODEL, prompt: `scene ${n + 1}`, durationSec: 5 }));
+const paramsOf = (n: number): Record<string, unknown> => ({ model: "auto", prompt: `scene ${n}`, duration: 5, aspect_ratio: "16:9" });
+const noToken = (value: unknown, what: string): void => assert.equal(JSON.stringify(value ?? null).includes("SECRET"), false, `${what}: the token is in it`);
+
+test("submitBatch: the clips go out in one generate_video_batch call, and each job is the one wait_args names for that clip's index", async (t) => {
+  const fake = await withTools(t, { generate_video_batch: batchAnswer });
+  const p = provider(fake);
+  assert.equal(HIGGSFIELD_MCP_BATCH_MAX, 12);
+
+  const jobs = await p.submitBatch(clips(5));
+  // One call, the five clips in it, each with the params generate_video would have got.
+  assert.deepEqual(fake.calls("generate_video_batch"), [{ items: [1, 2, 3, 4, 5].map((n) => ({ params: paramsOf(n) })) }]);
+  assert.equal(fake.calls("generate_video").length, 0, "not one by one");
+  assert.equal(fake.rpc("initialize").length, 1);
+  // A job per clip, in the order of the requests — although the tool listed them backwards.
+  assert.deepEqual(jobs.map((job) => [job.provider, job.jobId, job.status]), [0, 1, 2, 3, 4].map((index) => ["higgsfield-mcp", `b1-gen-${index}`, "queued"]));
+  for (const [index, job] of jobs.entries()) {
+    const raw = job.raw as any;
+    assert.deepEqual(raw.wait, { index, job_id: `b1-gen-${index}` });
+    assert.deepEqual(raw.submit, paramsOf(index + 1), "what was asked for this clip is kept with it");
+    assert.equal(raw.generate.request_id, "batch-request-1");
+    noToken(job, `job ${index}`);
+  }
+  // poll() asks about the one job, by the handle the batch gave it.
+  fake.job = { status: "completed", result_url: "https://cdn.example.test/clip.mp4" };
+  const done = await p.poll(jobs[3]);
+  assert.equal(done.status, "succeeded");
+  assert.deepEqual(fake.calls("jobs_wait"), [{ jobs: [{ index: 3, job_id: "b1-gen-3" }], timeout_seconds: 0 }]);
+});
+
+test("submitBatch: more than twelve clips are split into groups of at most twelve, in order — and no clip is left without a job", async (t) => {
+  const fake = await withTools(t, { generate_video_batch: batchAnswer });
+  const p = provider(fake);
+  for (const [count, sizes] of [[12, [12]], [13, [12, 1]], [20, [12, 8]], [30, [12, 12, 6]]] as [number, number[]][]) {
+    const before = fake.calls("generate_video_batch").length;
+    const jobs = await p.submitBatch(clips(count));
+    const calls = fake.calls("generate_video_batch").slice(before);
+    assert.deepEqual(calls.map((call) => call.items.length), sizes, `${count} clips`);
+    assert.ok(calls.every((call) => call.items.length <= HIGGSFIELD_MCP_BATCH_MAX));
+    // Every clip went out exactly once, in order, across the groups.
+    assert.deepEqual(calls.flatMap((call) => call.items.map((item: any) => item.params.prompt)), clips(count).map((clip) => clip.prompt));
+    // And every clip has its own job: the same number, none failed, none shared.
+    assert.equal(jobs.length, count);
+    assert.ok(jobs.every((job) => job.status === "queued" && job.jobId !== ""));
+    assert.equal(new Set(jobs.map((job) => job.jobId)).size, count);
+    // The index is the clip's place in its own group — what jobs_wait will be asked with.
+    assert.deepEqual(jobs.map((job) => (job.raw as any).wait.index), clips(count).map((_, at) => at % 12));
+    assert.deepEqual(jobs.map((job) => (job.raw as any).submit.prompt), clips(count).map((clip) => clip.prompt));
+  }
+  assert.equal(fake.calls("generate_video").length, 0);
+});
+
+test("submitBatch: a clip the tool gave no job for is a failed job that says so — the mapping is by index, by a result's own index, or by place only when every clip has a result", async (t) => {
+  let shape = "";
+  const fake = await withTools(t, {
+    generate_video_batch: (args) => {
+      const n = args.items.length;
+      if (shape === "one-missing") {
+        // No job for index 1; index 2 was refused with a reason of its own.
+        return structured({ results: [{ index: 0, id: "g0" }, { index: 2, error: `prompt rejected (${TOKEN})` }, { index: 3, id: "g3" }], wait_args: { jobs: [{ index: 3, job_id: "g3" }, { index: 0, job_id: "g0" }] } });
+      }
+      if (shape === "results-indexed") {
+        return structured({ results: [{ index: 2, id: "g2" }, { index: 0, id: "g0" }, { index: 1, id: "g1" }, { index: 3, id: "g3" }] });
+      }
+      if (shape === "by-place") {
+        return structured({ results: Array.from({ length: n }, (_, at) => ({ id: `p${at}` })) });
+      }
+      if (shape === "fewer-unindexed") {
+        return structured({ results: [{ id: "x0" }, { id: "x1" }] });
+      }
+      if (shape === "duplicate-index") {
+        return structured({ wait_args: { jobs: [{ index: 0, job_id: "first" }, { index: 0, job_id: "second" }, { index: 9, job_id: "out-of-range" }, { index: "1", job_id: "not-a-number" }] } });
+      }
+      return structured({ results: [], error: `no credits left (${TOKEN})` });
+    },
+  });
+  const p = provider(fake);
+  const view = (jobs: Job[]) => jobs.map((job) => [job.jobId, job.status]);
+
+  shape = "one-missing";
+  const missing = await p.submitBatch(clips(4));
+  assert.deepEqual(view(missing), [["g0", "queued"], ["", "failed"], ["", "failed"], ["g3", "queued"]]);
+  assert.match(missing[1].error ?? "", /^generate_video_batch gave no job for this clip \(2 of 4\) — it may or may not have been started: check the Higgsfield account/);
+  assert.equal(missing[2].error, "prompt rejected ([redacted])", "the tool's own reason for that clip, without the token");
+  assert.deepEqual((missing[1].raw as any).submit, paramsOf(2), "a failed clip still carries what was asked for it");
+
+  shape = "results-indexed";
+  assert.deepEqual(view(await p.submitBatch(clips(4))), [["g0", "queued"], ["g1", "queued"], ["g2", "queued"], ["g3", "queued"]]);
+
+  shape = "by-place";
+  assert.deepEqual(view(await p.submitBatch(clips(3))), [["p0", "queued"], ["p1", "queued"], ["p2", "queued"]]);
+
+  // Fewer results than clips and nothing to tell which is which: none is guessed at.
+  shape = "fewer-unindexed";
+  const unknown = await p.submitBatch(clips(3));
+  assert.deepEqual(view(unknown), [["", "failed"], ["", "failed"], ["", "failed"]]);
+  assert.match(unknown[0].error ?? "", /gave no job for this clip \(1 of 3\)/);
+
+  // One job per index, the first that names it; an index that is no clip's, or no number, is nobody's.
+  shape = "duplicate-index";
+  assert.deepEqual(view(await p.submitBatch(clips(2))), [["first", "queued"], ["", "failed"]]);
+
+  // The whole call answered with an error and no job: every clip fails with that reason.
+  shape = "";
+  const refused = await p.submitBatch(clips(2));
+  assert.deepEqual(view(refused), [["", "failed"], ["", "failed"]]);
+  assert.deepEqual(refused.map((job) => job.error), ["no credits left ([redacted])", "no credits left ([redacted])"]);
+  for (const jobs of [missing, unknown, refused]) {
+    noToken(jobs, "a batch that went badly");
+  }
+  assert.equal(fake.calls("generate_video").length, 0, "nothing was sent a second way");
+});
+
+test("a token the MCP server echoes back is not kept in Job.raw either — after submit, after submitBatch, after poll", async (t) => {
+  const fake = await withTools(
+    t,
+    { generate_video_batch: (args) => structured({ results: args.items.map((_: unknown, index: number) => ({ index, id: `e-${index}`, debug: `auth ${TOKEN}` })), request_id: `r-${TOKEN}` }) },
+    {
+      generate: () => structured({ results: [{ id: "gen-1", trace: `Bearer ${TOKEN}` }], request_id: `r-${TOKEN}` }),
+      wait: (args) => structured({ jobs: [{ index: args.jobs[0].index, job_id: args.jobs[0].job_id, status: "queued", debug: `auth ${TOKEN}` }], all_terminal: false }),
+    },
+  );
+  const p = provider(fake);
+  const single = await p.submit(REQUEST);
+  assert.equal(single.jobId, "gen-1");
+  noToken(single, "the job of submit()");
+  assert.equal((single.raw as any).generate.request_id, "r-[redacted]", "the rest of the answer is kept");
+  const batch = await p.submitBatch(clips(2));
+  assert.deepEqual(batch.map((job) => job.jobId), ["e-0", "e-1"]);
+  noToken(batch, "the jobs of submitBatch()");
+  const polled = await p.poll(single);
+  assert.equal(polled.status, "queued");
+  noToken(polled, "the job after poll()");
+});
+
+test("submitBatch never throws once it has started: a group that got no answer, or was refused, is that group's clips as failed jobs — the groups before it keep theirs", async (t) => {
+  const fake = await withTools(t, {
+    generate_video_batch: (args, nth) => (nth === 2 ? { http: 500 } : nth === 3 ? { isError: true, content: [{ type: "text", text: `Insufficient credits for ${TOKEN}` }] } : batchAnswer(args, nth)),
+  });
+  const p = provider(fake);
+  const jobs = await p.submitBatch(clips(30));
+  assert.equal(jobs.length, 30);
+  assert.deepEqual(fake.calls("generate_video_batch").map((call) => call.items.length), [12, 12, 6], "each group is sent once — a failed one is not sent again");
+  // Group 1 has its twelve jobs.
+  assert.ok(jobs.slice(0, 12).every((job, at) => job.status === "queued" && job.jobId === `b1-gen-${at}`));
+  // Group 2 got HTTP 500: nothing is known of its clips, and each says what happened — and that it may have been accepted.
+  for (const job of jobs.slice(12, 24)) {
+    assert.equal(job.status, "failed");
+    assert.equal(job.jobId, "");
+    assert.match(job.error ?? "", /^higgsfield-mcp: tools\/call generate_video_batch → HTTP 500: upstream said no \(\[redacted\]\)$/);
+  }
+  // Group 3 was refused by the tool: its reason.
+  for (const job of jobs.slice(24)) {
+    assert.deepEqual([job.status, job.jobId, job.error], ["failed", "", "Insufficient credits for [redacted]"]);
+  }
+  noToken(jobs, "the jobs");
+  assert.equal(fake.calls("generate_video").length, 0);
+
+  // A call that got no answer in time says it may have been accepted — and is not repeated.
+  const slow = await fakeMcp(t, {
+    intercept: (seen) => seen.body?.method === "tools/call", // never answered
+  });
+  const timedOut = await provider(slow, { submitTimeoutMs: 5 }).submitBatch(clips(2));
+  assert.deepEqual(timedOut.map((job) => job.status), ["failed", "failed"]);
+  assert.match(timedOut[0].error ?? "", /generate_video_batch got no answer .* — it may or may not have been accepted, and it is not sent again: check the Higgsfield account before generating again$/);
+  assert.equal(slow.rpc("tools/call").length, 1);
+});
+
+test("submitBatch checks every request before anything is sent: one the tool cannot take throws, and nothing is generated", async (t) => {
+  const fake = await withTools(t, { generate_video_batch: batchAnswer });
+  const p = provider(fake);
+  const good = clips(4);
+  await assert.rejects(p.submitBatch([good[0], good[1], { ...good[2], prompt: "  " }, good[3]]), /^Error: higgsfield-mcp: prompt must be a non-empty string \(request 3 of 4\)$/);
+  await assert.rejects(p.submitBatch([{ ...good[0], imageUrl: "https://img.example.test/a.png" }]), /imageUrl is not supported \(request 1 of 1\)$/);
+  await assert.rejects(p.submitBatch([good[0], { ...good[1], durationSec: 0 }]), /duration must be a positive number of seconds .*\(request 2 of 2\)$/);
+  await assert.rejects(p.submitBatch([]), /submitBatch needs at least one request/);
+  await assert.rejects(p.submitBatch(undefined as unknown as VideoRequest[]), /submitBatch needs at least one request/);
+  assert.equal(fake.requests.length, 0, "not even a session was opened");
+});
+
+test("submitBatch on an MCP server that has no generate_video_batch: the clips go out one by one with generate_video — and only a missing tool does that", async (t) => {
+  // "Unknown tool" as invalid params (this fake's own answer), as method not found, and as a tool result.
+  const missing: (ToolAnswer | undefined)[] = [undefined, { rpcError: { code: -32601, message: "Method not found" } }, { isError: true, content: [{ type: "text", text: "Unknown tool: generate_video_batch" }] }];
+  for (const answer of missing) {
+    let n = 0;
+    const fake = await withTools(t, answer ? { generate_video_batch: () => answer } : {}, { generate: () => structured({ results: [{ id: `one-${(n += 1)}` }] }) });
+    const p = provider(fake);
+    const jobs = await p.submitBatch(clips(3));
+    assert.deepEqual(jobs.map((job) => [job.jobId, job.status]), [["one-1", "queued"], ["one-2", "queued"], ["one-3", "queued"]], JSON.stringify(answer ?? "the fake's own"));
+    assert.deepEqual(fake.calls("generate_video"), [1, 2, 3].map((n) => ({ params: paramsOf(n) })));
+    assert.equal(fake.calls("generate_video_batch").length, 1, "asked once");
+    // It is remembered for this login: the next batch does not ask again.
+    await p.submitBatch(clips(13));
+    assert.equal(fake.calls("generate_video_batch").length, 1);
+    assert.equal(fake.calls("generate_video").length, 16);
+  }
+
+  // One by one, a clip whose call fails is that clip's failure only.
+  let call = 0;
+  const flaky = await fakeMcp(t, {
+    intercept: (seen, res) => {
+      if (seen.body?.method === "tools/call" && seen.body.params.name === "generate_video" && (call += 1) === 2) {
+        res.writeHead(500, { "Content-Type": "text/plain" }).end("boom");
+        return true;
+      }
+      return false;
+    },
+  });
+  const oneByOne = await provider(flaky).submitBatch(clips(3));
+  assert.deepEqual(oneByOne.map((job) => job.status), ["queued", "failed", "queued"]);
+  assert.match(oneByOne[1].error ?? "", /^higgsfield-mcp: tools\/call generate_video → HTTP 500: boom$/);
+
+  // A batch the tool has but would not take — bad arguments, a refusal — is NOT sent a second way:
+  // the clips fail with the reason, and generate_video is never called for them.
+  for (const answer of [{ rpcError: { code: -32602, message: "Invalid arguments: items is required" } }, { rpcError: { code: -32000, message: "Server busy" } }, { isError: true, content: [{ type: "text", text: "Unknown tool: something_else" }] }, { isError: true, content: [{ type: "text", text: "Input validation error" }] }] as ToolAnswer[]) {
+    const fake = await withTools(t, { generate_video_batch: () => answer });
+    const jobs = await provider(fake).submitBatch(clips(2));
+    assert.deepEqual(jobs.map((job) => job.status), ["failed", "failed"], JSON.stringify(answer));
+    assert.ok(jobs.every((job) => typeof job.error === "string" && job.error !== ""));
+    assert.equal(fake.calls("generate_video").length, 0, JSON.stringify(answer));
+  }
+});
+
+test("listModels: models_explore is asked for the video list, and the answer is read as { id, purpose } whatever it is wrapped in", async (t) => {
+  let answer: ToolAnswer = structured({});
+  const fake = await withTools(t, { models_explore: () => answer });
+  const p = provider(fake);
+
+  answer = structured({ models: [{ id: "kling-3.0", purpose: "cinematic\n  motion" }, { id: "wan-3.0" }, { id: "kling-3.0", purpose: "listed twice" }, { id: "has a space" }, { id: "" }, { purpose: "no id" }, 7, null] });
+  assert.deepEqual(await p.listModels(), [{ id: "kling-3.0", purpose: "cinematic motion" }, { id: "wan-3.0", purpose: "" }]);
+  assert.deepEqual(fake.calls("models_explore"), [{ action: "list", type: "video" }]);
+
+  // Other wrappers, other names for the same two things; bare ids; a JSON list as text.
+  answer = structured({ items: [{ model: "veo-4", description: `fast (${TOKEN})` }, { name: "seedance-2", summary: "x".repeat(300) }, { slug: "sora-3", title: "story" }] });
+  const others = await p.listModels();
+  assert.deepEqual(others.map((model) => model.id), ["veo-4", "seedance-2", "sora-3"]);
+  assert.equal(others[0].purpose, "fast ([redacted])");
+  assert.equal(others[1].purpose.length, 200);
+  assert.equal(others[2].purpose, "story");
+  answer = structured({ data: ["a-1", "b-2"] });
+  assert.deepEqual(await p.listModels(), [{ id: "a-1", purpose: "" }, { id: "b-2", purpose: "" }]);
+  answer = { content: [{ type: "text", text: JSON.stringify(["a-1", { id: "c-3", purpose: "p" }]) }] };
+  assert.deepEqual(await p.listModels(), [{ id: "a-1", purpose: "" }, { id: "c-3", purpose: "p" }]);
+  answer = structured({ models: [] });
+  assert.deepEqual(await p.listModels(), [], "an empty list is a list");
+
+  // Not a list, a refusal, a failure: a throw that says which — never a made-up list, never the token.
+  answer = structured({ note: `nothing for ${TOKEN}` });
+  await assert.rejects(p.listModels(), (err: Error) => /^higgsfield-mcp: unexpected models_explore answer \(no list of models\): /.test(err.message) && !err.message.includes("SECRET"));
+  answer = { isError: true, content: [{ type: "text", text: `type must be one of image, video (${TOKEN})` }] };
+  await assert.rejects(p.listModels(), (err: Error) => err.message === "higgsfield-mcp: models_explore was refused: type must be one of image, video ([redacted])");
+  answer = { http: 500 };
+  await assert.rejects(p.listModels(), (err: Error) => /models_explore → HTTP 500/.test(err.message) && !err.message.includes("SECRET"));
+  assert.equal(fake.calls("generate_video").length + fake.calls("generate_video_batch").length, 0, "listing generates nothing");
+});
+
+test("estimateCredits and balance: a number of credits wherever the tool keeps it — never USD, never a job", async (t) => {
+  let answer: ToolAnswer = structured({});
+  const fake = await withTools(t, { estimate_video_cost: () => answer, balance: () => answer });
+  const p = provider(fake);
+  const request: VideoRequest = { model: "kling-3.0", prompt: "a cat walks in", durationSec: 8, providerOptions: { medias: [{ value: "media-1", role: "image" }] } };
+
+  answer = structured({ credits: 20 });
+  assert.equal(await p.estimateCredits(request), 20);
+  // What is priced is the clip that would be generated: the same params, the reference image included.
+  assert.deepEqual(fake.calls("estimate_video_cost"), [{ params: { model: "kling-3.0", prompt: "a cat walks in", duration: 8, aspect_ratio: "16:9", medias: [{ value: "media-1", role: "image" }] } }]);
+  for (const [output, credits] of [[{ cost: 12.5 }, 12.5], [{ cost: { credits: 30 } }, 30], [{ estimated_cost: "45" }, 45], [{ estimate: { total: 7 } }, 7], [{ credits: 0 }, 0], [{ total_credits: 3, usd: 99 }, 3]] as [Record<string, unknown>, number][]) {
+    answer = structured(output);
+    assert.equal(await p.estimateCredits(request), credits, JSON.stringify(output));
+  }
+  answer = { content: [{ type: "text", text: "45" }] };
+  assert.equal(await p.estimateCredits(request), 45, "a bare number as text");
+
+  answer = structured({ balance: 100 });
+  assert.equal(await p.balance(), 100);
+  assert.deepEqual(fake.calls("balance"), [{}]);
+  for (const [output, credits] of [[{ credits: 64.5 }, 64.5], [{ balance: { credits: 9 } }, 9], [{ credits: { available: 7 } }, 7], [{ remaining: "12" }, 12]] as [Record<string, unknown>, number][]) {
+    answer = structured(output);
+    assert.equal(await p.balance(), credits, JSON.stringify(output));
+  }
+
+  // No number of credits in it: a throw — no figure is invented, and a price in dollars is not read as credits.
+  for (const output of [{}, { usd: 4 }, { costUsd: 1.2 }, { credits: -5 }, { credits: "a lot" }, { credits: null }, { cost: { deep: { deeper: { deepest: { credits: 1 } } } } }, { note: TOKEN }]) {
+    answer = structured(output);
+    await assert.rejects(p.estimateCredits(request), (err: Error) => /^higgsfield-mcp: unexpected estimate_video_cost answer \(no number of credits\): /.test(err.message) && !err.message.includes("SECRET"), JSON.stringify(output));
+    await assert.rejects(p.balance(), /^Error: higgsfield-mcp: unexpected balance answer \(no number of credits\): /, JSON.stringify(output));
+  }
+  answer = { isError: true, content: [{ type: "text", text: `unknown model for ${TOKEN}` }] };
+  await assert.rejects(p.estimateCredits(request), (err: Error) => err.message === "higgsfield-mcp: estimate_video_cost was refused: unknown model for [redacted]");
+  await assert.rejects(p.balance(), (err: Error) => err.message === "higgsfield-mcp: balance was refused: unknown model for [redacted]");
+  // A request the tool could not take is refused before it is asked about.
+  const asked = fake.calls("estimate_video_cost").length;
+  await assert.rejects(p.estimateCredits({ ...request, prompt: "" }), /prompt must be a non-empty string/);
+  assert.equal(fake.calls("estimate_video_cost").length, asked);
+  // Nothing above submitted a job.
+  assert.equal(fake.calls("generate_video").length + fake.calls("generate_video_batch").length + fake.calls("jobs_wait").length, 0);
+});
+
+/** A storage host on loopback: takes what is PUT to it, and remembers it. */
+async function uploadHost(t: TestContext, status = 200) {
+  const requests: { method: string; path: string; headers: http.IncomingHttpHeaders; bytes: Buffer }[] = [];
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      requests.push({ method: req.method ?? "", path: req.url ?? "", headers: req.headers, bytes: Buffer.concat(chunks) });
+      res.writeHead(host.status).end();
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  const host = { base: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, requests, status };
+  return host;
+}
+
+test("uploadImage: media_upload, a PUT of the bytes to the URL it gives — without the bearer — then media_confirm; what comes back is a media id, never a URL", async (t) => {
+  const storage = await uploadHost(t);
+  const SIGNATURE = "sig-SECRET-upload-77aa";
+  let confirm: ToolAnswer = structured({ media_id: "media-1", status: "ready" });
+  let upload: ToolAnswer = structured({});
+  const fake = await withTools(t, { media_upload: () => upload, media_confirm: () => confirm });
+  const p = provider(fake);
+  const bytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]);
+  upload = structured({ media_id: "media-1", upload_url: `${storage.base}/put/hero?X-Signature=${SIGNATURE}` });
+
+  assert.equal(await p.uploadImage(bytes, "image/png", "character.png"), "media-1");
+  assert.deepEqual(fake.calls("media_upload"), [{ filename: "character.png", content_type: "image/png" }]);
+  assert.deepEqual(fake.calls("media_confirm"), [{ media_id: "media-1" }]);
+  // The bytes, as they were, by PUT, typed — and with no Authorization: the token is the MCP server's alone.
+  assert.equal(storage.requests.length, 1);
+  assert.equal(storage.requests[0].method, "PUT");
+  assert.equal(storage.requests[0].path, `/put/hero?X-Signature=${SIGNATURE}`);
+  assert.deepEqual([...storage.requests[0].bytes], [...bytes]);
+  assert.equal(storage.requests[0].headers["content-type"], "image/png");
+  assert.equal(storage.requests[0].headers.authorization, undefined);
+  assert.equal(JSON.stringify(storage.requests[0].headers).includes("SECRET"), false);
+  // In order: the place is asked for, filled, then confirmed.
+  assert.deepEqual(fake.rpc("tools/call").map((request) => request.body.params.name), ["media_upload", "media_confirm"]);
+
+  // Other names for the same two things; a confirm that renames the media wins; a type with parameters is its type.
+  upload = structured({ upload: { id: "tmp-9", url: `${storage.base}/put/again` } });
+  confirm = structured({ media: { id: "media-final" } });
+  assert.equal(await p.uploadImage(bytes, "IMAGE/JPEG; charset=binary"), "media-final");
+  assert.equal(storage.requests[1].headers["content-type"], "image/jpeg");
+  assert.deepEqual(fake.calls("media_upload")[1], { filename: "reference", content_type: "image/jpeg" });
+  assert.deepEqual(fake.calls("media_confirm")[1], { media_id: "tmp-9" });
+  // A confirm that says nothing of an id: the one media_upload gave stands.
+  confirm = structured({ ok: true });
+  assert.equal(await p.uploadImage(bytes, "image/webp"), "tmp-9");
+
+  // What is not an image, is empty, or is too large is refused before anything is sent — to anyone.
+  const sent = (): number => fake.requests.length + storage.requests.length;
+  const before = sent();
+  for (const type of ["video/mp4", "application/pdf", "text/html", "", "image/", "image"]) {
+    await assert.rejects(p.uploadImage(bytes, type), /^Error: higgsfield-mcp: the reference must be an image \(image\/\*\)$/, type);
+  }
+  await assert.rejects(p.uploadImage(new Uint8Array(0), "image/png"), /the reference image is empty/);
+  await assert.rejects(p.uploadImage(new Uint8Array(HIGGSFIELD_MCP_MAX_IMAGE_BYTES + 1), "image/png"), /^Error: higgsfield-mcp: the reference image is larger than 10 MB$/);
+  await assert.rejects(p.uploadImage("not bytes" as unknown as Uint8Array, "image/png"), /the reference image is empty/);
+  assert.equal(sent(), before);
+  assert.equal(HIGGSFIELD_MCP_MAX_IMAGE_BYTES, 10 * 1024 * 1024);
+
+  // An upload URL that may not be used — not https, and not the MCP server's own host — is not used.
+  const puts = storage.requests.length;
+  for (const url of ["http://storage.example.test/put", "file:///etc/passwd", "ftp://127.0.0.1/put", "not a url"]) {
+    upload = structured({ media_id: "media-x", upload_url: url });
+    await assert.rejects(p.uploadImage(bytes, "image/png"), /^Error: higgsfield-mcp: media_upload gave an upload URL that may not be used \(https only\)$/, url);
+  }
+  assert.equal(storage.requests.length, puts);
+  assert.equal(fake.calls("media_confirm").length, 3, "nothing was confirmed that was not uploaded");
+
+  // The storage says no: said without the signed URL — it is a secret of a kind — and nothing is confirmed.
+  storage.status = 403;
+  upload = structured({ media_id: "media-y", upload_url: `${storage.base}/put/denied?X-Signature=${SIGNATURE}` });
+  await assert.rejects(p.uploadImage(bytes, "image/png"), (err: Error) => err.message === "higgsfield-mcp: the image could not be uploaded (PUT → HTTP 403)");
+  assert.equal(fake.calls("media_confirm").length, 3);
+  storage.status = 200;
+
+  // An answer without a URL or an id says which fields it had — not their values; a refusal says the tool's reason; neither holds a secret.
+  upload = structured({ signed: `${storage.base}/put?X-Signature=${SIGNATURE}`, note: TOKEN });
+  await assert.rejects(p.uploadImage(bytes, "image/png"), (err: Error) => err.message === "higgsfield-mcp: unexpected media_upload answer (no upload URL or no media id; it has: signed, note)");
+  upload = { isError: true, content: [{ type: "text", text: `content_type not allowed (${TOKEN})` }] };
+  await assert.rejects(p.uploadImage(bytes, "image/png"), (err: Error) => err.message === "higgsfield-mcp: media_upload was refused: content_type not allowed ([redacted])");
+  upload = structured({ media_id: "media-z", upload_url: `${storage.base}/put/z` });
+  confirm = { isError: true, content: [{ type: "text", text: `upload not found (${TOKEN})` }] };
+  await assert.rejects(p.uploadImage(bytes, "image/png"), (err: Error) => err.message === "higgsfield-mcp: media_confirm was refused: upload not found ([redacted])");
+  // A "media id" that is a URL is not one: the tool's params take ids only.
+  upload = structured({ id: "https://cdn.example.test/hero.png", upload_url: `${storage.base}/put/url-id` });
+  await assert.rejects(p.uploadImage(bytes, "image/png"), /unexpected media_upload answer \(no upload URL or no media id/);
+  assert.equal(fake.calls("generate_video").length + fake.calls("generate_video_batch").length, 0, "uploading generates nothing");
 });
 
 test("these tests never left this machine", () => {

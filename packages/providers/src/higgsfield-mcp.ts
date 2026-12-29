@@ -23,6 +23,31 @@ const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 /** Redirects a clip download may take before it is given up on. */
 const MAX_DOWNLOAD_REDIRECTS = 3;
 
+/** Clips one `generate_video_batch` call takes; `submitBatch()` cuts a longer list into groups of this size. */
+export const HIGGSFIELD_MCP_BATCH_MAX = 12;
+/** The largest reference image `uploadImage()` takes: 10 MB. */
+export const HIGGSFIELD_MCP_MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+
+/**
+ * How the tools besides `generate_video` and `jobs_wait` are called — the one place their
+ * arguments are made. NOT VERIFIED against the live `tools/list`: brief 020 names the tools and
+ * what they are for, not their schemas, and no live call is made from this repo's tests. The
+ * shapes follow `generate_video` (a `params` object) where the brief says nothing. A shape the
+ * server does not take is refused by it before anything is generated; the reason it gives ends
+ * up in the error. Their answers are read leniently (`modelsOf`, `creditsOf`, `uploadOf`).
+ */
+const TOOL_ARGUMENTS = {
+  /** Brief 020: `{ action: "list", type: "video" }`. */
+  models_explore: (): Record<string, unknown> => ({ action: "list", type: "video" }),
+  /** One entry per clip, each with the `params` `generate_video` would get. */
+  generate_video_batch: (params: Record<string, unknown>[]): Record<string, unknown> => ({ items: params.map((entry) => ({ params: entry })) }),
+  /** The `params` of the clip a price is asked for. */
+  estimate_video_cost: (params: Record<string, unknown>): Record<string, unknown> => ({ params }),
+  balance: (): Record<string, unknown> => ({}),
+  media_upload: (fileName: string, contentType: string): Record<string, unknown> => ({ filename: fileName, content_type: contentType }),
+  media_confirm: (mediaId: string): Record<string, unknown> => ({ media_id: mediaId }),
+} as const;
+
 /** `jobs_wait` statuses of a job that has not started. */
 const QUEUED_STATUSES: readonly string[] = ["pending", "waiting", "queued"];
 /** `jobs_wait` statuses of a job that is being worked on: the stages of Higgsfield's pipeline. */
@@ -62,6 +87,12 @@ interface HiggsfieldMcpHandle {
   status?: unknown;
 }
 
+/** One video model of `models_explore`: its id, and what Higgsfield says it is for (`""` when it says nothing). */
+export interface HiggsfieldMcpModel {
+  id: string;
+  purpose: string;
+}
+
 /** What every request of a session carries besides the token. */
 type SessionHeaders = Record<string, string>;
 
@@ -82,13 +113,19 @@ interface ToolOutput {
 /** The server no longer knows the session a request named (HTTP 404): the request was not carried out. */
 class SessionGone extends Error {}
 
+/** The MCP server has no tool of that name: the call was not carried out, and nothing was started. */
+class ToolMissing extends Error {}
+
 /**
  * Higgsfield through its MCP server, with the account that is logged in — no API key.
  *
  * - **Transport**: MCP over streamable HTTP. One session per token (`initialize`, then
  *   `notifications/initialized`), kept for the calls that follow; a session the server has
- *   forgotten (HTTP 404) is opened again, once. Only two tools are ever called:
- *   `generate_video` and `jobs_wait`.
+ *   forgotten (HTTP 404) is opened again, once. The contract's three methods call two tools:
+ *   `generate_video` and `jobs_wait`. The methods beyond the contract call one each —
+ *   `submitBatch()` `generate_video_batch`, `listModels()` `models_explore`, `estimateCredits()`
+ *   `estimate_video_cost`, `balance()` `balance` — and `uploadImage()` `media_upload` and
+ *   `media_confirm`. No other tool is ever called.
  * - **Auth**: `Authorization: Bearer <token>` on the MCP requests only — never on the download
  *   of the finished clip, and never to a redirect (none is followed). The token is not part of
  *   `Job.raw`, and is cut out of every error message and job error this adapter produces.
@@ -118,6 +155,8 @@ export class HiggsfieldMcpProvider implements VideoProvider {
   #submitTimeoutMs: number;
   #session: Session | undefined;
   #nextId = 1;
+  /** The token for which the MCP server said it has no `generate_video_batch`: batches go one by one for it. */
+  #noBatchTool: string | undefined;
 
   constructor(opts: HiggsfieldMcpOptions) {
     const url = typeof opts?.url === "string" ? opts.url.trim() : "";
@@ -226,6 +265,229 @@ export class HiggsfieldMcpProvider implements VideoProvider {
     }
   }
 
+  /**
+   * Not part of the `VideoProvider` contract: several clips in one `generate_video_batch` call.
+   * Resolves to one `Job` per request, in the order of `requests` — never fewer: a clip the tool
+   * gave no job for is a `failed` job that says so. More than `HIGGSFIELD_MCP_BATCH_MAX` requests
+   * go out in groups of that size, one call each, in order.
+   *
+   * - Every request is checked before anything is sent; one the tool cannot take throws, and
+   *   nothing is generated. After that this never throws: a group whose call got no answer, or
+   *   was refused, is that group's clips as `failed` jobs — the groups before it keep theirs.
+   * - A clip is matched to its job by `index`: the entry of the tool's `wait_args.jobs` with the
+   *   clip's position in its group, else the result that carries that `index`, else — when no
+   *   result carries one and there is one result per clip — the result at that position.
+   * - A group's call is made once, like `generate_video`: it has no idempotency key.
+   * - An MCP server that has no such tool is not a batch provider: the clips are then submitted
+   *   one by one with `generate_video`, as `submit()` does.
+   */
+  async submitBatch(requests: readonly VideoRequest[]): Promise<Job[]> {
+    if (!Array.isArray(requests) || requests.length === 0) {
+      throw new Error("higgsfield-mcp: submitBatch needs at least one request");
+    }
+    // Throws before anything is sent: a refused batch costs nothing.
+    const all = requests.map((req, at) => {
+      try {
+        return toGenerateParams(req);
+      } catch (err) {
+        throw new Error(`${err instanceof Error ? err.message : String(err)} (request ${at + 1} of ${requests.length})`);
+      }
+    });
+    const jobs: Job[] = [];
+    for (let start = 0; start < all.length; start += HIGGSFIELD_MCP_BATCH_MAX) {
+      const group = all.slice(start, start + HIGGSFIELD_MCP_BATCH_MAX);
+      const made = await this.#submitGroup(group);
+      if (made !== undefined) {
+        jobs.push(...made);
+        continue;
+      }
+      // No batch tool on this server: this group, and whatever follows it, one clip at a time.
+      for (const req of requests.slice(start)) {
+        try {
+          jobs.push(await this.submit(req));
+        } catch (err) {
+          jobs.push({ provider: this.id, jobId: "", status: "failed", error: err instanceof Error && err.message !== "" ? err.message : "generate_video failed" });
+        }
+      }
+      break;
+    }
+    return jobs;
+  }
+
+  /** One `generate_video_batch` call for `group`: a job per clip, or `undefined` when the server has no such tool. */
+  async #submitGroup(group: Record<string, unknown>[]): Promise<Job[] | undefined> {
+    const failed = (error: string, params: Record<string, unknown>, generate?: unknown): Job => ({
+      provider: this.id,
+      jobId: "",
+      status: "failed",
+      error,
+      raw: { submit: params, generate },
+    });
+    let answer: ToolOutput & { token: string };
+    try {
+      const token = await this.#accessToken();
+      if (this.#noBatchTool === token) {
+        return undefined;
+      }
+      try {
+        answer = await this.#callTool("generate_video_batch", TOOL_ARGUMENTS.generate_video_batch(group), this.#submitTimeoutMs);
+      } catch (err) {
+        if (err instanceof ToolMissing) {
+          this.#noBatchTool = token;
+          return undefined;
+        }
+        throw err;
+      }
+    } catch (err) {
+      // Nothing is known about this group's clips: each is a failed job that says why (the message is free of the token).
+      const error = err instanceof Error && err.message !== "" ? err.message : "generate_video_batch failed";
+      return group.map((params) => failed(error, params));
+    }
+    const { token, output, isError, text } = answer;
+    // What the answer says went wrong with the call as a whole — its `error`, not its text: that is the answer itself, as JSON.
+    const said = quote(describe(output?.error), token);
+    if (isError) {
+      return group.map((params) => failed(said || quote(text.trim(), token) || "generate_video_batch was refused (Higgsfield gave no reason)", params, output));
+    }
+    const results = (Array.isArray(output?.results) ? output.results : []).map(asRecord);
+    const waits = asRecord(output?.wait_args)?.jobs;
+    const waitByIndex = new Map<number, Record<string, unknown>>();
+    for (const entry of (Array.isArray(waits) ? waits : []).map(asRecord)) {
+      if (entry && Number.isInteger(entry.index) && typeof entry.job_id === "string" && entry.job_id !== "" && !waitByIndex.has(entry.index as number)) {
+        waitByIndex.set(entry.index as number, entry);
+      }
+    }
+    const resultByIndex = new Map<number, Record<string, unknown>>();
+    const indexed = results.some((result) => Number.isInteger(result?.index));
+    results.forEach((result, at) => {
+      // By the index a result names; by its place only when none names one and there is one result per clip.
+      const index = indexed ? result?.index : results.length === group.length ? at : undefined;
+      if (result && Number.isInteger(index) && !resultByIndex.has(index as number)) {
+        resultByIndex.set(index as number, result);
+      }
+    });
+    const batch = { size: group.length, request_id: output?.request_id, cost: output?.cost };
+    return group.map((params, index) => {
+      const wait = waitByIndex.get(index);
+      const result = resultByIndex.get(index);
+      const jobId = typeof wait?.job_id === "string" ? wait.job_id : typeof result?.id === "string" ? result.id : "";
+      if (jobId === "") {
+        const why =
+          quote(describe(result?.error), token) ||
+          said ||
+          `generate_video_batch gave no job for this clip (${index + 1} of ${group.length}) — it may or may not have been started: check the Higgsfield account before generating it again`;
+        return failed(why, params, result ?? output);
+      }
+      const handle: HiggsfieldMcpHandle = { wait: { index: Number.isInteger(wait?.index) ? (wait?.index as number) : index, job_id: jobId }, submit: params, generate: { ...batch, index, result } };
+      return { provider: this.id, jobId, status: "queued", raw: handle };
+    });
+  }
+
+  /**
+   * Not part of the contract: the video models of `models_explore` (`action: "list"`), as
+   * `{ id, purpose }`. Nothing is generated. Throws when the tool cannot be asked, refuses, or
+   * answers with something that holds no list.
+   */
+  async listModels(): Promise<HiggsfieldMcpModel[]> {
+    const { token, output, isError, text } = await this.#callTool("models_explore", TOOL_ARGUMENTS.models_explore(), this.#timeoutMs);
+    if (isError) {
+      throw new Error(`higgsfield-mcp: models_explore was refused: ${quote(describe(output?.error) || text.trim(), token) || "no reason given"}`);
+    }
+    const models = modelsOf(output, text, token);
+    if (models === undefined) {
+      throw new Error(`higgsfield-mcp: unexpected models_explore answer (no list of models): ${quote(output ? JSON.stringify(output) : text, token)}`);
+    }
+    return models;
+  }
+
+  /**
+   * Not part of the contract: what `estimate_video_cost` says one clip of `req` costs, in
+   * Higgsfield credits — not USD, and no price is made of it. Nothing is generated.
+   */
+  async estimateCredits(req: VideoRequest): Promise<number> {
+    const params = toGenerateParams(req);
+    return this.#credits("estimate_video_cost", TOOL_ARGUMENTS.estimate_video_cost(params), ESTIMATE_KEYS);
+  }
+
+  /** Not part of the contract: the credits the account has left, as `balance` reports them. */
+  async balance(): Promise<number> {
+    return this.#credits("balance", TOOL_ARGUMENTS.balance(), BALANCE_KEYS);
+  }
+
+  async #credits(name: string, args: Record<string, unknown>, keys: readonly string[]): Promise<number> {
+    const { token, output, isError, text } = await this.#callTool(name, args, this.#timeoutMs);
+    if (isError) {
+      throw new Error(`higgsfield-mcp: ${name} was refused: ${quote(describe(output?.error) || text.trim(), token) || "no reason given"}`);
+    }
+    const credits = creditsOf(output ?? parseJson(text.trim()), keys);
+    if (credits === undefined) {
+      throw new Error(`higgsfield-mcp: unexpected ${name} answer (no number of credits): ${quote(output ? JSON.stringify(output) : text, token)}`);
+    }
+    return credits;
+  }
+
+  /**
+   * Not part of the contract: hand Higgsfield a reference image and resolve to its `media_id` —
+   * what `params.medias` names (`[{ value: media_id, role: "image" }]`; the tool takes no URL).
+   * `media_upload` gives the place to put the bytes; they are PUT there — without the bearer,
+   * over https only, no redirect followed — and `media_confirm` closes the upload.
+   * Throws before anything is sent for what is not an image (`image/*`) or is empty or larger
+   * than `HIGGSFIELD_MCP_MAX_IMAGE_BYTES`. The bytes are held only for the PUT; the upload URL —
+   * it is signed, and so a secret of a kind — is in no error.
+   */
+  async uploadImage(bytes: Uint8Array, contentType: string, fileName = "reference"): Promise<string> {
+    const type = typeof contentType === "string" ? contentType.split(";")[0].trim().toLowerCase() : "";
+    if (!/^image\/[a-z0-9][a-z0-9.+-]*$/.test(type)) {
+      throw new Error("higgsfield-mcp: the reference must be an image (image/*)");
+    }
+    if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0) {
+      throw new Error("higgsfield-mcp: the reference image is empty");
+    }
+    if (bytes.byteLength > HIGGSFIELD_MCP_MAX_IMAGE_BYTES) {
+      throw new Error(`higgsfield-mcp: the reference image is larger than ${HIGGSFIELD_MCP_MAX_IMAGE_BYTES / (1024 * 1024)} MB`);
+    }
+    const name = /^[\w.-]{1,80}$/.test(fileName) ? fileName : "reference";
+    const started = await this.#callTool("media_upload", TOOL_ARGUMENTS.media_upload(name, type), this.#timeoutMs);
+    if (started.isError) {
+      throw new Error(`higgsfield-mcp: media_upload was refused: ${quote(describe(started.output?.error) || started.text.trim(), started.token) || "no reason given"}`);
+    }
+    const upload = uploadOf(started.output);
+    if (upload.url === undefined || upload.mediaId === undefined) {
+      // The answer may hold the signed URL: its field names are said, not its values.
+      throw new Error(`higgsfield-mcp: unexpected media_upload answer (no upload URL or no media id; it has: ${Object.keys(started.output ?? {}).join(", ").slice(0, 200) || "nothing"})`);
+    }
+    if (!isDownloadable(upload.url, this.#url)) {
+      throw new Error("higgsfield-mcp: media_upload gave an upload URL that may not be used (https only)");
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.#submitTimeoutMs);
+    const doFetch = this.#fetch;
+    try {
+      let res: Response;
+      try {
+        // No Authorization header: the URL is the storage's own, and the token is not for it.
+        res = await doFetch(upload.url, { method: "PUT", headers: { "Content-Type": type }, body: bytes, redirect: "manual", signal: controller.signal });
+      } catch (err) {
+        throw new Error(`higgsfield-mcp: the image could not be uploaded (${redact(noAnswer(controller, this.#submitTimeoutMs, err), started.token).split(upload.url).join("[upload URL]")})`);
+      }
+      await res.body?.cancel().catch(() => {});
+      if (!res.ok) {
+        throw new Error(`higgsfield-mcp: the image could not be uploaded (PUT → HTTP ${res.status})`);
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+    const confirmed = await this.#callTool("media_confirm", TOOL_ARGUMENTS.media_confirm(upload.mediaId), this.#timeoutMs);
+    if (confirmed.isError) {
+      throw new Error(`higgsfield-mcp: media_confirm was refused: ${quote(describe(confirmed.output?.error) || confirmed.text.trim(), confirmed.token) || "no reason given"}`);
+    }
+    const mediaId = uploadOf(confirmed.output).mediaId ?? upload.mediaId;
+    if (!isMediaId(mediaId)) {
+      throw new Error("higgsfield-mcp: media_confirm gave no usable media id (an id, not a URL)");
+    }
+    return mediaId;
+  }
+
   async fetch(job: Job): Promise<Uint8Array> {
     if (job.status !== "succeeded" || !job.videoUrl) {
       throw new Error(`job ${job.jobId} is not finished (status: ${job.status})`);
@@ -289,7 +551,13 @@ export class HiggsfieldMcpProvider implements VideoProvider {
         throw again instanceof SessionGone ? new Error(`higgsfield-mcp: ${what} → HTTP 404: the MCP server does not keep the session it has just opened`) : again;
       }
     }
-    return { token, ...toolOutput(result) };
+    const answer = toolOutput(result);
+    // The same, said as a tool result: "Unknown tool: <name>" and nothing else.
+    if (answer.isError && answer.output === undefined && new RegExp(`^unknown tool:? ["'\`]?${name}["'\`]?\\.?$`, "i").test(answer.text.trim())) {
+      throw new ToolMissing(`higgsfield-mcp: ${what} failed: the MCP server has no such tool`);
+    }
+    // What the tool said is kept in `Job.raw`, and a job is logged and answered: the token is cut out of it here, once.
+    return { token, ...answer, output: asRecord(scrub(answer.output, token)) };
   }
 
   /** The session of `token`: opened on first use, shared by the calls that come while it opens. */
@@ -403,7 +671,10 @@ export class HiggsfieldMcpProvider implements VideoProvider {
       const failure = asRecord(reply.error);
       if (failure) {
         const said = typeof failure.message === "string" ? quote(failure.message, token) : "no message";
-        throw new Error(`higgsfield-mcp: ${what} failed (${clean(String(failure.code)).slice(0, 40)}): ${said}`);
+        const text = `higgsfield-mcp: ${what} failed (${clean(String(failure.code)).slice(0, 40)}): ${said}`;
+        // "Method not found", or the "unknown tool" some servers answer as invalid params: the tool is not there.
+        const missing = failure.code === -32601 || (failure.code === -32602 && /unknown tool|tool\b.*\bnot found/i.test(said));
+        throw missing && what.startsWith("tools/call ") ? new ToolMissing(text) : new Error(text);
       }
       const result = asRecord(reply.result);
       if (!result) {
@@ -463,6 +734,103 @@ function waitHandle(output: Record<string, unknown> | undefined, jobId: string):
   return { index: Number.isInteger(entry.index) ? (entry.index as number) : 0, job_id: entry.job_id as string };
 }
 
+/** Where an answer of `estimate_video_cost` may keep its figure, most likely first; then where `balance` may. */
+const ESTIMATE_KEYS: readonly string[] = ["credits", "cost", "total_credits", "total_cost", "estimated_credits", "estimated_cost", "estimate", "total", "price", "amount"];
+const BALANCE_KEYS: readonly string[] = ["balance", "credits", "credits_balance", "available_credits", "available", "remaining", "total", "amount"];
+
+/**
+ * The number of credits in a tool answer: the answer itself when it is a number, else the first
+ * of `keys` that holds one — a number, a string that is one, or an object that holds one in
+ * turn (two levels down at most). `undefined` when there is none, or it is negative or not finite.
+ */
+function creditsOf(value: unknown, keys: readonly string[], depth = 0): number | undefined {
+  if (typeof value === "number" || (typeof value === "string" && /^\s*\d+(\.\d+)?\s*$/.test(value))) {
+    const credits = Number(value);
+    return Number.isFinite(credits) && credits >= 0 ? credits : undefined;
+  }
+  const record = asRecord(value);
+  if (!record || depth > 2) {
+    return undefined;
+  }
+  for (const key of keys) {
+    if (Object.hasOwn(record, key)) {
+      const credits = creditsOf(record[key], keys, depth + 1);
+      if (credits !== undefined) {
+        return credits;
+      }
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The models in an answer of `models_explore`: the first list found under `models`, `items`,
+ * `results`, `data` or `list` (or the answer itself, when its text is a JSON list). An entry is
+ * an id, or an object with one (`id`, else `model`, `name`, `slug`) and what it is for
+ * (`purpose`, else `description`, `summary`, `title`). An entry without a usable id is left
+ * out; an id is listed once. `undefined` when the answer holds no list at all.
+ */
+function modelsOf(output: Record<string, unknown> | undefined, text: string, token: string): HiggsfieldMcpModel[] | undefined {
+  let list: unknown[] | undefined;
+  for (const key of ["models", "items", "results", "data", "list"]) {
+    if (Array.isArray(output?.[key])) {
+      list = output[key] as unknown[];
+      break;
+    }
+  }
+  if (!list) {
+    const parsed = output === undefined ? parseJson(text.trim()) : undefined;
+    if (!Array.isArray(parsed)) {
+      return undefined;
+    }
+    list = parsed;
+  }
+  const models: HiggsfieldMcpModel[] = [];
+  for (const entry of list) {
+    const record = asRecord(entry);
+    const id = typeof entry === "string" ? entry : [record?.id, record?.model, record?.name, record?.slug].find((value) => typeof value === "string");
+    if (typeof id !== "string" || !isModelId(id.trim()) || models.some((model) => model.id === id.trim())) {
+      continue;
+    }
+    const purpose = [record?.purpose, record?.description, record?.summary, record?.title].find((value) => typeof value === "string" && value.trim() !== "");
+    models.push({ id: id.trim(), purpose: typeof purpose === "string" ? redact(purpose, token).replace(/\s+/g, " ").trim().slice(0, 200) : "" });
+  }
+  return models;
+}
+
+/** A model id as a request may name it: visible ASCII, no spaces, at most 100 characters. */
+function isModelId(value: string): boolean {
+  return /^[\x21-\x7e]{1,100}$/.test(value);
+}
+
+/** A media id as `params.medias` names it: an id — visible ASCII, at most 200 characters — and never a URL. */
+function isMediaId(value: unknown): value is string {
+  return typeof value === "string" && /^[\x21-\x7e]{1,200}$/.test(value) && !/^[a-z][a-z0-9+.-]*:\/\//i.test(value);
+}
+
+/**
+ * What an answer of `media_upload` or `media_confirm` says: where the bytes go (`upload_url`,
+ * else `uploadUrl`, `put_url`, `presigned_url`, `signed_url`, `url`) and the media's id
+ * (`media_id`, else `mediaId`, `id`) — at the top, or one level down under `media`, `upload`,
+ * `result` or `data`.
+ */
+function uploadOf(output: Record<string, unknown> | undefined): { url?: string; mediaId?: string } {
+  const places = [output, ...["media", "upload", "result", "data"].map((key) => asRecord(output?.[key]))];
+  const first = (keys: string[]): string | undefined => {
+    for (const place of places) {
+      for (const key of keys) {
+        const value = place?.[key];
+        if (typeof value === "string" && value !== "") {
+          return value;
+        }
+      }
+    }
+    return undefined;
+  };
+  const mediaId = first(["media_id", "mediaId", "id"]);
+  return { url: first(["upload_url", "uploadUrl", "put_url", "presigned_url", "signed_url", "url"]), mediaId: isMediaId(mediaId) ? mediaId : undefined };
+}
+
 /** Recover what `submit()` stored on the job; a job that carries only its id is asked about by that id. */
 function handleOf(job: Job): HiggsfieldMcpHandle {
   const raw = asRecord(job.raw);
@@ -492,9 +860,9 @@ function toolOutput(result: Record<string, unknown>): ToolOutput {
   return { output, isError: result.isError === true, text: texts.join("\n") };
 }
 
-/** A sentence for a call whose outcome is unknown — only `generate_video` starts something that is billed. */
+/** A sentence for a call whose outcome is unknown — only `generate_video` and its batch start something that is billed. */
 function unknownOutcome(what: string): string {
-  return what === "tools/call generate_video"
+  return what === "tools/call generate_video" || what === "tools/call generate_video_batch"
     ? " — it may or may not have been accepted, and it is not sent again: check the Higgsfield account before generating again"
     : "";
 }
@@ -652,6 +1020,23 @@ function pick(value: unknown, id: number): Record<string, unknown> | undefined {
 /** Belt and braces: whatever a message quotes — a response body, a header — the token is cut out of it. */
 function redact(text: string, token: string): string {
   return token === "" ? text : text.split(token).join("[redacted]");
+}
+
+/** The same for a whole answer: every text in it, and every key, without the token. */
+function scrub(value: unknown, token: string): unknown {
+  if (token === "") {
+    return value;
+  }
+  if (typeof value === "string") {
+    return redact(value, token);
+  }
+  if (Array.isArray(value)) {
+    return value.map((entry) => scrub(entry, token));
+  }
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [redact(key, token), scrub(entry, token)]));
+  }
+  return value;
 }
 
 /**
