@@ -3,10 +3,20 @@ import test from "node:test";
 
 import { readFileSync } from "node:fs";
 
+// Hermetic by construction: nothing in this file may reach a network. For the whole file `fetch`
+// is one that refuses and keeps a note; the clients under test are handed a fake, and a popup
+// under test gets its own stand-in for as long as it is open (`openPopup`). The last test of
+// the file checks the notes.
+const USED_THE_REAL_FETCH = [];
+globalThis.fetch = (input) => {
+  USED_THE_REAL_FETCH.push(String(input?.url ?? input));
+  return Promise.reject(new Error("a test tried to use the real fetch"));
+};
+
 import {
   DEFAULT_PROVIDER,
   DRAFT_FIELDS,
-  LEGACY_FIELDS,
+  HIGGSFIELD_MODEL,
   LOCAL_BENCHMARK,
   LOCAL_PROVIDERS,
   MODELS,
@@ -35,6 +45,7 @@ import {
   remoteHost,
   splitText,
   stitchBatch,
+  usableSettings,
   videoUrl,
   waitBudgetMs,
 } from "../api.js";
@@ -49,8 +60,13 @@ import {
 } from "../../../packages/providers/src/comfy.ts";
 
 const BASE = "http://127.0.0.1:8787";
+// A key of the kind pika and fal took: what an install from before brief 018 may still hold.
 const KEY = "sk-test-not-a-real-key";
-const FIELDS = { model: "pika/pika-h3-flex/text-to-video", prompt: "a cat walks in", duration: "3", resolution: "480p" };
+// Not real: made up for these tests.
+const HF_CREDENTIAL = "hf-test-key-id-0001:hf-test-SECRET-not-a-real-one-9f3c";
+/** The one model the popup asks for. */
+const WAN = "alibaba/wan-3.0/text-to-video";
+const FIELDS = { prompt: "a cat walks in", duration: "5", resolution: "480p" };
 
 test("composePrompt: 本文 stays primary, 補充說明 is appended, either may be empty", () => {
   assert.equal(composePrompt("本文文字", "風格：水墨"), "本文文字\n\n【補充說明】風格：水墨");
@@ -95,52 +111,76 @@ function fakeFetch(steps) {
 const job = (status, extra = {}) => reply(200, { id: "job-1", provider: "pika", status, ...extra });
 
 test("buildGenerateBody maps the form fields onto the /generate body", () => {
-  const body = buildGenerateBody("pika", `  ${KEY}  `, { ...FIELDS, model: ` ${FIELDS.model} ` });
+  const body = buildGenerateBody(`  ${HF_CREDENTIAL}  `, { ...FIELDS, prompt: " a cat walks in " });
   assert.deepEqual(body, {
-    provider: "pika",
-    apiKey: KEY,
-    request: { model: FIELDS.model, prompt: "a cat walks in", durationSec: 3, resolution: "480p" },
+    provider: "higgsfield",
+    apiKey: HF_CREDENTIAL,
+    request: { model: WAN, prompt: "a cat walks in", durationSec: 5, resolution: "480p" },
   });
   // A numeric duration (not just the input's string) maps the same way.
-  assert.equal(buildGenerateBody("fal", KEY, { ...FIELDS, duration: 5 }).request.durationSec, 5);
+  assert.equal(buildGenerateBody(HF_CREDENTIAL, { ...FIELDS, duration: 7 }).request.durationSec, 7);
 });
 
 test("buildGenerateBody omits an empty duration and resolution", () => {
-  const body = buildGenerateBody("fal", KEY, { model: MODELS.fal[0], prompt: "rain", duration: "", resolution: "  " });
-  assert.deepEqual(body.request, { model: MODELS.fal[0], prompt: "rain" });
-  assert.deepEqual(buildGenerateBody("fal", KEY, { model: MODELS.fal[0], prompt: "rain" }).request, {
-    model: MODELS.fal[0],
-    prompt: "rain",
-  });
+  const body = buildGenerateBody(HF_CREDENTIAL, { prompt: "rain", duration: "", resolution: "  " });
+  assert.deepEqual(body.request, { model: WAN, prompt: "rain" });
+  assert.deepEqual(buildGenerateBody(HF_CREDENTIAL, { prompt: "rain" }).request, { model: WAN, prompt: "rain" });
 });
 
-test("buildGenerateBody rejects an unknown provider", () => {
-  assert.throws(() => buildGenerateBody("sora", KEY, FIELDS), /unknown provider/);
-  assert.throws(() => buildGenerateBody("toString", KEY, FIELDS), /unknown provider/);
-  assert.throws(() => buildGenerateBody(undefined, KEY, FIELDS), /unknown provider/);
+test("buildGenerateBody always sends provider \"higgsfield\" and its one model: no argument and no field names another", () => {
+  // Two arguments: the credential and the fields. There is no provider to pass.
+  assert.equal(buildGenerateBody.length, 2);
+  assert.equal(WAN, HIGGSFIELD_MODEL);
+  // Whatever the fields carry — a provider or a model left over from an older popup — the request is Higgsfield's.
+  const leftovers = [
+    {},
+    { provider: "comfy" },
+    { provider: "comfy", model: "wan2.2-ti2v-5b" },
+    { provider: "pika", model: "pika/pika-h3-flex/text-to-video" },
+    { provider: "fal", model: "fal-ai/kling-video/v3/pro/text-to-video" },
+    { model: "" },
+    { model: " " },
+    { provider: undefined, model: undefined },
+  ];
+  for (const extra of leftovers) {
+    const body = buildGenerateBody(HF_CREDENTIAL, { ...FIELDS, ...extra });
+    assert.deepEqual(Object.keys(body), ["provider", "apiKey", "request"], JSON.stringify(extra));
+    assert.equal(body.provider, "higgsfield", JSON.stringify(extra));
+    assert.equal(body.apiKey, HF_CREDENTIAL, JSON.stringify(extra));
+    assert.deepEqual(body.request, { model: WAN, prompt: "a cat walks in", durationSec: 5, resolution: "480p" }, JSON.stringify(extra));
+    assert.equal(/pika|fal|comfy|wan2\.2/.test(JSON.stringify(body)), false, JSON.stringify(extra));
+  }
+  // The call of before brief 018 — a provider first — builds nothing: the name lands where the
+  // credential goes and is refused as one. No provider's name makes a body, known or not.
+  for (const provider of ["comfy", "pika", "fal", "higgsfield", "sora", "toString"]) {
+    assert.throws(() => buildGenerateBody(provider, HF_CREDENTIAL, FIELDS), /^Error: Higgsfield 憑證格式不對/, provider);
+    assert.throws(() => buildGenerateBody(provider, FIELDS), /^Error: Higgsfield 憑證格式不對/, provider);
+  }
+  assert.throws(() => buildGenerateBody(undefined, HF_CREDENTIAL, FIELDS), /API key is required/);
 });
 
-test("buildGenerateBody rejects a missing key, model or prompt", () => {
-  assert.throws(() => buildGenerateBody("pika", "   ", FIELDS), /API key is required/);
-  assert.throws(() => buildGenerateBody("pika", undefined, FIELDS), /API key is required/);
-  assert.throws(() => buildGenerateBody("pika", KEY, { ...FIELDS, model: " " }), /model is required/);
-  assert.throws(() => buildGenerateBody("pika", KEY, { ...FIELDS, prompt: "\n\t" }), /請輸入本文或補充說明/);
-  assert.throws(() => buildGenerateBody("pika", KEY, undefined), /model is required/);
+test("buildGenerateBody rejects a missing key or prompt", () => {
+  assert.throws(() => buildGenerateBody("   ", FIELDS), /API key is required/);
+  assert.throws(() => buildGenerateBody(undefined, FIELDS), /API key is required/);
+  assert.throws(() => buildGenerateBody(HF_CREDENTIAL, { ...FIELDS, prompt: "\n\t" }), /請輸入本文或補充說明/);
+  assert.throws(() => buildGenerateBody(HF_CREDENTIAL, undefined), /請輸入本文或補充說明/);
+  // The model is not a field any more: an empty one is not an error, it is not read (see the test above).
+  assert.equal(buildGenerateBody(HF_CREDENTIAL, { ...FIELDS, model: " " }).request.model, WAN);
 });
 
 test("buildGenerateBody rejects a duration that is not a positive number", () => {
   for (const duration of ["abc", "0", "-2"]) {
-    assert.throws(() => buildGenerateBody("pika", KEY, { ...FIELDS, duration }), /duration must be a positive number/);
+    assert.throws(() => buildGenerateBody(HF_CREDENTIAL, { ...FIELDS, duration }), /duration must be a positive number/);
   }
 });
 
 test("generate posts JSON to /generate and returns the job", async () => {
-  const fetchImpl = fakeFetch([reply(201, { id: "job-1", provider: "pika", status: "queued" })]);
-  const body = buildGenerateBody("pika", KEY, FIELDS);
+  const fetchImpl = fakeFetch([reply(201, { id: "job-1", provider: "higgsfield", status: "queued" })]);
+  const body = buildGenerateBody(HF_CREDENTIAL, FIELDS);
 
   const created = await generate(`${BASE}/`, body, fetchImpl);
 
-  assert.deepEqual(created, { id: "job-1", provider: "pika", status: "queued" });
+  assert.deepEqual(created, { id: "job-1", provider: "higgsfield", status: "queued" });
   assert.equal(fetchImpl.calls.length, 1);
   const { url, init } = fetchImpl.calls[0];
   assert.equal(url, `${BASE}/generate`);
@@ -150,7 +190,7 @@ test("generate posts JSON to /generate and returns the job", async () => {
 });
 
 test("generate surfaces the server's error message, and rejects an answer without an id", async () => {
-  const body = buildGenerateBody("pika", KEY, FIELDS);
+  const body = buildGenerateBody(HF_CREDENTIAL, FIELDS);
   await assert.rejects(generate(BASE, body, fakeFetch([reply(400, { error: "apiKey must be a non-empty string" })])), {
     message: "apiKey must be a non-empty string",
   });
@@ -476,32 +516,31 @@ test("getJob asks /jobs/{id} once; an unknown job rejects with the status", asyn
 const POPUP_HTML = readFileSync(new URL("../popup.html", import.meta.url), "utf8");
 const POPUP_JS = readFileSync(new URL("../popup.js", import.meta.url), "utf8");
 
-test("the six storage keys of earlier versions are still persisted, under the same names", () => {
-  assert.deepEqual(LEGACY_FIELDS, ["serverUrl", "apiKey", "llmBaseUrl", "llmModel", "llmApiKey", "llmMature"]);
-  for (const key of LEGACY_FIELDS) {
-    assert.ok(PERSISTED.includes(key), key);
-    assert.ok(SETTINGS_FIELDS.includes(key), key);
-  }
-  // Everything that moved out of sight into the settings view is persisted as well.
-  for (const key of ["provider", "model", "duration", "resolution"]) {
-    assert.ok(SETTINGS_FIELDS.includes(key), key);
-    assert.ok(PERSISTED.includes(key), key);
-  }
+test("the settings kept in storage are Higgsfield's four; of the six keys of earlier versions only serverUrl is still one", () => {
+  assert.deepEqual(SETTINGS_FIELDS, ["serverUrl", "higgsfieldKey", "duration", "resolution"]);
   assert.deepEqual(DRAFT_FIELDS, ["mainText", "notes", "quickSingle"]);
   assert.deepEqual(PERSISTED, [...SETTINGS_FIELDS, ...DRAFT_FIELDS]);
   assert.equal(new Set(PERSISTED).size, PERSISTED.length);
-  // The model is restored after the provider that would otherwise reset it to its default.
-  assert.ok(PERSISTED.indexOf("provider") < PERSISTED.indexOf("model"));
+  // The six keys of the first versions: the server URL keeps its name (an old install keeps its
+  // server); the other five went with the providers and the LLM they belonged to (brief 018).
+  const legacy = ["serverUrl", "apiKey", "llmBaseUrl", "llmModel", "llmApiKey", "llmMature"];
+  assert.deepEqual(legacy.filter((key) => PERSISTED.includes(key)), ["serverUrl"]);
+  assert.deepEqual(legacy.filter((key) => RETIRED_KEYS.includes(key)), legacy.slice(1));
+  // Neither a provider, nor a model, nor a 分鏡方式 is a setting: there is nothing to restore one from.
+  for (const key of ["provider", "model", "splitMode"]) {
+    assert.equal(PERSISTED.includes(key), false, key);
+    assert.ok(RETIRED_KEYS.includes(key), key);
+  }
+  // A key is kept or retired, never both.
+  assert.deepEqual(PERSISTED.filter((key) => RETIRED_KEYS.includes(key)), []);
 });
 
 test("every persisted key is the id of exactly one popup element, and popup.js persists that list", () => {
   for (const key of PERSISTED) {
     assert.equal(POPUP_HTML.split(`id="${key}"`).length - 1, 1, key);
   }
-  // The keys stay in a password field; the popup takes its list from api.js rather than keeping its own.
-  for (const key of ["apiKey", "llmApiKey"]) {
-    assert.match(POPUP_HTML, new RegExp(`<input id="${key}" type="password"`));
-  }
+  // The credential stays in a password field; the popup takes its list from api.js rather than keeping its own.
+  assert.match(POPUP_HTML, /<input id="higgsfieldKey" type="password"/);
   assert.match(POPUP_JS, /\bPERSISTED\b/);
   assert.match(POPUP_JS, /chrome\.storage\.local/);
   assert.equal(/chrome\.storage\.(sync|session)/.test(POPUP_JS), false);
@@ -515,20 +554,12 @@ test("the popup never builds markup from text: no innerHTML, outerHTML, insertAd
 
 // ---- Two cards, no translation (brief 010) -----------------------------------------------------
 
-test("the persisted fields are the six legacy keys, the settings and the draft — nothing of the translation", () => {
+test("the persisted fields are the settings and the draft — nothing of the translation, and nothing of a retired feature", () => {
   assert.deepEqual(PERSISTED, [
     "serverUrl",
-    "apiKey",
-    "llmBaseUrl",
-    "llmModel",
-    "llmApiKey",
-    "llmMature",
-    "provider",
-    "model",
+    "higgsfieldKey", // brief 015: the Higgsfield credential; since brief 018 the only key there is
     "duration",
     "resolution",
-    "higgsfieldKey", // brief 015: the Higgsfield credential, a setting of its own
-    "splitMode", // brief 016: 分鏡方式 — 懶人 (no LLM) or 智慧 (the user's LLM)
     "mainText",
     "notes",
     "quickSingle",
@@ -538,8 +569,20 @@ test("the persisted fields are the six legacy keys, the settings and the draft �
     // Each one is the id of exactly one element of the popup.
     assert.equal(POPUP_HTML.split(`id="${key}"`).length - 1, 1, key);
   }
-  // What the translation card kept in storage is retired: never persisted again, no element left, deleted on opening.
-  assert.deepEqual(RETIRED_KEYS, ["translationDraft", "defaultTargetLang"]);
+  // What a removed feature kept in storage is retired: never persisted again, no element left, deleted on opening.
+  // Brief 010: the translation card. Brief 018: the provider choice, 分鏡方式, the text LLM and the key pika and fal shared.
+  assert.deepEqual(RETIRED_KEYS, [
+    "translationDraft",
+    "defaultTargetLang",
+    "provider",
+    "model",
+    "splitMode",
+    "apiKey",
+    "llmBaseUrl",
+    "llmModel",
+    "llmApiKey",
+    "llmMature",
+  ]);
   for (const key of RETIRED_KEYS) {
     assert.equal(PERSISTED.includes(key), false, key);
     assert.equal(POPUP_HTML.includes(`id="${key}"`), false, key);
@@ -557,9 +600,13 @@ test("the popup has exactly two cards, 抓出文本 and 製作影片, and nothin
   for (const id of ["targetLang", "translate", "translation", "translationBox", "translateStatus", "translateParts", "copyTranslation", "retryFailed", "copyStatus", "defaultTargetLang"]) {
     assert.equal(POPUP_HTML.includes(`id="${id}"`), false, id);
   }
-  // The settings view keeps both keys, the server URL, 18+ handling and the advanced fold.
-  for (const id of ["serverUrl", "apiKey", "llmApiKey", "llmMature", "settingsAdvanced"]) {
+  // The settings view keeps the server URL, the Higgsfield credential and the advanced fold;
+  // the two keys of the other providers and the LLM's 18+ switch are gone (brief 018).
+  for (const id of ["serverUrl", "higgsfieldKey", "settingsAdvanced"]) {
     assert.equal(POPUP_HTML.split(`id="${id}"`).length - 1, 1, id);
+  }
+  for (const id of ["apiKey", "llmApiKey", "llmMature"]) {
+    assert.equal(POPUP_HTML.includes(`id="${id}"`), false, id);
   }
 });
 
@@ -614,7 +661,7 @@ test("clipText cuts at the limit without splitting a surrogate pair", () => {
 const MANIFEST = JSON.parse(readFileSync(new URL("../manifest.json", import.meta.url), "utf8"));
 const scenesOf = (n) => Array.from({ length: n }, (_, i) => ({ title: `Scene ${i + 1}`, prompt: "x" }));
 
-test("comfy is a local provider with one model; the cloud path stays the default", () => {
+test("comfy is still known to api.js as a local provider with one model; the popup's one provider is higgsfield", () => {
   assert.deepEqual(LOCAL_PROVIDERS, ["comfy"]);
   assert.equal(isLocal("comfy"), true);
   for (const provider of ["pika", "fal", "", "toString", undefined, 7]) {
@@ -622,40 +669,45 @@ test("comfy is a local provider with one model; the cloud path stays the default
   }
   assert.deepEqual(MODELS.comfy, [COMFY_MODEL]);
   assert.deepEqual(Object.keys(MODELS), ["fal", "pika", "comfy", "higgsfield"]); // + higgsfield (brief 015)
-  assert.equal(DEFAULT_PROVIDER, "pika");
+  assert.equal(DEFAULT_PROVIDER, "higgsfield"); // brief 018: not a default among several — the only one
 });
 
-test("buildGenerateBody for comfy needs no key, sends none, and leaves the resolution out", () => {
+test("the local path is gone from buildGenerateBody: no body without a key, none for comfy, and the credential is always in it", () => {
   const fields = { model: "wan2.2-ti2v-5b", prompt: "a cat walks in", duration: "5", resolution: "480p" };
-  const expected = { provider: "comfy", request: { model: "wan2.2-ti2v-5b", prompt: "a cat walks in", durationSec: 5 } };
-  assert.deepEqual(buildGenerateBody("comfy", "", fields), expected);
-  assert.deepEqual(buildGenerateBody("comfy", undefined, fields), expected);
-  // A key stored for a cloud provider is not sent along to the local machine.
-  const withKey = buildGenerateBody("comfy", KEY, fields);
-  assert.deepEqual(withKey, expected);
-  assert.equal(JSON.stringify(withKey).includes(KEY), false);
-  // The rest is validated like any other provider.
-  assert.throws(() => buildGenerateBody("comfy", "", { ...fields, model: " " }), /model is required/);
-  assert.throws(() => buildGenerateBody("comfy", "", { ...fields, prompt: "" }), /請輸入本文或補充說明/);
-  assert.throws(() => buildGenerateBody("comfy", "", { ...fields, duration: "0" }), /duration must be a positive number/);
-  // The cloud providers are unchanged: key required, resolution sent.
-  assert.throws(() => buildGenerateBody("pika", "", FIELDS), /API key is required/);
-  assert.equal(buildGenerateBody("pika", KEY, FIELDS).request.resolution, "480p");
+  // Before brief 018 these calls made a keyless body for the local provider. Now nothing makes one.
+  assert.throws(() => buildGenerateBody("comfy", "", fields), /Higgsfield 憑證格式不對/);
+  assert.throws(() => buildGenerateBody("comfy", undefined, fields), /Higgsfield 憑證格式不對/);
+  assert.throws(() => buildGenerateBody("", fields), /API key is required/);
+  assert.throws(() => buildGenerateBody(undefined, fields), /API key is required/);
+  // With the credential, the fields of a local clip make a Higgsfield request: the local
+  // model's name is dropped, the resolution is sent, and the credential goes with it.
+  const body = buildGenerateBody(HF_CREDENTIAL, fields);
+  assert.deepEqual(body, {
+    provider: "higgsfield",
+    apiKey: HF_CREDENTIAL,
+    request: { model: WAN, prompt: "a cat walks in", durationSec: 5, resolution: "480p" },
+  });
+  // A key of another provider is not a Higgsfield credential, and is not sent in its place.
+  assert.throws(() => buildGenerateBody(KEY, fields), (err) => /Higgsfield 憑證格式不對/.test(err.message) && !err.message.includes(KEY));
+  // The rest is validated as ever.
+  assert.throws(() => buildGenerateBody(HF_CREDENTIAL, { ...fields, prompt: "" }), /請輸入本文或補充說明/);
+  assert.throws(() => buildGenerateBody(HF_CREDENTIAL, { ...fields, duration: "0" }), /duration must be a positive number/);
 });
 
-test("a local batch goes to /batches without an apiKey", async () => {
+test("a batch made from buildGenerateBody goes to /batches as Higgsfield, with the credential — whatever the fields said", async () => {
   const fetchImpl = fakeFetch([reply(201, { id: "batch-1", scenes: [{ id: "s1", status: "queued" }] })]);
-  const built = buildGenerateBody("comfy", KEY, { model: "wan2.2-ti2v-5b", prompt: "scene one", duration: "5", resolution: "720p" });
+  const built = buildGenerateBody(HF_CREDENTIAL, { provider: "comfy", model: "wan2.2-ti2v-5b", prompt: "scene one", duration: "5", resolution: "720p" });
   await createBatch(BASE, {
-    provider: "comfy",
+    provider: built.provider,
     apiKey: built.apiKey,
     model: built.request.model,
     scenes: [{ prompt: built.request.prompt, durationSec: built.request.durationSec, resolution: built.request.resolution }],
   }, fetchImpl);
   assert.deepEqual(JSON.parse(fetchImpl.calls[0].init.body), {
-    provider: "comfy",
-    model: "wan2.2-ti2v-5b",
-    scenes: [{ prompt: "scene one", durationSec: 5 }],
+    provider: "higgsfield",
+    apiKey: HF_CREDENTIAL,
+    model: WAN,
+    scenes: [{ prompt: "scene one", durationSec: 5, resolution: "720p" }],
   });
 });
 
@@ -755,34 +807,35 @@ test("waitBudgetMs: a cloud job keeps its timeout; a local one waits three times
   assert.equal(waitBudgetMs(estimateTime(scenesOf(0), "comfy", 5), 45 * MIN), 45 * MIN);
 });
 
-test("the settings offer the local provider without a key field; the main view is still two cards", () => {
-  // One provider select: fal, pika (still the default) and the local one.
-  const options = [...POPUP_HTML.matchAll(/<option value="(fal|pika|comfy)"( selected)?>/g)].map(([, value, selected]) => [value, Boolean(selected)]);
-  assert.deepEqual(options, [["fal", false], ["pika", true], ["comfy", false]]);
-  assert.match(POPUP_HTML, /<option value="comfy">本機（ComfyUI）<\/option>/);
-
-  // The video key sits in one block that the popup hides for a local provider, with a note in its place.
-  const block = POPUP_HTML.match(/<div id="videoKeyField">([\s\S]*?)\n  <\/div>/);
-  assert.ok(block, "the video key field is one block");
-  for (const id of ["apiKey", "apiKeySaved", "apiKeyClear", "providerName"]) {
-    assert.ok(block[1].includes(`id="${id}"`), id);
+test("the popup has no provider choice and nothing of pika, fal or local generation; the confirm step never shows $0 or a time estimate", () => {
+  // No #provider, no model field, no shared video key, no local note, no model loader, no 全本機模式.
+  const gone = [
+    "provider", "model", "models", "providerName", "videoKeyField", "sharedKeyField", "apiKey", "apiKeySaved", "apiKeyClear",
+    "localNote", "localModels", "hfLink", "hfDownload", "hfCancel", "modelStatus", "hfProgress", "useLocal", "localStackStatus", "planNote",
+  ];
+  for (const id of gone) {
+    assert.equal(POPUP_HTML.includes(`id="${id}"`), false, id);
+    assert.equal(POPUP_JS.includes(`$("${id}")`), false, id);
   }
-  assert.equal(block[1].includes('id="llmApiKey"'), false, "the LLM key is still asked for: /split needs it");
-  assert.match(POPUP_HTML, /<div id="localNote" class="bar warn" hidden>[^<]*不需要影片 API key[^<]*估計[^<]*<\/div>/);
-  assert.match(POPUP_JS, /\$\("videoKeyField"\)\.hidden = local;/);
-  assert.match(POPUP_JS, /\$\("localNote"\)\.hidden = !local;/);
-  // No key is demanded for a local provider, in either path.
-  assert.equal(POPUP_JS.split('!isLocal(provider) && !requireKey("apiKey", NEED_VIDEO_KEY)').length - 1, 2);
-  assert.equal(POPUP_JS.split('requireKey("apiKey"').length - 1, 2, "and nowhere else is the video key required");
+  assert.equal(/#provider\b/.test(POPUP_HTML + POPUP_JS), false);
+  // The one select left is the resolution: there is nothing else to choose between.
+  assert.deepEqual([...POPUP_HTML.matchAll(/<select id="([^"]+)"/g)].map(([, id]) => id), ["resolution"]);
+  // Not a word of the other providers or of local generation, in the markup or in the wiring.
+  for (const source of [POPUP_HTML, POPUP_JS]) {
+    assert.equal(/pika|\bfal\b|fal-ai|comfy|hugging|wan2\.2|TI2V|DGX|Spark|本機|全本機/i.test(source), false);
+    assert.equal(/isLocal|LOCAL_|estimateTime|describeTime|waitBudgetMs|estimateCost|keyFieldFor|\bMODELS\b|DEFAULT_PROVIDER/.test(source), false);
+  }
 
-  // The confirm step: the estimate next to 開始生成, with the note that says it is one.
+  // The confirm step: the header next to 開始生成, and nothing else — no note for a local estimate.
   const confirm = POPUP_HTML.match(/<div id="confirm" hidden>([\s\S]*?)<\/div>\s*<details id="planDetails"/);
   assert.ok(confirm);
-  for (const id of ["planHeader", "planNote", "startBatch"]) {
-    assert.ok(confirm[1].includes(`id="${id}"`), id);
+  assert.deepEqual([...confirm[1].matchAll(/ id="([^"]+)"/g)].map(([, id]) => id), ["planHeader", "startBatch"]);
+  // What it says is whose bill it is — the one string, from api.js. No price is computed, so none can be zero.
+  assert.match(POPUP_JS, /\$\("planHeader"\)\.textContent = chapter\.planned \? `\$\{chapter\.scenes\.length\} 段・\$\{HIGGSFIELD_COST_NOTE\}` : "";/);
+  assert.equal(POPUP_JS.split('$("planHeader").textContent').length - 1, 1, "the header is written in one place");
+  for (const source of [POPUP_HTML, POPUP_JS]) {
+    assert.equal(/\$0|預估時間|估計|預估 ≈|toFixed/.test(source), false);
   }
-  assert.match(POPUP_JS, /describeTime\(time\)/);
-  assert.match(POPUP_JS, /LOCAL_PLAN_NOTE =\s*"估計值/);
   // Generation still starts from that button and nowhere else.
   assert.equal(POPUP_JS.split("batchOp(startBatch)").length - 1, 1);
 
@@ -855,7 +908,7 @@ import {
 import { isLoopbackUrl as serverIsLoopbackUrl } from "../../server/src/llm.ts";
 import { MODEL_FAMILIES } from "../../server/src/model-loader.ts";
 
-test("the local text LLM is the default: Ollama's OpenAI-compatible endpoint on this machine, model configurable", () => {
+test("the text-LLM presets are kept in api.js — Ollama on this machine, OpenRouter in the cloud — and none of it is a field of the popup", () => {
   assert.equal(LOCAL_LLM_BASE_URL, "http://127.0.0.1:11434/v1");
   assert.equal(isLoopbackUrl(LOCAL_LLM_BASE_URL), true);
   assert.ok(LOCAL_LLM_MODEL.length > 0);
@@ -864,17 +917,19 @@ test("the local text LLM is the default: Ollama's OpenAI-compatible endpoint on 
   assert.equal(CLOUD_LLM_MODEL, "deepseek/deepseek-chat");
   assert.equal(isLoopbackUrl(CLOUD_LLM_BASE_URL), false);
 
-  // The settings show both fields, pre-filled with the local default — and outside the 進階 fold.
-  assert.match(POPUP_HTML, new RegExp(`<input id="llmBaseUrl" type="url"[^>]* value="${LOCAL_LLM_BASE_URL.replaceAll(".", "\\.")}">`));
-  assert.ok(POPUP_HTML.includes(`<input id="llmModel" type="text" autocomplete="off" spellcheck="false" value="${LOCAL_LLM_MODEL}">`));
+  // Brief 018: the popup has no LLM field of any kind — no base URL, no model, no key, no preset, no 18+ switch —
+  // and neither default is written anywhere in it.
+  for (const id of ["llmBaseUrl", "llmModel", "llmApiKey", "llmApiKeySaved", "llmApiKeyClear", "llmKeyField", "llmLocalNote", "llmUseLocal", "llmUseCloud", "llmMature", "llmFields"]) {
+    assert.equal(POPUP_HTML.includes(`id="${id}"`), false, id);
+  }
+  for (const source of [POPUP_HTML, POPUP_JS]) {
+    assert.equal(/11434|ollama|openrouter|deepseek|qwen|gguf|Base URL/i.test(source), false);
+    assert.equal(/\$\("llm|llmDefaults|buildLlm|LLM_BASE_URL|LLM_MODEL/.test(source), false);
+  }
+  // The 進階 fold holds what is left to tune: seconds per clip and the resolution.
   const fold = POPUP_HTML.match(/<details id="settingsAdvanced">([\s\S]*?)<\/details>/);
   assert.ok(fold);
-  for (const id of ["llmBaseUrl", "llmModel"]) {
-    assert.equal(fold[1].includes(`id="${id}"`), false, `${id} is visible without opening 進階`);
-  }
-  for (const id of ["provider", "model", "duration", "resolution"]) {
-    assert.ok(fold[1].includes(`id="${id}"`), id);
-  }
+  assert.deepEqual([...fold[1].matchAll(/ id="([^"]+)"/g)].map(([, id]) => id), ["duration", "resolution"]);
   // No uncensored model is named anywhere in the extension: the model id is the user's to fill in.
   for (const source of [POPUP_HTML, POPUP_JS, readFileSync(new URL("../api.js", import.meta.url), "utf8")]) {
     assert.equal(/uncensored|abliterat|nsfw/i.test(source), false);
@@ -1027,7 +1082,7 @@ test("describeDownload: progress with size, percent, speed and an estimated time
   }
 });
 
-test("describeModels: installed means usable; otherwise what is missing — and the popup offers what the server supports", () => {
+test("describeModels: installed means usable; otherwise what is missing — and api.js lists what the server's whitelist can load", () => {
   const family = {
     id: "wan2.2-ti2v-5b",
     label: "Wan2.2 TI2V-5B",
@@ -1048,51 +1103,32 @@ test("describeModels: installed means usable; otherwise what is missing — and 
   // The size the settings quote is the whitelist's: the three files, not the repository.
   const total = MODEL_FAMILIES[0].files.reduce((sum, file) => sum + file.bytes, 0);
   assert.equal(formatBytes(total), "18.1 GB");
-  assert.ok(POPUP_HTML.includes("三個檔案約 18 GB"));
+  // Brief 018: the popup no longer offers the download, so it no longer quotes the size.
+  assert.equal(/18 GB|三個檔案/.test(POPUP_HTML), false);
 });
 
-test("the settings: no key field for a local LLM, none for local video, a link box for the model — still two cards", () => {
-  // The LLM key sits in one block that the popup hides when the base URL is on this machine.
-  const block = POPUP_HTML.match(/<div id="llmKeyField">([\s\S]*?)\n  <\/div>/);
-  assert.ok(block, "the LLM key field is one block");
-  for (const id of ["llmApiKey", "llmApiKeySaved", "llmApiKeyClear"]) {
-    assert.ok(block[1].includes(`id="${id}"`), id);
-  }
-  assert.match(POPUP_JS, /\$\("llmKeyField"\)\.hidden = localLlm;/);
-  assert.match(POPUP_JS, /\$\("llmLocalNote"\)\.hidden = !localLlm;/);
-  assert.match(POPUP_HTML, /<div id="llmLocalNote" class="note" hidden>[^<]*不需要 API key[^<]*<\/div>/);
-  // The key is demanded through buildLlm's rule and nowhere else: no unconditional requireKey("llmApiKey").
-  assert.equal(POPUP_JS.includes('requireKey("llmApiKey"'), false);
-  assert.match(POPUP_JS, /return buildLlm\(\$\("llmApiKey"\)\.value, \$\("llmBaseUrl"\)\.value, \$\("llmModel"\)\.value\);/);
+test("the settings: one secret field — the Higgsfield credential — no model loader, no LLM key; still two cards, nothing new asked of Chrome", () => {
+  // Exactly one password field in the whole popup, and exactly one input that is a key.
+  assert.equal(POPUP_HTML.split('type="password"').length - 1, 1);
+  assert.match(POPUP_HTML, /<input id="higgsfieldKey" type="password"/);
+  assert.deepEqual([...POPUP_HTML.matchAll(/<input id="([^"]+)"/g)].map(([, id]) => id), ["quickSingle", "serverUrl", "higgsfieldKey", "duration"]);
+  // It is the only key ever demanded: in the two places a request is built, and nowhere else.
+  assert.match(POPUP_JS, /const KEY_ID = "higgsfieldKey";/);
+  assert.equal(POPUP_JS.split("requireKey(KEY_ID, NEED_HIGGSFIELD_KEY)").length - 1, 2);
+  assert.equal(POPUP_JS.split("requireKey(").length - 1, 3, "the definition and those two calls");
+  // And the only one a request is built from.
+  assert.equal(POPUP_JS.split("buildGenerateBody($(KEY_ID).value, {").length - 1, 2);
+  assert.equal(POPUP_JS.split("buildGenerateBody(").length - 1, 2);
 
-  // Models by Hugging Face link: one block, shown for the local provider only, with progress and a cancel button.
-  const models = POPUP_HTML.match(/<div id="localModels" hidden>([\s\S]*?)\n  <\/div>/);
-  assert.ok(models, "the model loader is one block, hidden until the local provider is chosen");
-  for (const id of ["hfLink", "hfDownload", "hfCancel", "modelStatus", "hfProgress"]) {
-    assert.ok(models[1].includes(`id="${id}"`), id);
-  }
-  assert.match(POPUP_JS, /\$\("localModels"\)\.hidden = !local;/);
-  // The link box is not a key and is not kept.
-  assert.equal(PERSISTED.includes("hfLink"), false);
-  assert.equal(models[1].includes('type="password"'), false);
+  // No model loader: nothing to paste a link into, nothing to download, no route for it.
+  assert.equal(/listModels|downloadModel|cancelModelDownload|describeModels|describeDownload|\/models/.test(POPUP_JS), false);
+  assert.equal(/huggingface/i.test(POPUP_JS + POPUP_HTML), false);
 
-  // One click to the zero-key setup; the 18+ note carries the caveat for unfiltered local models.
-  assert.match(POPUP_HTML, /<button id="useLocal" type="button">[^<]*不需要任何 API key<\/button>/);
-  assert.match(POPUP_HTML, /不內建、不推薦、也不會下載任何無審查模型/);
-  assert.match(POPUP_HTML, /法律與道德責任由使用者自負/);
-
-  // Exactly three password fields in the whole popup — the two cloud keys and, since brief 015,
-  // the Higgsfield credential — and still two cards.
-  assert.equal(POPUP_HTML.split('type="password"').length - 1, 3);
-  for (const id of ["apiKey", "llmApiKey", "higgsfieldKey"]) {
-    assert.match(POPUP_HTML, new RegExp(`<input id="${id}" type="password"`));
-  }
   assert.equal(POPUP_HTML.split("<section").length - 1, 2);
   assert.equal(POPUP_HTML.split('class="card"').length - 1, 2);
-  // Nothing new is asked of Chrome: the popup talks to the server, and the server to Hugging Face.
+  // Nothing new is asked of Chrome: the popup talks to the server, and only the server to anyone else.
   assert.deepEqual(MANIFEST.host_permissions, ["http://127.0.0.1/*", "http://localhost/*"]);
   assert.equal(JSON.stringify(MANIFEST).includes("huggingface"), false);
-  assert.equal(/huggingface\.co\/(?!Wan-AI\/Wan2\.2-TI2V-5B")/.test(POPUP_JS), false, "popup.js never calls Hugging Face itself");
 });
 
 // ---- The real popup.js, driven on a stub DOM ---------------------------------------------------------
@@ -1214,176 +1250,212 @@ async function openPopup(name, stored, respond, extraGlobals = {}) {
   return { $: (id) => elements.get(id), storage, requests, tabs, settle, close: restoreGlobals };
 }
 
-/** A ViVid server that is up, makes a plan for any `/split`, and has the model list of a Spark with nothing downloaded yet. */
-function localServer(models = {}) {
-  const info = {
-    configured: true,
-    modelsDir: "/home/me/ComfyUI/models",
-    families: [{ id: "wan2.2-ti2v-5b", label: "Wan2.2 TI2V-5B", totalBytes: 18_144_966_705, installed: false, files: [{ present: false }, { present: false }, { present: false }] }],
-    download: null,
-    ...models,
-  };
-  return ({ method, path }) => {
+/**
+ * A ViVid server that is up, as the Higgsfield-only popup needs it: `/health`, and `/split-lazy`
+ * answered by the server's real chunker. Everything else is a 404 — in particular `/split`
+ * (the text LLM) and `/models` (local weights), which the popup has no business asking.
+ */
+function vividServer() {
+  return ({ method, path, body }) => {
     if (path === "/health") {
-      return [200, { ok: true, providers: ["fal", "pika", "comfy"] }];
+      return [200, { ok: true, providers: ["fal", "pika", "comfy", "higgsfield"] }];
     }
-    if (path === "/split") {
-      return [200, PLAN];
-    }
-    if (path === "/models") {
-      return [200, info];
-    }
-    if (path === "/models/download" && method === "POST") {
-      info.download = { ...DOWNLOAD, status: "done", receivedBytes: 0, totalBytes: 0 };
-      info.families[0].installed = true;
-      return [200, { download: info.download }];
+    if (method === "POST" && path === "/split-lazy") {
+      return [200, lazySplit(body.text, { maxScenes: body.maxScenes, charsPerScene: body.charsPerScene })];
     }
     return [404, { error: `unscripted ${method} ${path}` }];
   };
 }
 
-test("popup, fresh install: a scene plan is made with no key anywhere — nothing asks for one, nothing sends one", async (t) => {
-  const popup = await openPopup("fresh", {}, localServer());
+/** A ViVid server for the popup: `vividServer()`, with `extra` asked first (`/generate`, `/batches`, …). */
+function serverWith(extra) {
+  const base = vividServer();
+  return (request) => extra(request) ?? base(request);
+}
+
+/** A ViVid server whose jobs and batches fail at once (so nothing waits), for `reason`. */
+function failingServer(reason = "stopped by the test") {
+  return serverWith(({ method, path, body }) => {
+    if (method === "POST" && path === "/generate") {
+      return [201, { id: "job-x", provider: body.provider, status: "failed", error: reason }];
+    }
+    if (method === "POST" && path === "/batches") {
+      return [201, { id: "batch-x", scenes: body.scenes.map((_, i) => ({ id: `s${i + 1}`, status: "failed", error: reason })) }];
+    }
+    return undefined;
+  });
+}
+
+/**
+ * What a popup asked for that the Higgsfield-only flow must never ask: the routes of the text
+ * LLM and of the local models, a request that names another provider, and a `/generate` or
+ * `/batches` without a credential (the keyless local path).
+ */
+function strayRequests(popup) {
+  return popup.requests
+    .filter(({ path, body }) => {
+      const generating = path === "/generate" || path === "/batches";
+      return (
+        /^\/(split|models)(\/|$)/.test(path) ||
+        (body !== undefined && Object.hasOwn(body, "provider") && body.provider !== "higgsfield") ||
+        (generating && body?.provider !== "higgsfield") ||
+        (generating && !(typeof body?.apiKey === "string" && body.apiKey !== "")) ||
+        /pika|comfy|wan2\.2|11434|openrouter|"llm"|"mature"/i.test(JSON.stringify(body ?? {}))
+      );
+    })
+    .map(({ method, path }) => `${method} ${path}`);
+}
+
+/** What the lazy chunker makes of `text`, as the popup keeps it: one plan of at most 20 scenes. */
+const lazyScenes = (text) => lazySplit(text, { maxScenes: 21 }).scenes.slice(0, 20);
+
+test("popup, fresh install: one path — nothing of a provider, a model or an LLM is on screen, in storage or on the wire", async (t) => {
+  const popup = await openPopup("fresh", {}, failingServer());
   t.after(popup.close);
   const { $ } = popup;
 
-  // Since brief 016 a fresh install starts in 懶人 (no LLM at all — its own tests are further down);
-  // this one is about the LLM path, so 智慧 is chosen first. Everything below is as it was.
-  $("splitMode").value = "llm";
-  await $("splitMode").fire("change");
+  // What popup.html does not declare, popup.js cannot show: none of these elements exists.
+  for (const id of ["provider", "model", "apiKey", "useLocal", "localModels", "hfLink", "splitMode", "llmBaseUrl", "llmModel", "llmApiKey", "llmMature", "planNote"]) {
+    assert.equal($(id), undefined, id);
+  }
+  // What does: the server, the account, the credential, seconds and resolution.
+  assert.equal($("serverUrl").value, BASE);
+  assert.equal($("higgsfieldKey").value, "");
+  assert.equal($("higgsfieldKeySaved").textContent, "尚未設定");
+  assert.equal($("higgsfieldKeyField").hidden, false, "the credential field is not behind a provider choice");
+  assert.equal($("duration").value, "5");
+  assert.equal($("resolution").value, "480p");
+  assert.equal($("accountLogin").hidden, false);
 
-  // The LLM fields show the local default; the key block is hidden, with the note in its place.
-  assert.equal($("llmBaseUrl").value, LOCAL_LLM_BASE_URL);
-  assert.equal($("llmModel").value, LOCAL_LLM_MODEL);
-  assert.equal($("llmApiKey").value, "");
-  assert.equal($("llmKeyField").hidden, true);
-  assert.equal($("llmLocalNote").hidden, false);
+  // Opening asked the server one thing, and wrote nothing down.
+  assert.deepEqual(popup.requests.map((request) => `${request.method} ${request.path}`), ["GET /health"]);
+  assert.equal($("healthResult").textContent, "連線正常", "the server's other providers are not listed");
+  assert.equal($("serverDown").hidden, true);
+  assert.deepEqual(popup.storage, {});
+  assert.equal($("estimate").textContent, "產生分鏡不會呼叫任何 LLM，也不花錢；影片要等你按下「開始生成」才開始計費。");
 
-  $("mainText").value = SPLIT_BODY.text;
-  $("llmMature").value = "off";
+  // A plan needs no key: it goes straight to the server — the settings do not open to demand anything.
+  const text = chapterOf(2);
+  $("mainText").value = text;
   await $("makeVideo").fire("click");
   await popup.settle();
-
-  // It went straight to the server — the settings did not open to demand a key.
   assert.equal($("settingsView").hidden, true);
   assert.equal($("settingsNotice").textContent, "");
-  const split = popup.requests.filter((request) => request.path === "/split");
-  assert.equal(split.length, 1);
-  assert.deepEqual(split[0].body, { text: SPLIT_BODY.text, llm: { baseUrl: LOCAL_LLM_BASE_URL, model: LOCAL_LLM_MODEL }, mature: "off" });
+  assert.deepEqual(popup.requests.slice(1), [{ method: "POST", path: "/split-lazy", body: { text, maxScenes: 21 } }]);
   assert.match($("chapterStatus").textContent, /^分鏡好了/);
   assert.equal($("confirm").hidden, false);
   // Nothing was generated: a plan is only a plan until 開始生成.
   assert.equal(popup.requests.some((request) => request.path === "/batches" || request.path === "/generate"), false);
   // And no key was written to storage along the way.
   assert.equal(Object.keys(popup.storage).some((key) => /key/i.test(key)), false);
+  assert.deepEqual(Object.keys(popup.storage), ["chapterDraft"]);
+  assert.deepEqual(strayRequests(popup), []);
 });
 
-test("popup, 全本機模式: one click selects local video and the local LLM; the model is then loaded by pasting a link", async (t) => {
-  const popup = await openPopup("local", { llmBaseUrl: CLOUD_LLM_BASE_URL, llmModel: CLOUD_LLM_MODEL, llmApiKey: LLM_KEY, apiKey: KEY }, localServer());
+test("popup, an install left on 全本機模式 (comfy, the local LLM, 智慧): it opens on Higgsfield — the saved local settings are ignored and deleted, and no local route is asked", async (t) => {
+  // What 全本機模式 wrote before brief 018, plus the text that was being worked on.
+  const stored = {
+    provider: "comfy",
+    model: "wan2.2-ti2v-5b",
+    duration: "5",
+    splitMode: "llm",
+    llmBaseUrl: LOCAL_LLM_BASE_URL,
+    llmModel: LOCAL_LLM_MODEL,
+    llmMature: "off",
+    mainText: chapterOf(2),
+  };
+  const popup = await openPopup("was-local", stored, failingServer());
   t.after(popup.close);
   const { $ } = popup;
 
-  // This install was on the cloud: both key fields show, the model block does not.
-  assert.equal($("provider").value, "pika");
-  assert.equal($("llmBaseUrl").value, CLOUD_LLM_BASE_URL);
-  assert.equal($("llmKeyField").hidden, false);
-  assert.equal($("videoKeyField").hidden, false);
-  assert.equal($("localModels").hidden, true);
+  // The local settings are gone from storage; what is still a setting stays.
+  assert.deepEqual(popup.storage, { duration: "5", mainText: stored.mainText });
+  // The main view speaks of Higgsfield's bill, never of 本機 or $0.
+  assert.equal($("estimate").textContent, "產生分鏡不會呼叫任何 LLM，也不花錢；影片要等你按下「開始生成」才開始計費。");
+  assert.equal($("higgsfieldKeyField").hidden, false);
 
+  // The settings, opened: the account is asked about, the local model list is not.
   await $("openSettings").fire("click");
-  await $("useLocal").fire("click");
   await popup.settle();
-
-  assert.equal($("provider").value, "comfy");
-  assert.equal($("model").value, "wan2.2-ti2v-5b");
-  assert.equal($("duration").value, "5");
-  assert.equal($("llmBaseUrl").value, LOCAL_LLM_BASE_URL);
-  assert.equal($("llmModel").value, LOCAL_LLM_MODEL);
-  // No key field is left on screen: not for the video, not for the LLM.
-  assert.equal($("videoKeyField").hidden, true);
-  assert.equal($("llmKeyField").hidden, true);
-  assert.equal($("localModels").hidden, false);
-  assert.match($("localStackStatus").textContent, /不需要任何 API key/);
-  // The choice is kept; the stored cloud keys are not touched (and not sent — see below).
-  assert.equal(popup.storage.provider, "comfy");
-  assert.equal(popup.storage.llmBaseUrl, LOCAL_LLM_BASE_URL);
-  assert.equal(popup.storage.llmModel, LOCAL_LLM_MODEL);
-  assert.equal(popup.storage.duration, "5");
-  assert.equal(popup.storage.llmApiKey, LLM_KEY);
-
-  // The model list came from the server: not installed yet.
-  assert.equal($("modelStatus").textContent, "wan2.2-ti2v-5b：尚未安裝（缺 3 / 3 個檔案，整組約 18.1 GB）");
-  assert.equal($("hfCancel").hidden, true);
-
-  // Paste a link, press 下載: the link goes to the server as typed, and the status follows the server's answer.
-  $("hfLink").value = "https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B";
-  await $("hfDownload").fire("click");
-  await popup.settle();
-  const download = popup.requests.filter((request) => request.path === "/models/download");
-  assert.deepEqual(download, [{ method: "POST", path: "/models/download", body: { url: "https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B" } }]);
-  assert.equal($("hfProgress").textContent, "模型已經在這台機器上，沒有重新下載");
-  assert.equal($("modelStatus").textContent, "wan2.2-ti2v-5b：已安裝，可以使用");
-  assert.equal($("hfDownload").disabled, false);
-
-  // Back in the main view, the plan is made keyless: the stored OpenRouter key stays home.
+  assert.deepEqual(popup.requests.map((request) => `${request.method} ${request.path}`), ["GET /health", "GET /auth/status"]);
   await $("closeSettings").fire("click");
-  $("mainText").value = SPLIT_BODY.text;
+
+  // 製作影片: the plan comes from /split-lazy. The path that asked the local LLM (and, before a
+  // local batch, tried to unload it — the error in the owner's screenshot) is not taken.
   await $("makeVideo").fire("click");
   await popup.settle();
-  const split = popup.requests.filter((request) => request.path === "/split");
-  assert.equal(split.length, 1);
-  assert.deepEqual(split[0].body.llm, { baseUrl: LOCAL_LLM_BASE_URL, model: LOCAL_LLM_MODEL });
-  for (const request of popup.requests) {
-    assert.equal(JSON.stringify(request).includes(LLM_KEY), false);
-    assert.equal(JSON.stringify(request).includes(KEY), false);
-  }
+  const scenes = lazyScenes(stored.mainText);
+  assert.equal(scenes.length, 2);
+  assert.equal($("planHeader").textContent, "2 段・費用以 Higgsfield 帳單為準");
+  assert.equal(/本機|\$0|估計|分鐘/.test($("planHeader").textContent), false);
+  assert.equal(popup.requests.some((request) => request.path === "/split"), false);
+
+  // 開始生成 without a credential: nothing goes out keyless — the settings open on the Higgsfield field.
+  await $("startBatch").fire("click");
+  await popup.settle();
+  assert.equal($("settingsView").hidden, false);
+  assert.match($("settingsNotice").textContent, /^還沒有 Higgsfield 憑證/);
+  assert.equal(popup.requests.some((request) => request.path === "/batches"), false);
+
+  $("higgsfieldKey").value = HF_CREDENTIAL;
+  await $("higgsfieldKey").fire("input");
+  await $("closeSettings").fire("click");
+  await $("startBatch").fire("click");
+  await popup.settle();
+  assert.deepEqual(popup.requests.filter((request) => request.path === "/batches").map((request) => request.body), [
+    { provider: "higgsfield", apiKey: HF_CREDENTIAL, model: WAN, scenes: scenes.map(({ prompt }) => ({ prompt, durationSec: 5, resolution: "480p" })) },
+  ]);
+  assert.deepEqual(strayRequests(popup), []);
+  // Nothing the session stored brings the local path back on the next open.
+  assert.deepEqual(Object.keys(popup.storage).sort(), ["chapterDraft", "duration", "higgsfieldKey", "mainText"]);
 });
 
-test("popup, an install from before the local default: a stored LLM key keeps it on OpenRouter, and a cloud LLM still demands its key", async (t) => {
-  // Before brief 014 the base URL and model were stored only when edited: this install has just its key.
-  const legacy = await openPopup("legacy", { llmApiKey: LLM_KEY }, localServer());
-  t.after(legacy.close);
-  assert.equal(legacy.$("llmBaseUrl").value, CLOUD_LLM_BASE_URL);
-  assert.equal(legacy.$("llmModel").value, CLOUD_LLM_MODEL);
-  assert.equal(legacy.$("llmKeyField").hidden, false);
-  // …and that is now written down, so clearing the key later does not move it to another LLM.
-  assert.equal(legacy.storage.llmBaseUrl, CLOUD_LLM_BASE_URL);
-  assert.equal(legacy.storage.llmModel, CLOUD_LLM_MODEL);
-  legacy.$("mainText").value = SPLIT_BODY.text;
-  await legacy.$("makeVideo").fire("click");
-  await legacy.settle();
-  assert.deepEqual(legacy.requests.find((request) => request.path === "/split")?.body.llm, SPLIT_BODY.llm);
-  legacy.close();
+test("popup, an install with a pika key and an OpenRouter key: neither is read, shown or sent — both are deleted on opening, and neither stands in for the Higgsfield credential", async (t) => {
+  const stored = { apiKey: KEY, llmApiKey: LLM_KEY, llmBaseUrl: CLOUD_LLM_BASE_URL, llmModel: CLOUD_LLM_MODEL, provider: "pika", model: "pika/pika-h3-flex/text-to-video", duration: "3", serverUrl: BASE };
+  const popup = await openPopup("was-cloud", stored, failingServer());
+  t.after(popup.close);
+  const { $ } = popup;
 
-  // A cloud base URL without a key: the settings open on the key field, and nothing is sent.
-  const keyless = await openPopup("keyless", { llmBaseUrl: CLOUD_LLM_BASE_URL }, localServer());
-  t.after(keyless.close);
-  keyless.$("mainText").value = SPLIT_BODY.text;
-  await keyless.$("makeVideo").fire("click");
-  await keyless.settle();
-  assert.equal(keyless.requests.some((request) => request.path === "/split"), false);
-  assert.equal(keyless.$("settingsView").hidden, false);
-  assert.match(keyless.$("settingsNotice").textContent, /需要 API key/);
-  assert.equal(keyless.$("llmKeyField").hidden, false);
+  // Both keys are gone from storage: no field is left that could show or clear them.
+  assert.deepEqual(popup.storage, { duration: "3", serverUrl: BASE });
+  assert.equal(JSON.stringify(popup.storage).includes(KEY), false);
+  assert.equal(JSON.stringify(popup.storage).includes(LLM_KEY), false);
+  // The clip length the user chose is one Wan 3.0 takes, so it is kept.
+  assert.equal($("duration").value, "3");
+  assert.equal($("higgsfieldKey").value, "", "the pika key was not moved into the Higgsfield field");
+  assert.equal($("higgsfieldKeySaved").textContent, "尚未設定");
 
-  // Typing a local base URL instead makes the key field go away, and the plan goes through.
-  keyless.$("llmBaseUrl").value = "http://localhost:11434/v1";
-  await keyless.$("llmBaseUrl").fire("input");
-  assert.equal(keyless.$("llmKeyField").hidden, true);
-  await keyless.$("closeSettings").fire("click");
-  await keyless.$("makeVideo").fire("click");
-  await keyless.settle();
-  assert.deepEqual(keyless.requests.find((request) => request.path === "/split")?.body.llm, {
-    baseUrl: "http://localhost:11434/v1",
-    model: CLOUD_LLM_MODEL, // the model field still holds what was shown; only the URL was changed
-  });
+  // A single clip: the Higgsfield credential is asked for — a pika key in storage was not a way around it.
+  $("quickSingle").checked = true;
+  await $("quickSingle").fire("change");
+  $("mainText").value = "a cat walks in";
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  assert.equal($("settingsView").hidden, false);
+  assert.match($("settingsNotice").textContent, /^還沒有 Higgsfield 憑證/);
+  assert.equal(popup.requests.some((request) => request.path === "/generate"), false);
+
+  // With one, the clip is Higgsfield's, at the length that was kept.
+  $("higgsfieldKey").value = HF_CREDENTIAL;
+  await $("higgsfieldKey").fire("input");
+  await $("closeSettings").fire("click");
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  assert.deepEqual(popup.requests.filter((request) => request.path === "/generate").map((request) => request.body), [
+    { provider: "higgsfield", apiKey: HF_CREDENTIAL, request: { model: WAN, prompt: "a cat walks in", durationSec: 3, resolution: "480p" } },
+  ]);
+  for (const request of popup.requests) {
+    assert.equal(JSON.stringify(request).includes(KEY), false, `${request.method} ${request.path}`);
+    assert.equal(JSON.stringify(request).includes(LLM_KEY), false, `${request.method} ${request.path}`);
+  }
+  assert.deepEqual(strayRequests(popup), []);
 });
 
 // ---- Found in review before the first commit -------------------------------------------------------
 
-test("an emptied Base URL means the same thing now and on the next open — never \"local\" on screen and the cloud on the wire", async (t) => {
+test("an emptied Base URL is read by one rule — buildLlm sends what llmDefaults says (kept in api.js; the popup has no such field)", () => {
   // With an LLM key stored, an install without a base URL is a cloud install (llmDefaults). The
-  // request and the settings follow that same rule while the field is empty.
+  // request follows that same rule while the field is empty.
   assert.deepEqual(buildLlm(LLM_KEY, "", ""), { apiKey: LLM_KEY, baseUrl: CLOUD_LLM_BASE_URL, model: CLOUD_LLM_MODEL });
   assert.deepEqual(buildLlm(LLM_KEY, "   ", "my/model"), { apiKey: LLM_KEY, baseUrl: CLOUD_LLM_BASE_URL, model: "my/model" });
   for (const [key, base, model] of [[LLM_KEY, "", ""], ["", "", ""], [LLM_KEY, "", "m"], ["", " ", "m"]]) {
@@ -1391,49 +1463,8 @@ test("an emptied Base URL means the same thing now and on the next open — neve
     const { apiKey: _apiKey, ...sent } = buildLlm(key, base, model);
     assert.deepEqual(sent, defaults, JSON.stringify([key, base, model]));
   }
-
-  const popup = await openPopup("emptied", { llmBaseUrl: CLOUD_LLM_BASE_URL, llmModel: CLOUD_LLM_MODEL, llmApiKey: LLM_KEY }, localServer());
-  t.after(popup.close);
-  const { $ } = popup;
-  await $("openSettings").fire("click");
-  $("llmBaseUrl").value = "";
-  await $("llmBaseUrl").fire("input");
-  await $("llmBaseUrl").fire("change");
-  await popup.settle();
-  // The popup does not claim the text stays on this machine: the key field is still there.
-  assert.equal($("llmKeyField").hidden, false);
-  assert.equal($("llmLocalNote").hidden, true);
-
-  await $("closeSettings").fire("click");
-  $("mainText").value = SPLIT_BODY.text;
-  await $("makeVideo").fire("click");
-  await popup.settle();
-  const sentNow = popup.requests.find((request) => request.path === "/split")?.body.llm;
-  assert.deepEqual(sentNow, { apiKey: LLM_KEY, baseUrl: CLOUD_LLM_BASE_URL, model: CLOUD_LLM_MODEL });
-  popup.close();
-
-  // The next open, from what that session left in storage: the same LLM, shown the same way.
-  const reopened = await openPopup("emptied-reopened", popup.storage, localServer());
-  t.after(reopened.close);
-  assert.equal(reopened.$("llmBaseUrl").value, CLOUD_LLM_BASE_URL);
-  assert.equal(reopened.$("llmKeyField").hidden, false);
-  reopened.$("mainText").value = SPLIT_BODY.text;
-  await reopened.$("makeVideo").fire("click");
-  await reopened.settle();
-  assert.deepEqual(reopened.requests.find((request) => request.path === "/split")?.body.llm, sentNow);
-  reopened.close();
-
-  // Without a stored key the empty field is the local default, on screen and on the wire.
-  const keyless = await openPopup("emptied-keyless", { llmBaseUrl: "http://localhost:8080/v1", llmModel: "m" }, localServer());
-  t.after(keyless.close);
-  keyless.$("llmBaseUrl").value = "";
-  await keyless.$("llmBaseUrl").fire("input");
-  assert.equal(keyless.$("llmKeyField").hidden, true);
-  assert.equal(keyless.$("llmLocalNote").hidden, false);
-  keyless.$("mainText").value = SPLIT_BODY.text;
-  await keyless.$("makeVideo").fire("click");
-  await keyless.settle();
-  assert.deepEqual(keyless.requests.find((request) => request.path === "/split")?.body.llm, { baseUrl: LOCAL_LLM_BASE_URL, model: "m" });
+  // Without a stored key the empty field is the local default.
+  assert.deepEqual(buildLlm("", "", "m"), { baseUrl: LOCAL_LLM_BASE_URL, model: "m" });
 });
 
 // ---- Higgsfield API provider: BYOK, Wan 3.0 text-to-video (brief 015) -------------------------------
@@ -1450,31 +1481,29 @@ import {
 import {
   HIGGSFIELD_DEFAULTS,
   HIGGSFIELD_LIMITS,
-  HIGGSFIELD_MODEL,
+  HIGGSFIELD_MODEL as ADAPTER_HIGGSFIELD_MODEL,
   parseHiggsfieldCredential,
 } from "../../../packages/providers/src/higgsfield.ts";
 
-// Not real: made up for these tests.
-const HF_CREDENTIAL = "hf-test-key-id-0001:hf-test-SECRET-not-a-real-one-9f3c";
-const HF_FIELDS = { model: "alibaba/wan-3.0/text-to-video", prompt: "a cat walks in", duration: "5", resolution: "480p" };
 const API_JS_SOURCE = readFileSync(new URL("../api.js", import.meta.url), "utf8");
 
-test("higgsfield is a cloud provider with one model and a credential field of its own; the default provider is still pika", () => {
+test("higgsfield is a cloud provider with one model and a credential field of its own; it is the popup's one provider", () => {
   assert.equal(HIGGSFIELD, "higgsfield");
-  assert.deepEqual(MODELS.higgsfield, [HIGGSFIELD_MODEL]);
+  assert.deepEqual(MODELS.higgsfield, [ADAPTER_HIGGSFIELD_MODEL]);
   assert.deepEqual(MODELS.higgsfield, ["alibaba/wan-3.0/text-to-video"]);
-  assert.equal(DEFAULT_PROVIDER, "pika");
+  assert.equal(HIGGSFIELD_MODEL, ADAPTER_HIGGSFIELD_MODEL, "the model the popup asks for is the adapter's");
+  assert.equal(DEFAULT_PROVIDER, HIGGSFIELD);
   assert.equal(isLocal("higgsfield"), false);
   assert.deepEqual(LOCAL_PROVIDERS, ["comfy"]);
 
-  // Its credential is a setting of its own; the six legacy keys keep their names and their order.
+  // Its credential is a setting of its own — since brief 018 the only key that is one.
   assert.equal(keyFieldFor("higgsfield"), "higgsfieldKey");
   assert.equal(keyFieldFor("pika"), "apiKey");
   assert.equal(keyFieldFor("fal"), "apiKey");
   assert.equal(keyFieldFor("comfy"), "");
   assert.ok(SETTINGS_FIELDS.includes("higgsfieldKey"));
   assert.ok(PERSISTED.includes("higgsfieldKey"));
-  assert.deepEqual(PERSISTED.slice(0, 6), LEGACY_FIELDS);
+  assert.deepEqual(PERSISTED.filter((key) => /key/i.test(key)), ["higgsfieldKey"]);
 
   // The limits are the adapter's; the popup starts a clip at the adapter's default length.
   assert.equal(POPUP_HIGGSFIELD_LIMITS.minDurationSec, HIGGSFIELD_LIMITS.minDurationSec);
@@ -1531,27 +1560,27 @@ test("isHiggsfieldKey: the popup and the adapter agree on what a keyId:secret is
 });
 
 test("buildGenerateBody for higgsfield: the credential goes out as apiKey; a malformed one, and anything outside Wan 3.0's limits, stops here", () => {
-  assert.deepEqual(buildGenerateBody("higgsfield", `  ${HF_CREDENTIAL} `, HF_FIELDS), {
+  assert.deepEqual(buildGenerateBody(`  ${HF_CREDENTIAL} `, FIELDS), {
     provider: "higgsfield",
     apiKey: HF_CREDENTIAL,
     request: { model: "alibaba/wan-3.0/text-to-video", prompt: "a cat walks in", durationSec: 5, resolution: "480p" },
   });
   // Every resolution of the select, and both ends of the duration.
   for (const resolution of ["480p", "720p", "1080p"]) {
-    assert.equal(buildGenerateBody("higgsfield", HF_CREDENTIAL, { ...HF_FIELDS, resolution }).request.resolution, resolution);
+    assert.equal(buildGenerateBody(HF_CREDENTIAL, { ...FIELDS, resolution }).request.resolution, resolution);
   }
-  assert.equal(buildGenerateBody("higgsfield", HF_CREDENTIAL, { ...HF_FIELDS, duration: "2" }).request.durationSec, 2);
-  assert.equal(buildGenerateBody("higgsfield", HF_CREDENTIAL, { ...HF_FIELDS, duration: 30 }).request.durationSec, 30);
+  assert.equal(buildGenerateBody(HF_CREDENTIAL, { ...FIELDS, duration: "2" }).request.durationSec, 2);
+  assert.equal(buildGenerateBody(HF_CREDENTIAL, { ...FIELDS, duration: 30 }).request.durationSec, 30);
   // An emptied duration or resolution is left out: the adapter's defaults apply (5 s, 480p).
-  assert.deepEqual(buildGenerateBody("higgsfield", HF_CREDENTIAL, { ...HF_FIELDS, duration: "", resolution: "" }).request, {
+  assert.deepEqual(buildGenerateBody(HF_CREDENTIAL, { ...FIELDS, duration: "", resolution: "" }).request, {
     model: "alibaba/wan-3.0/text-to-video",
     prompt: "a cat walks in",
   });
 
-  assert.throws(() => buildGenerateBody("higgsfield", "", HF_FIELDS), /API key is required/);
+  assert.throws(() => buildGenerateBody("", FIELDS), /API key is required/);
   for (const malformed of ["hf-test-SECRET-not-a-real-one-9f3c", ":hf-test-SECRET-not-a-real-one-9f3c", "hf-test-key-id-0001:", "hf-test-key-id-0001: hf-test-SECRET-x", KEY]) {
     assert.throws(
-      () => buildGenerateBody("higgsfield", malformed, HF_FIELDS),
+      () => buildGenerateBody(malformed, FIELDS),
       (err) => {
         assert.match(err.message, /^Higgsfield 憑證格式不對：應為 keyId:secret/);
         // The message says what is wrong without repeating what was typed.
@@ -1563,24 +1592,21 @@ test("buildGenerateBody for higgsfield: the credential goes out as apiKey; a mal
     );
   }
   for (const duration of ["1", "1.9", "30.5", "31", "600"]) {
-    assert.throws(() => buildGenerateBody("higgsfield", HF_CREDENTIAL, { ...HF_FIELDS, duration }), /每段秒數必須在 2 到 30 秒之間/, duration);
+    assert.throws(() => buildGenerateBody(HF_CREDENTIAL, { ...FIELDS, duration }), /每段秒數必須在 2 到 30 秒之間/, duration);
   }
-  assert.throws(() => buildGenerateBody("higgsfield", HF_CREDENTIAL, { ...HF_FIELDS, duration: "0" }), /duration must be a positive number/);
-  assert.throws(() => buildGenerateBody("higgsfield", HF_CREDENTIAL, { ...HF_FIELDS, resolution: "4k" }), /解析度只有 480p、720p、1080p/);
-  assert.throws(() => buildGenerateBody("higgsfield", HF_CREDENTIAL, { ...HF_FIELDS, model: "pika/pika-2.5/text-to-video" }), /Higgsfield 只支援 alibaba\/wan-3\.0\/text-to-video/);
-  assert.throws(() => buildGenerateBody("higgsfield", HF_CREDENTIAL, { ...HF_FIELDS, prompt: " " }), /請輸入本文或補充說明/);
+  assert.throws(() => buildGenerateBody(HF_CREDENTIAL, { ...FIELDS, duration: "0" }), /duration must be a positive number/);
+  assert.throws(() => buildGenerateBody(HF_CREDENTIAL, { ...FIELDS, resolution: "4k" }), /解析度只有 480p、720p、1080p/);
+  assert.throws(() => buildGenerateBody(HF_CREDENTIAL, { ...FIELDS, prompt: " " }), /請輸入本文或補充說明/);
+  // Another provider's model is not an error any more, because it is not read: the request names Wan 3.0.
+  assert.equal(buildGenerateBody(HF_CREDENTIAL, { ...FIELDS, model: "pika/pika-2.5/text-to-video" }).request.model, "alibaba/wan-3.0/text-to-video");
 
-  // The other providers are not held to any of this: same key rule, same fields as before.
-  assert.deepEqual(buildGenerateBody("pika", KEY, { ...FIELDS, duration: "45", resolution: "4k" }).request, {
-    model: FIELDS.model,
-    prompt: FIELDS.prompt,
-    durationSec: 45,
-    resolution: "4k",
-  });
-  // And a Higgsfield credential never rides along to the local machine.
-  const local = buildGenerateBody("comfy", HF_CREDENTIAL, { model: "wan2.2-ti2v-5b", prompt: "a cat walks in", duration: "5", resolution: "480p" });
-  assert.deepEqual(local, { provider: "comfy", request: { model: "wan2.2-ti2v-5b", prompt: "a cat walks in", durationSec: 5 } });
-  assert.equal(JSON.stringify(local).includes("SECRET"), false);
+  // Brief 018: no provider is exempt from these limits, because no other provider's body can be
+  // built — a field that used to name one changes nothing.
+  assert.throws(() => buildGenerateBody(HF_CREDENTIAL, { ...FIELDS, provider: "pika", duration: "45" }), /每段秒數必須在 2 到 30 秒之間/);
+  assert.throws(() => buildGenerateBody(HF_CREDENTIAL, { ...FIELDS, provider: "pika", resolution: "4k" }), /解析度只有 480p、720p、1080p/);
+  // And there is no local body for the credential to stay out of: it is always sent, always to Higgsfield.
+  const once = buildGenerateBody(HF_CREDENTIAL, { provider: "comfy", model: "wan2.2-ti2v-5b", prompt: "a cat walks in", duration: "5", resolution: "480p" });
+  assert.deepEqual(once, { provider: "higgsfield", apiKey: HF_CREDENTIAL, request: { model: "alibaba/wan-3.0/text-to-video", prompt: "a cat walks in", durationSec: 5, resolution: "480p" } });
 });
 
 test("pollUntilDone: a provider that reports no cost is not waited on for one (maxCostPolls: 0)", async () => {
@@ -1591,20 +1617,15 @@ test("pollUntilDone: a provider that reports no cost is not waited on for one (m
   assert.equal(fetchImpl.calls.length, 2, "it stopped at the first success: no extra polls");
 });
 
-test("the settings offer Higgsfield（Wan 3.0）: one credential field, the limits and whose bill it is — and the browser never calls Higgsfield", () => {
-  // One more option in the same select; pika is still the one selected.
-  const options = [...POPUP_HTML.slice(POPUP_HTML.indexOf('<select id="provider">')).split("</select>")[0].matchAll(/<option value="([^"]*)"( selected)?>([^<]*)<\/option>/g)];
-  assert.deepEqual(
-    options.map(([, value, selected, label]) => [value, Boolean(selected), label]),
-    [["fal", false, "fal"], ["pika", true, "pika"], ["comfy", false, "本機（ComfyUI）"], ["higgsfield", false, "Higgsfield（Wan 3.0）"]],
-  );
+test("the settings are Higgsfield's: one credential field, the limits and whose bill it is — and the browser never calls Higgsfield", () => {
+  // No provider select to pick it from: it is the only one.
+  assert.equal(POPUP_HTML.includes('<select id="provider"'), false);
+  assert.equal(/<option value="(fal|pika|comfy|higgsfield)"/.test(POPUP_HTML), false);
 
-  // The credential is one password field in one block, inside the video-key block (which a local provider hides whole).
-  const videoKey = POPUP_HTML.match(/<div id="videoKeyField">([\s\S]*?)\n  <\/div>/);
-  const block = POPUP_HTML.match(/<div id="higgsfieldKeyField" hidden>([\s\S]*?)\n    <\/div>/);
-  assert.ok(videoKey && block, "the credential field is one block");
-  assert.ok(videoKey[1].includes('<div id="higgsfieldKeyField" hidden>'));
-  assert.ok(videoKey[1].includes('<div id="sharedKeyField">'));
+  // The credential is one password field in one block of the settings view, on screen from the start (not `hidden`).
+  const block = POPUP_HTML.match(/<div id="higgsfieldKeyField">([\s\S]*?)\n  <\/div>/);
+  assert.ok(block, "the credential field is one block, and is not hidden");
+  assert.ok(POPUP_HTML.indexOf('<div id="settingsView" hidden>') < POPUP_HTML.indexOf('<div id="higgsfieldKeyField">'));
   for (const id of ["higgsfieldKey", "higgsfieldKeySaved", "higgsfieldKeyClear", "higgsfieldNote"]) {
     assert.ok(block[1].includes(`id="${id}"`), id);
     assert.equal(POPUP_HTML.split(`id="${id}"`).length - 1, 1, id);
@@ -1617,15 +1638,20 @@ test("the settings offer Higgsfield（Wan 3.0）: one credential field, the limi
   for (const part of ["Wan 3.0", "keyId:secret", "2–30 秒", "480p／720p／1080p", "費用以 Higgsfield 帳單為準", "瀏覽器不會直接呼叫 Higgsfield"]) {
     assert.ok(note.includes(part), part);
   }
-  // Resolution stays a choice of the three.
+  // Resolution stays a choice of the three; the clip length starts at the adapter's default, inside its limits.
   const resolutions = [...POPUP_HTML.slice(POPUP_HTML.indexOf('<select id="resolution">')).split("</select>")[0].matchAll(/<option value="([^"]*)"/g)];
+  assert.deepEqual(resolutions.map(([, value]) => value), [...HIGGSFIELD_LIMITS.resolutions]);
   assert.deepEqual(resolutions.map(([, value]) => value), ["480p", "720p", "1080p"]);
+  assert.ok(
+    POPUP_HTML.includes(
+      `<input id="duration" type="number" min="${HIGGSFIELD_LIMITS.minDurationSec}" max="${HIGGSFIELD_LIMITS.maxDurationSec}" step="1" value="${HIGGSFIELD_DEFAULTS.durationSec}">`,
+    ),
+  );
+  assert.ok(POPUP_HTML.includes('<input id="duration" type="number" min="2" max="30" step="1" value="5">'));
 
-  // The wiring: its own field instead of the shared one; the local notes hidden; the note in place of a price.
-  assert.match(POPUP_JS, /\$\("sharedKeyField"\)\.hidden = higgsfield;/);
-  assert.match(POPUP_JS, /\$\("higgsfieldKeyField"\)\.hidden = !higgsfield;/);
-  assert.equal(POPUP_JS.split('requireKey("higgsfieldKey", NEED_HIGGSFIELD_KEY)').length - 1, 2, "asked for in both paths: single clip and batch");
-  assert.match(POPUP_JS, /costNote\(provider\) \|\| "費用依模型而定"/);
+  // The wiring: the credential is asked for in both paths, and the note stands where a price would.
+  assert.equal(POPUP_JS.split("requireKey(KEY_ID, NEED_HIGGSFIELD_KEY)").length - 1, 2, "asked for in both paths: single clip and batch");
+  assert.match(POPUP_JS, /\$\("estimate"\)\.textContent = HIGGSFIELD_COST_NOTE;/);
   // The secret is only ever sent to the ViVid server: neither the popup nor the manifest knows Higgsfield's host.
   for (const source of [POPUP_JS, API_JS_SOURCE, POPUP_HTML, JSON.stringify(MANIFEST)]) {
     assert.equal(/higgsfield\.ai/i.test(source), false);
@@ -1633,65 +1659,26 @@ test("the settings offer Higgsfield（Wan 3.0）: one credential field, the limi
   assert.deepEqual(MANIFEST.host_permissions, ["http://127.0.0.1/*", "http://localhost/*"]);
 });
 
-/** A ViVid server for the popup: `localServer()`, plus `/generate` and `/batches` answered by `extra`. */
-function serverWith(extra) {
-  const base = localServer();
-  return (request) => extra(request) ?? base(request);
-}
-
-test("popup, choosing Higgsfield: the credential field appears, the local notes go, and the credential is what /generate and /batches get", async (t) => {
+test("popup, Higgsfield from the first open: the credential field is there, and the credential is what /generate and /batches get", async (t) => {
   const moderated = "rejected by Higgsfield's content moderation (nsfw) — not billed";
   const popup = await openPopup(
     "higgsfield",
-    { apiKey: KEY }, // a pika key from before: it must stay home
-    serverWith(({ method, path, body }) => {
-      if (method === "POST" && path === "/generate") {
-        return [201, { id: "job-h", provider: "higgsfield", status: "failed", error: moderated }];
-      }
-      if (method === "POST" && path === "/batches") {
-        return [201, { id: "batch-h", scenes: body.scenes.map((_, i) => ({ id: `s${i + 1}`, status: "failed", error: moderated })) }];
-      }
-      return undefined;
-    }),
+    { apiKey: KEY }, // a pika key from before: it must go nowhere
+    failingServer(moderated),
   );
   t.after(popup.close);
   const { $ } = popup;
 
-  // As installed: pika, the shared key field, nothing of Higgsfield on screen.
-  assert.equal($("provider").value, "pika");
-  assert.equal($("videoKeyField").hidden, false);
-  assert.equal($("sharedKeyField").hidden, false);
-  assert.equal($("higgsfieldKeyField").hidden, true);
-  assert.equal($("llmLocalNote").hidden, false, "a fresh install has the local LLM, and says so");
-  assert.equal($("duration").value, "3");
-
-  await $("openSettings").fire("click");
-  $("provider").value = "higgsfield";
-  await $("provider").fire("input");
-  await $("provider").fire("change");
-  await popup.settle();
-
-  // One credential field, in the place of the shared key.
-  assert.equal($("videoKeyField").hidden, false);
-  assert.equal($("sharedKeyField").hidden, true);
+  // As installed: nothing to choose. The credential field, 5 s by default, the resolution a choice of three.
+  assert.equal($("provider"), undefined);
   assert.equal($("higgsfieldKeyField").hidden, false);
-  // Everything about local models and the local LLM is out of sight.
-  assert.equal($("localNote").hidden, true);
-  assert.equal($("localModels").hidden, true);
-  assert.equal($("llmLocalNote").hidden, true);
-  assert.equal($("localStackStatus").hidden, true);
-  assert.equal(popup.requests.some((request) => request.path === "/models"), false, "the local model list is not even asked for");
-  // The one model, 5 s by default within 2–30 s, and the resolution still a choice.
-  assert.equal($("model").value, "alibaba/wan-3.0/text-to-video");
   assert.equal($("duration").value, "5");
-  assert.equal($("duration").min, "2");
-  assert.equal($("duration").max, "30");
-  assert.equal($("resolution").disabled, false);
   assert.deepEqual($("resolution").options.map((option) => option.value), ["480p", "720p", "1080p"]);
-  assert.equal(popup.storage.provider, "higgsfield");
-  assert.equal(popup.storage.model, "alibaba/wan-3.0/text-to-video");
-  assert.equal(popup.storage.duration, "5");
   assert.equal($("higgsfieldKeySaved").textContent, "尚未設定");
+  assert.equal(Object.hasOwn(popup.storage, "apiKey"), false, "the shared video key of before is deleted, not kept out of sight");
+  await $("openSettings").fire("click");
+  await popup.settle();
+  assert.equal(popup.requests.some((request) => request.path === "/models"), false, "the local model list is not even asked for");
 
   // 快速單支 without a credential: the settings open on that field, and nothing is sent.
   await $("closeSettings").fire("click");
@@ -1711,7 +1698,6 @@ test("popup, choosing Higgsfield: the credential field appears, the local notes 
   assert.equal(popup.storage.higgsfieldKey, HF_CREDENTIAL);
   assert.equal($("higgsfieldKeySaved").textContent, "已儲存 ••••9f3c");
   assert.equal($("higgsfieldKeyClear").hidden, false);
-  assert.equal(popup.storage.apiKey, KEY, "the shared video key is not touched");
 
   await $("closeSettings").fire("click");
   await $("makeVideo").fire("click");
@@ -1734,7 +1720,8 @@ test("popup, choosing Higgsfield: the credential field appears, the local notes 
   await $("quickSingle").fire("change");
   $("resolution").value = "1080p";
   await $("resolution").fire("change");
-  $("mainText").value = SPLIT_BODY.text;
+  const text = chapterOf(2);
+  $("mainText").value = text;
   await $("makeVideo").fire("click");
   await popup.settle();
   assert.equal($("planHeader").textContent, "2 段・費用以 Higgsfield 帳單為準");
@@ -1750,9 +1737,10 @@ test("popup, choosing Higgsfield: the credential field appears, the local notes 
       provider: "higgsfield",
       apiKey: HF_CREDENTIAL,
       model: "alibaba/wan-3.0/text-to-video",
-      scenes: PLAN.scenes.map(({ prompt }) => ({ prompt, durationSec: 5, resolution: "1080p" })),
+      scenes: lazyScenes(text).map(({ prompt }) => ({ prompt, durationSec: 5, resolution: "1080p" })),
     },
   }]);
+  assert.equal(batches[0].body.scenes.length, 2);
 
   // The credential went to /generate and /batches only; the pika key went nowhere.
   for (const request of popup.requests) {
@@ -1760,6 +1748,7 @@ test("popup, choosing Higgsfield: the credential field appears, the local notes 
     assert.equal(carries, request.path === "/generate" || request.path === "/batches", `${request.method} ${request.path}`);
     assert.equal(JSON.stringify(request).includes(KEY), false, `${request.method} ${request.path}`);
   }
+  assert.deepEqual(strayRequests(popup), []);
 
   // A malformed credential is caught in the popup: an error on screen, nothing sent.
   $("higgsfieldKey").value = "hf-test-SECRET-with-no-key-id";
@@ -1777,7 +1766,8 @@ test("popup, choosing Higgsfield: the credential field appears, the local notes 
   assert.equal(Object.hasOwn(popup.storage, "higgsfieldKey"), false);
 });
 
-test("popup, a Higgsfield install reopened: provider, credential and clip length come back, and a finished clip shows whose bill it is", async (t) => {
+test("popup, a Higgsfield install reopened: credential, clip length and resolution come back, and a finished clip shows whose bill it is", async (t) => {
+  // As the popup of before brief 018 stored a Higgsfield setup: with the provider and the model it had chosen.
   const stored = {
     provider: "higgsfield",
     model: "alibaba/wan-3.0/text-to-video",
@@ -1796,74 +1786,71 @@ test("popup, a Higgsfield install reopened: provider, credential and clip length
   t.after(popup.close);
   const { $ } = popup;
 
-  assert.equal($("provider").value, "higgsfield");
   assert.equal($("higgsfieldKey").value, HF_CREDENTIAL);
-  assert.equal($("higgsfieldKeyField").hidden, false);
-  assert.equal($("sharedKeyField").hidden, true);
-  assert.equal($("llmLocalNote").hidden, true);
-  assert.equal($("localModels").hidden, true);
-  // The length the user chose is kept: 5 s is where a new choice of Higgsfield starts, not a rule.
+  assert.equal($("higgsfieldKeySaved").textContent, "已儲存 ••••9f3c");
+  // The length the user chose is kept: 5 s is where a fresh install starts, not a rule.
   assert.equal($("duration").value, "12");
   assert.equal($("resolution").value, "720p");
+  // The provider and the model are no longer settings: their entries are deleted, everything else is as it was.
+  assert.deepEqual(popup.storage, { duration: "12", resolution: "720p", higgsfieldKey: HF_CREDENTIAL, singleJob: stored.singleJob });
   // The last clip is back, and where a price would be the popup names the bill — no figure, no "未回報".
   assert.equal($("status").textContent, "上次生成的短片");
   assert.equal($("cost").textContent, "費用以 Higgsfield 帳單為準");
   // Opening the popup asked the server about that clip and its health — and sent the credential nowhere.
+  assert.deepEqual(popup.requests.map((request) => `${request.method} ${request.path}`).sort(), ["GET /health", "GET /jobs/job-h"]);
   for (const request of popup.requests) {
     assert.equal(JSON.stringify(request).includes("hf-test"), false, `${request.method} ${request.path}`);
   }
 });
 
-test("popup, the local path with a Higgsfield credential stored: no key of any kind is sent, for a single clip or a batch", async (t) => {
+test("popup, a saved comfy provider is ignored: with a Higgsfield credential stored, a single clip and a batch both go to Higgsfield — the local path is not there to send anything keyless", async (t) => {
+  // Before brief 018 this storage made a keyless /generate and /batches for the local provider.
   const stored = { provider: "comfy", model: "wan2.2-ti2v-5b", duration: "5", higgsfieldKey: HF_CREDENTIAL, apiKey: KEY, quickSingle: "1", mainText: "a cat walks in" };
-  const popup = await openPopup(
-    "higgsfield-then-local",
-    stored,
-    serverWith(({ method, path, body }) => {
-      if (method === "POST" && path === "/generate") {
-        return [201, { id: "job-l", provider: "comfy", status: "failed", error: "ComfyUI is not running" }];
-      }
-      if (method === "POST" && path === "/batches") {
-        return [201, { id: "batch-l", scenes: body.scenes.map((_, i) => ({ id: `s${i + 1}`, status: "failed", error: "ComfyUI is not running" })) }];
-      }
-      return undefined;
-    }),
-  );
+  const popup = await openPopup("comfy-saved", stored, failingServer("stopped by the test"));
   t.after(popup.close);
   const { $ } = popup;
 
-  // The local provider: no credential field of either kind, the local notes back.
-  assert.equal($("provider").value, "comfy");
-  assert.equal($("videoKeyField").hidden, true);
-  assert.equal($("localNote").hidden, false);
-  assert.equal($("localModels").hidden, false);
-  assert.equal($("localStackStatus").hidden, false);
-  assert.equal($("llmLocalNote").hidden, false);
+  // Nothing of the local provider is on screen, and its settings are out of storage.
+  for (const id of ["provider", "localNote", "localModels", "localStackStatus", "videoKeyField", "llmLocalNote"]) {
+    assert.equal($(id), undefined, id);
+  }
+  assert.deepEqual(popup.storage, { duration: "5", higgsfieldKey: HF_CREDENTIAL, quickSingle: "1", mainText: "a cat walks in" });
+  assert.equal($("quickSingle").checked, true);
+  assert.equal($("estimate").textContent, "費用以 Higgsfield 帳單為準", "not 本機・$0");
 
   await $("makeVideo").fire("click");
   await popup.settle();
-  assert.equal($("settingsView").hidden, true, "no key was asked for");
+  assert.equal($("settingsView").hidden, true, "the credential is there: nothing to ask for");
   assert.deepEqual(popup.requests.filter((request) => request.path === "/generate").map((request) => request.body), [
-    { provider: "comfy", request: { model: "wan2.2-ti2v-5b", prompt: "a cat walks in", durationSec: 5 } },
+    { provider: "higgsfield", apiKey: HF_CREDENTIAL, request: { model: WAN, prompt: "a cat walks in", durationSec: 5, resolution: "480p" } },
   ]);
+  assert.equal($("status").textContent, "failed：stopped by the test");
 
   $("quickSingle").checked = false;
   await $("quickSingle").fire("change");
-  $("mainText").value = SPLIT_BODY.text;
+  const text = chapterOf(2);
+  $("mainText").value = text;
   await $("makeVideo").fire("click");
   await popup.settle();
+  assert.equal($("planHeader").textContent, "2 段・費用以 Higgsfield 帳單為準");
   await $("startBatch").fire("click");
   await popup.settle();
   assert.deepEqual(popup.requests.filter((request) => request.path === "/batches").map((request) => request.body), [
-    { provider: "comfy", model: "wan2.2-ti2v-5b", scenes: PLAN.scenes.map(({ prompt }) => ({ prompt, durationSec: 5 })) },
+    { provider: "higgsfield", apiKey: HF_CREDENTIAL, model: WAN, scenes: lazyScenes(text).map(({ prompt }) => ({ prompt, durationSec: 5, resolution: "480p" })) },
   ]);
 
+  // Every request that generates names Higgsfield and carries its credential; the pika key went nowhere;
+  // and nothing was asked of the local LLM or the local models.
+  assert.deepEqual(strayRequests(popup), []);
   for (const request of popup.requests) {
     const sent = JSON.stringify(request);
-    assert.equal(sent.includes("hf-test"), false, `${request.method} ${request.path}`);
     assert.equal(sent.includes(KEY), false, `${request.method} ${request.path}`);
-    assert.equal(/apiKey/.test(sent), false, `${request.method} ${request.path}`);
+    assert.equal(/comfy|wan2\.2/.test(sent), false, `${request.method} ${request.path}`);
   }
+  assert.deepEqual(
+    popup.requests.map((request) => `${request.method} ${request.path}`),
+    ["GET /health", "POST /generate", "POST /split-lazy", "POST /batches"],
+  );
 });
 
 // ---- 懶人 mode: a scene plan with no LLM and no key (brief 016) --------------------------------------
@@ -1878,7 +1865,7 @@ import {
   splitLazy,
   splitModeFor,
 } from "../api.js";
-// The server's own chunker: the popup tests below run against what `/split-lazy` really answers.
+// The server's own chunker: the popup tests run against what `/split-lazy` really answers (`vividServer`).
 import { LAZY_CHARS_PER_SCENE as SERVER_LAZY_CHARS, LAZY_MAX_SCENES, LAZY_SHOT_SUFFIX, lazySplit } from "../../server/src/lazy-split.ts";
 
 /** `count` paragraphs of 200 characters: no two fit one lazy scene, so the plan has one scene per paragraph. */
@@ -1886,25 +1873,15 @@ function chapterOf(count) {
   return Array.from({ length: count }, (_, i) => `第${i + 1}幕。` + "景".repeat(200 - `第${i + 1}幕。`.length - 1) + "。").join("\n\n");
 }
 
-/** A ViVid server whose `/split-lazy` is the real chunker and whose batches fail at once (so nothing waits). */
-function lazyServer() {
-  return serverWith(({ method, path, body }) => {
-    if (method === "POST" && path === "/split-lazy") {
-      return [200, lazySplit(body.text, { maxScenes: body.maxScenes, charsPerScene: body.charsPerScene })];
-    }
-    if (method === "POST" && path === "/batches") {
-      return [201, { id: "batch-z", scenes: body.scenes.map((_, i) => ({ id: `s${i + 1}`, status: "failed", error: "stopped by the test" })) }];
-    }
-    return undefined;
-  });
-}
-
-test("分鏡方式: 懶人 for a fresh install, 智慧 for an install that already stored anything — and what is stored always wins", () => {
+test("分鏡方式 (the rule is kept in api.js; the popup has no such setting): 懶人 for a fresh install, 智慧 for one that already stored anything — and what is stored always wins", () => {
   assert.equal(SPLIT_LAZY, "lazy");
   assert.equal(SPLIT_LLM, "llm");
   assert.deepEqual(SPLIT_MODES, ["lazy", "llm"]);
-  assert.ok(SETTINGS_FIELDS.includes("splitMode"));
-  assert.ok(PERSISTED.includes("splitMode"));
+  // Brief 018: it is not a setting any more — the popup plans through /split-lazy whatever was stored.
+  assert.equal(SETTINGS_FIELDS.includes("splitMode"), false);
+  assert.equal(PERSISTED.includes("splitMode"), false);
+  assert.ok(RETIRED_KEYS.includes("splitMode"));
+  assert.equal(/splitModeFor|\bSPLIT_(LAZY|LLM|MODES)\b/.test(POPUP_JS), false);
 
   // Nothing stored at all: a fresh install.
   for (const saved of [{}, undefined, null, { llmApiKey: "" }, { splitMode: "bogus" }, { splitMode: "" }]) {
@@ -1976,55 +1953,41 @@ test("splitLazy posts to /split-lazy and returns the plan, held to 20 scenes —
   await assertErrorsPropagate((base, fetchFn) => splitLazy(base, body, fetchFn));
 });
 
-test("the settings have a 分鏡方式 selector — 懶人（免 key）first — and everything about an LLM sits in one block it hides", () => {
-  assert.match(POPUP_HTML, /<label for="splitMode">分鏡方式<\/label>\s*<select id="splitMode">/);
-  const select = POPUP_HTML.slice(POPUP_HTML.indexOf('<select id="splitMode">')).split("</select>")[0];
-  const options = [...select.matchAll(/<option value="([^"]*)"( selected)?>([^<]*)<\/option>/g)].map(([, value, selected, label]) => [value, Boolean(selected), label]);
-  assert.deepEqual(options, [["lazy", true, "懶人（免 key）"], ["llm", false, "智慧（LLM）"]]);
-
-  // One block for the LLM: base URL, model, presets, key, 18+ handling. Hidden as shipped, like the default it goes with.
-  const block = POPUP_HTML.match(/<div id="llmFields" hidden>([\s\S]*?)\n  <\/div>\n  <div class="note">金鑰以明文/);
-  assert.ok(block, "the LLM settings are one block");
-  for (const id of ["llmBaseUrl", "llmUseLocal", "llmUseCloud", "llmModel", "llmLocalNote", "llmKeyField", "llmApiKey", "llmApiKeySaved", "llmApiKeyClear", "llmMature"]) {
-    assert.ok(block[1].includes(`id="${id}"`), id);
+test("the settings have no 分鏡方式 selector and no LLM block: one note says how the scenes are cut and what happens to 18+ text", () => {
+  for (const id of ["splitMode", "llmFields", "llmMature"]) {
+    assert.equal(POPUP_HTML.includes(`id="${id}"`), false, id);
   }
-  // The selector itself is outside it, and outside the 進階 fold: it is the first thing to decide.
-  assert.equal(block[1].includes('id="splitMode"'), false);
-  assert.equal(block[1].includes('id="lazyNote"'), false);
-  const fold = POPUP_HTML.match(/<details id="settingsAdvanced">([\s\S]*?)<\/details>/);
-  assert.equal(fold[1].includes('id="splitMode"'), false);
-  // The video provider is not part of it: Higgsfield, pika, fal and the local one are chosen as before.
-  assert.equal(block[1].includes('id="provider"'), false);
-  assert.equal(block[1].includes('id="videoKeyField"'), false);
+  assert.equal(/智慧|懶人（免 key）/.test(POPUP_HTML), false, "there is no other mode to name");
 
-  // What lazy mode is, said plainly: no key, text as written, and what a provider's moderation may do with 18+ text.
+  // What the plan is, said plainly: no key, text as written, and what Higgsfield's moderation may do with 18+ text.
   assert.match(POPUP_HTML, /<div id="lazyNote" class="note">[^<]*不需要 key[^<]*不改寫[^<]*18\+[^<]*內容審核可能拒絕[^<]*不計費[^<]*不會替你改寫[^<]*<\/div>/);
+  const note = POPUP_HTML.match(/<div id="lazyNote" class="note">([^<]*)<\/div>/)[1];
+  assert.ok(note.includes("原樣送給 Higgsfield"), "the one provider is named, not 影片供應商");
+  assert.equal(note.includes("智慧"), false);
+  // It is in the settings view, in plain sight: not hidden, not inside the 進階 fold.
+  assert.ok(POPUP_HTML.indexOf('<div id="settingsView" hidden>') < POPUP_HTML.indexOf('<div id="lazyNote"'));
+  const fold = POPUP_HTML.match(/<details id="settingsAdvanced">([\s\S]*?)<\/details>/);
+  assert.equal(fold[1].includes('id="lazyNote"'), false);
+  assert.equal(POPUP_JS.includes('$("lazyNote")'), false, "nothing hides it");
 
-  assert.match(POPUP_JS, /\$\("llmFields"\)\.hidden = lazy;/);
-  assert.match(POPUP_JS, /\$\("lazyNote"\)\.hidden = !lazy;/);
-  // In makePlan the lazy branch comes first and reads no LLM field at all.
-  const branch = POPUP_JS.match(/if \(isLazy\(\)\) \{([\s\S]*?)\n  \} else \{/);
-  assert.ok(branch, "makePlan branches on 分鏡方式");
-  assert.match(branch[1], /splitLazy\(serverUrl\(\), buildLazySplitBody\(text\)\)/);
-  assert.equal(/\$\("llm|llmConfig|buildLlm|splitText/.test(branch[1]), false);
+  // makePlan has one way to make a plan, and it reads no LLM setting: there is none to read.
+  assert.equal(/isLazy|else \{\s*const llm/.test(POPUP_JS), false);
+  assert.match(POPUP_JS, /const plan = await splitLazy\(serverUrl\(\), buildLazySplitBody\(text\)\);/);
+  assert.equal(POPUP_JS.split("splitLazy(").length - 1, 1);
+  assert.equal(/\$\("llm|llmConfig|buildLlm|splitText|mature/.test(POPUP_JS), false);
 });
 
-test("popup, fresh install: 懶人 is the default — 製作影片 makes a plan with no LLM key field on screen, no /split, and the plan goes to Higgsfield as it is", async (t) => {
-  const popup = await openPopup("lazy-fresh", {}, lazyServer());
+test("popup, fresh install: 製作影片 makes a plan with no key and no LLM, and the plan goes to Higgsfield as it is", async (t) => {
+  const popup = await openPopup("lazy-fresh", {}, failingServer());
   t.after(popup.close);
   const { $ } = popup;
 
-  assert.equal($("splitMode").value, "lazy");
-  assert.equal(popup.storage.splitMode, "lazy", "written down, so storing something else later does not flip it");
-  // Nothing about an LLM is on screen — in the main view or in the settings.
-  assert.equal($("llmKeyField").hidden, true);
-  assert.equal($("llmFields").hidden, true);
-  assert.equal($("llmLocalNote").hidden, true);
+  // Nothing about an LLM or a 分鏡方式 exists — in the main view or in the settings.
+  for (const id of ["splitMode", "llmKeyField", "llmFields", "llmLocalNote"]) {
+    assert.equal($(id), undefined, id);
+  }
   assert.equal($("lazyNote").hidden, false);
-  await $("openSettings").fire("click");
-  assert.equal($("llmKeyField").hidden, true);
-  assert.equal($("llmFields").hidden, true);
-  await $("closeSettings").fire("click");
+  assert.equal(Object.hasOwn(popup.storage, "splitMode"), false, "there is no mode to write down");
   assert.match($("estimate").textContent, /^產生分鏡不會呼叫任何 LLM，也不花錢；/);
 
   const text = chapterOf(3);
@@ -2040,24 +2003,23 @@ test("popup, fresh install: 懶人 is the default — 製作影片 makes a plan 
   ]);
   const plan = lazySplit(text);
   assert.equal(plan.scenes.length, 3);
-  assert.equal($("planHeader").textContent, "3 段・預估 ≈$0.09");
-  assert.equal($("chapterStatus").textContent, "分鏡好了：確認段數和預估費用後按「開始生成」。要改內容可以展開「分鏡」。");
+  assert.equal($("planHeader").textContent, "3 段・費用以 Higgsfield 帳單為準");
+  assert.equal($("chapterStatus").textContent, "分鏡好了：確認段數和費用說明後按「開始生成」。要改內容可以展開「分鏡」。");
   assert.equal($("confirm").hidden, false);
+  assert.equal($("estimate").textContent, "", "with a plan on screen the header is what says whose bill it is");
   assert.equal(popup.requests.some((request) => request.path === "/batches" || request.path === "/generate"), false, "a plan is only a plan until 開始生成");
   assert.equal(Object.keys(popup.storage).some((key) => /key/i.test(key)), false, "no key was written along the way");
   // The plan is kept like any other: prompts as the server made them, in the source language.
   assert.deepEqual(popup.storage.chapterDraft.scenes.map((scene) => scene.prompt), plan.scenes.map((scene) => scene.prompt));
   assert.ok(plan.scenes[0].prompt.startsWith("第1幕。景景"));
   assert.ok(plan.scenes[0].prompt.endsWith(LAZY_SHOT_SUFFIX));
+  // Nothing about where or how long it would run locally is kept with it.
+  assert.deepEqual(Object.keys(popup.storage.chapterDraft).sort(), ["base", "batchId", "scenes"]);
 
-  // The provider is chosen as before; here Higgsfield, with its own credential.
+  // 開始生成 needs the one credential there is; with it the plan goes out as it is.
   await $("openSettings").fire("click");
-  $("provider").value = "higgsfield";
-  await $("provider").fire("input");
-  await $("provider").fire("change");
   $("higgsfieldKey").value = HF_CREDENTIAL;
   await $("higgsfieldKey").fire("input");
-  assert.equal($("llmKeyField").hidden, true, "choosing a provider does not bring the LLM key back");
   await $("closeSettings").fire("click");
   assert.equal($("planHeader").textContent, "3 段・費用以 Higgsfield 帳單為準");
   await $("startBatch").fire("click");
@@ -2077,34 +2039,19 @@ test("popup, fresh install: 懶人 is the default — 製作影片 makes a plan 
   for (const request of popup.requests) {
     assert.equal(/"llm"|llmApiKey|openrouter|11434/.test(JSON.stringify(request)), false, `${request.method} ${request.path}`);
   }
+  assert.deepEqual(strayRequests(popup), []);
 });
 
-test("popup, an install with a cloud LLM key: it stays on 智慧 until switched; in 懶人 the key field is gone and the key never leaves — not to /split, not to /split-lazy", async (t) => {
-  const stored = { llmBaseUrl: CLOUD_LLM_BASE_URL, llmModel: CLOUD_LLM_MODEL, llmApiKey: LLM_KEY, apiKey: KEY };
-  const popup = await openPopup("lazy-switch", stored, lazyServer());
+test("popup, an install that was on 智慧 with a cloud LLM key: the saved mode is ignored — the plan comes from /split-lazy, the key never leaves, and the next open is the same", async (t) => {
+  const stored = { splitMode: "llm", llmBaseUrl: CLOUD_LLM_BASE_URL, llmModel: CLOUD_LLM_MODEL, llmApiKey: LLM_KEY, llmMature: "off", higgsfieldKey: HF_CREDENTIAL };
+  const popup = await openPopup("was-llm", stored, failingServer());
   t.after(popup.close);
   const { $ } = popup;
 
-  // As it was: the LLM setup is kept, key field and all.
-  assert.equal($("splitMode").value, "llm");
-  assert.equal(popup.storage.splitMode, "llm");
-  assert.equal($("llmFields").hidden, false);
-  assert.equal($("llmKeyField").hidden, false);
-  assert.equal($("lazyNote").hidden, true);
-  assert.match($("estimate").textContent, /^產生分鏡只會呼叫文字 LLM；/);
-
-  // The user switches.
-  await $("openSettings").fire("click");
-  $("splitMode").value = "lazy";
-  await $("splitMode").fire("change");
-  assert.equal(popup.storage.splitMode, "lazy");
-  assert.equal($("llmKeyField").hidden, true);
-  assert.equal($("llmFields").hidden, true);
-  assert.equal($("lazyNote").hidden, false);
-  // The stored LLM setup is not thrown away: switching back finds it.
-  assert.equal(popup.storage.llmApiKey, LLM_KEY);
-  assert.equal(popup.storage.llmBaseUrl, CLOUD_LLM_BASE_URL);
-  await $("closeSettings").fire("click");
+  // Not a trace of the LLM setup: no field for it, no entry in storage — only the Higgsfield credential is left.
+  assert.equal($("splitMode"), undefined);
+  assert.equal($("llmApiKey"), undefined);
+  assert.deepEqual(popup.storage, { higgsfieldKey: HF_CREDENTIAL });
   assert.match($("estimate").textContent, /^產生分鏡不會呼叫任何 LLM/);
 
   const text = chapterOf(2);
@@ -2120,17 +2067,16 @@ test("popup, an install with a cloud LLM key: it stays on 智慧 until switched;
   assert.equal(popup.requests.filter((request) => request.path === "/batches").length, 1);
   for (const request of popup.requests) {
     assert.equal(JSON.stringify(request).includes(LLM_KEY), false, `${request.method} ${request.path}`);
-    // The video key goes where it always went — the batch — and nowhere else.
-    assert.equal(JSON.stringify(request).includes(KEY), request.path === "/batches", `${request.method} ${request.path}`);
+    // The Higgsfield credential goes where a video key always went — the batch — and nowhere else.
+    assert.equal(JSON.stringify(request).includes(HF_CREDENTIAL), request.path === "/batches", `${request.method} ${request.path}`);
   }
+  assert.deepEqual(strayRequests(popup), []);
   popup.close();
 
-  // The next open, from what that session stored: still 懶人, still no key field, still no /split.
-  const reopened = await openPopup("lazy-switch-reopened", popup.storage, lazyServer());
+  // The next open, from what that session stored: still no mode, still no /split.
+  const reopened = await openPopup("was-llm-reopened", popup.storage, failingServer());
   t.after(reopened.close);
-  assert.equal(reopened.$("splitMode").value, "lazy");
-  assert.equal(reopened.$("llmKeyField").hidden, true);
-  assert.equal(reopened.$("llmFields").hidden, true);
+  assert.equal(Object.keys(reopened.storage).some((key) => /llm|splitMode|provider|model/i.test(key)), false, Object.keys(reopened.storage).join(","));
   reopened.$("mainText").value = text;
   await reopened.$("makeVideo").fire("click");
   await reopened.settle();
@@ -2139,30 +2085,21 @@ test("popup, an install with a cloud LLM key: it stays on 智慧 until switched;
   for (const request of reopened.requests) {
     assert.equal(JSON.stringify(request).includes(LLM_KEY), false, `${request.method} ${request.path}`);
   }
-
-  // Back to 智慧: the LLM setup is where it was left, and only now does the key travel — to /split.
-  reopened.$("splitMode").value = "llm";
-  await reopened.$("splitMode").fire("change");
-  assert.equal(reopened.storage.splitMode, "llm");
-  assert.equal(reopened.$("llmKeyField").hidden, false);
-  await reopened.$("makeVideo").fire("click");
-  await reopened.settle();
-  assert.deepEqual(reopened.requests.filter((request) => request.path === "/split").map((request) => request.body.llm), [SPLIT_BODY.llm]);
+  assert.deepEqual(strayRequests(reopened), []);
 });
 
-test("popup, 懶人 with a long text: the plan stops at 20 scenes — one batch — and says that the rest is in no scene", async (t) => {
-  const popup = await openPopup("lazy-long", { splitMode: "lazy", apiKey: KEY }, lazyServer());
+test("popup, a long text: the plan stops at 20 scenes — one batch — and says that the rest is in no scene", async (t) => {
+  const popup = await openPopup("lazy-long", { higgsfieldKey: HF_CREDENTIAL }, failingServer());
   t.after(popup.close);
   const { $ } = popup;
-  assert.equal($("splitMode").value, "lazy");
 
   $("mainText").value = chapterOf(30);
   await $("makeVideo").fire("click");
   await popup.settle();
-  assert.equal($("planHeader").textContent, "20 段・預估 ≈$0.60");
+  assert.equal($("planHeader").textContent, "20 段・費用以 Higgsfield 帳單為準");
   assert.equal(
     $("chapterStatus").textContent,
-    "分鏡好了：確認段數和預估費用後按「開始生成」。要改內容可以展開「分鏡」。懶人模式一次最多 20 段：文字比較長，後面的部分沒有排進分鏡（可以分次貼上）。",
+    "分鏡好了：確認段數和費用說明後按「開始生成」。要改內容可以展開「分鏡」。一次最多 20 段：文字比較長，後面的部分沒有排進分鏡（可以分次貼上）。",
   );
   assert.equal(popup.storage.chapterDraft.scenes.length, 20);
   assert.ok(popup.storage.chapterDraft.scenes[19].prompt.startsWith("第20幕。"));
@@ -2171,28 +2108,30 @@ test("popup, 懶人 with a long text: the plan stops at 20 scenes — one batch 
   await popup.settle();
   const [batch] = popup.requests.filter((request) => request.path === "/batches");
   assert.equal(batch.body.scenes.length, 20);
+  assert.equal(batch.body.provider, "higgsfield");
 
   // A text that fits says nothing of the kind.
   $("mainText").value = chapterOf(20);
   await $("makeVideo").fire("click");
   await popup.settle();
-  assert.equal($("planHeader").textContent, "20 段・預估 ≈$0.60");
-  assert.equal($("chapterStatus").textContent, "分鏡好了：確認段數和預估費用後按「開始生成」。要改內容可以展開「分鏡」。");
+  assert.equal($("planHeader").textContent, "20 段・費用以 Higgsfield 帳單為準");
+  assert.equal($("chapterStatus").textContent, "分鏡好了：確認段數和費用說明後按「開始生成」。要改內容可以展開「分鏡」。");
 });
 
-test("popup, 懶人 asks for no LLM key even when the stored LLM would need one; 全本機模式 switches to 智慧, as it says", async (t) => {
-  // A cloud base URL and no key: on the LLM path this opens the settings on the key field (see above).
-  const popup = await openPopup("lazy-keyless", { splitMode: "lazy", llmBaseUrl: CLOUD_LLM_BASE_URL }, lazyServer());
+test("popup, a saved LLM setup that would have demanded a key (智慧, a cloud base URL, no key): the plan is made without asking for anything; an empty text is an error, not a request", async (t) => {
+  // Before brief 018 this storage opened the settings on the LLM key field at 製作影片.
+  const popup = await openPopup("was-llm-keyless", { splitMode: "llm", llmBaseUrl: CLOUD_LLM_BASE_URL }, failingServer());
   t.after(popup.close);
   const { $ } = popup;
+  assert.deepEqual(popup.storage, {});
   $("mainText").value = chapterOf(2);
   await $("makeVideo").fire("click");
   await popup.settle();
   assert.equal($("settingsView").hidden, true);
   assert.equal($("settingsNotice").textContent, "");
-  assert.equal($("llmKeyField").hidden, true);
   assert.equal(popup.requests.filter((request) => request.path === "/split-lazy").length, 1);
   assert.equal(popup.requests.some((request) => request.path === "/split"), false);
+  assert.equal($("planHeader").textContent, "2 段・費用以 Higgsfield 帳單為準");
   // An empty text is an error on screen, not a request.
   const before = popup.requests.length;
   $("mainText").value = "  \n ";
@@ -2200,21 +2139,7 @@ test("popup, 懶人 asks for no LLM key even when the stored LLM would need one;
   await popup.settle();
   assert.equal(popup.requests.length, before);
   assert.equal($("chapterStatus").textContent, "錯誤：請先抓取或貼上文字");
-
-  // 全本機模式 promises scene plans from the local LLM: it takes the popup out of 懶人, and keeps that.
-  await $("openSettings").fire("click");
-  await $("useLocal").fire("click");
-  await popup.settle();
-  assert.equal($("splitMode").value, "llm");
-  assert.equal(popup.storage.splitMode, "llm");
-  assert.equal($("llmFields").hidden, false);
-  assert.equal($("lazyNote").hidden, true);
-  assert.equal($("llmKeyField").hidden, true, "the local LLM has no key either");
-  await $("closeSettings").fire("click");
-  $("mainText").value = SPLIT_BODY.text;
-  await $("makeVideo").fire("click");
-  await popup.settle();
-  assert.deepEqual(popup.requests.filter((request) => request.path === "/split").map((request) => request.body.llm), [{ baseUrl: LOCAL_LLM_BASE_URL, model: LOCAL_LLM_MODEL }]);
+  assert.deepEqual(strayRequests(popup), []);
 });
 
 // ---- Higgsfield account login (brief 017): the server holds the tokens ---------------------------------
@@ -2297,7 +2222,7 @@ test("describeAccount: 已登入 with how long the current token lasts, or 尚�
   assert.equal(AUTH_WAIT_MS, 10 * 60 * 1000, "as long as the server keeps a login's state");
 });
 
-test("the settings have a Higgsfield 帳號 block — 狀態, 用 Higgsfield 登入, 登出 — next to the API credential, which stays", () => {
+test("the settings have a Higgsfield 帳號 block — 狀態, 用 Higgsfield 登入, 登出 — first, and the API credential right after it as the fallback", () => {
   const block = POPUP_HTML.match(/<div id="higgsfieldAccount">([\s\S]*?)\n  <\/div>/);
   assert.ok(block, "the account is one block of the settings view");
   assert.ok(POPUP_HTML.indexOf('<div id="settingsView" hidden>') < POPUP_HTML.indexOf('<div id="higgsfieldAccount">'));
@@ -2310,16 +2235,21 @@ test("the settings have a Higgsfield 帳號 block — 狀態, 用 Higgsfield 登
   assert.match(block[1], /<button id="accountLogout" type="button" hidden>登出<\/button>/);
   // Nothing is typed here: no field, least of all one for a secret.
   assert.equal(/<input|<textarea|<select|type="password"/.test(block[1]), false);
-  // The note: where the login is kept, that a restart ends it, and that generation still uses a key.
+  // The note: where the login is kept, that a restart ends it, and that generation still uses the credential below.
   const note = block[1].match(/<div id="accountNote" class="note">([^<]*)<\/div>/)?.[1] ?? "";
-  for (const part of ["新分頁", "記憶體", "不會進到瀏覽器", "不會寫進磁碟", "重新啟動後要重新登入", "http://127.0.0.1:8787", "還不會用來生成影片", "keyId:secret"]) {
+  for (const part of ["新分頁", "記憶體", "不會進到瀏覽器", "不會寫進磁碟", "重新啟動後要重新登入", "http://127.0.0.1:8787", "還不會用來生成影片", "下面的 Higgsfield API 憑證", "keyId:secret"]) {
     assert.ok(note.includes(part), part);
   }
+  assert.equal(/影片 API key/.test(note), false, "there is no other key to point at");
 
-  // The fallback is where it was: the API credential field, one password input, inside the video-key block.
+  // The fallback: the API credential field, one password input, in a block of its own — after
+  // the account (the login comes first), before the notes and the 進階 fold, and never hidden.
   assert.equal(block[1].includes('id="higgsfieldKey"'), false);
   assert.match(POPUP_HTML, /<input id="higgsfieldKey" type="password" autocomplete="off"/);
-  assert.equal(POPUP_HTML.split('type="password"').length - 1, 3);
+  const order = ['<div id="settingsView" hidden>', 'id="serverUrl"', '<div id="higgsfieldAccount">', '<div id="higgsfieldKeyField">', '<div id="lazyNote"', '<details id="settingsAdvanced">'].map((mark) => POPUP_HTML.indexOf(mark));
+  assert.ok(order.every((at) => at !== -1), order.join(","));
+  assert.deepEqual(order, [...order].sort((a, b) => a - b));
+  assert.equal(POPUP_HTML.split('type="password"').length - 1, 1);
   assert.equal(POPUP_HTML.split("<section").length - 1, 2);
   assert.equal(POPUP_HTML.split('class="card"').length - 1, 2);
   // Nothing of the login is a setting: no storage key for it, so nothing of it is ever written to chrome.storage.
@@ -2339,9 +2269,9 @@ test("the settings have a Higgsfield 帳號 block — 狀態, 用 Higgsfield 登
   // Opening a tab needs no new permission, and none was added.
   assert.deepEqual(MANIFEST.permissions, ["storage", "activeTab", "scripting"]);
   assert.deepEqual(MANIFEST.host_permissions, ["http://127.0.0.1/*", "http://localhost/*"]);
-  // The default provider is what it was.
-  assert.equal(DEFAULT_PROVIDER, "pika");
-  assert.match(POPUP_HTML, /<option value="pika" selected>pika<\/option>/);
+  // Brief 018: Higgsfield is not one option among several — no other is offered.
+  assert.equal(DEFAULT_PROVIDER, "higgsfield");
+  assert.equal(/<option value="(pika|fal|comfy)"/.test(POPUP_HTML), false);
 });
 
 /** Timers the test fires by hand: the popup's 2 s look-again never has to be waited for. */
@@ -2369,7 +2299,7 @@ function handTimers() {
 
 /** A ViVid server with the account routes: `account` is what it holds, and a test changes it as a login would. */
 function accountServer(account, extra = () => undefined) {
-  const base = localServer();
+  const base = vividServer();
   return (request) => {
     const { method, path } = request;
     if (method === "GET" && path === "/auth/status") {
@@ -2454,8 +2384,9 @@ test("popup, Higgsfield 帳號: 登入 opens the server's URL in a new tab, the 
   for (const request of popup.requests.filter((candidate) => candidate.path.startsWith("/auth"))) {
     assert.equal(request.body, undefined);
   }
-  // The default provider did not move.
-  assert.equal($("provider").value, "pika");
+  // The login asked nothing of the routes the popup no longer uses, and generated nothing.
+  assert.deepEqual(strayRequests(popup), []);
+  assert.equal(popup.requests.some((request) => request.path === "/generate" || request.path === "/batches"), false);
 });
 
 test("popup, Higgsfield 帳號: a login that cannot finish opens no tab — wrong port, an old server, a refused start, a URL that is not https", async (t) => {
@@ -2494,14 +2425,14 @@ test("popup, Higgsfield 帳號: a login that cannot finish opens no tab — wron
   }
 
   // A server from before brief 017 has no /auth routes: the settings say so, and everything else works as it did.
-  const old = await openPopup("account-old", {}, localServer(), handTimers().globals);
+  const old = await openPopup("account-old", {}, vividServer(), handTimers().globals);
   t.after(old.close);
   await old.$("openSettings").fire("click");
   await old.settle();
   assert.equal(old.$("accountStatus").textContent, "這個 server 還不支援帳號登入（請更新 server）");
   assert.equal(old.$("accountLogin").hidden, false);
   assert.equal(old.$("accountLogout").hidden, true);
-  assert.equal(old.$("healthResult").textContent, "連線正常（providers: fal, pika, comfy）");
+  assert.equal(old.$("healthResult").textContent, "連線正常");
 });
 
 test("popup, Higgsfield 帳號: closing the settings stops the polling; Higgsfield not confirming a logout is said; a login changes nothing about generating", async (t) => {
@@ -2539,9 +2470,8 @@ test("popup, Higgsfield 帳號: closing the settings stops the polling; Higgsfie
   assert.equal(paths(popup, "/auth/status").length, asked + 1);
   assert.equal($("accountStatus").textContent, "已登入（目前的 token 約 30 分鐘後到期）");
 
-  // Logged in, Higgsfield chosen, no API credential: generating still asks for the credential — the login is not used for it yet.
-  $("provider").value = "higgsfield";
-  await $("provider").fire("change");
+  // Logged in, no API credential: generating still asks for the credential — the login is not used for it yet,
+  // so the fallback is the way to generate, logged in or not.
   assert.equal($("higgsfieldKeyField").hidden, false, "the API credential field is there, as before");
   await $("closeSettings").fire("click");
   $("quickSingle").checked = true;
@@ -2573,4 +2503,157 @@ test("popup, Higgsfield 帳號: closing the settings stops the polling; Higgsfie
   assert.match($("accountStatus").textContent, /^已登出：這台 server 已經清除登入資料，但 Higgsfield 沒有確認撤銷/);
   assert.equal($("accountLogin").hidden, false);
   assert.equal($("accountLogout").hidden, true);
+});
+
+// ---- Higgsfield-only popup (brief 018): the other providers stay in the tree, not in the flow ----------
+
+import * as API from "../api.js";
+
+/**
+ * Exports of api.js that belong to what the popup no longer offers — pika and fal, local
+ * generation, the text LLM, models by Hugging Face link. They stay in the file (like the
+ * adapters and the server routes they go with); `popup.js` imports none of them.
+ */
+const HIDDEN_FROM_POPUP = [
+  "MODELS",
+  "DEFAULT_PROVIDER",
+  "LOCAL_PROVIDERS",
+  "isLocal",
+  "keyFieldFor",
+  "LOCAL_LLM_BASE_URL",
+  "LOCAL_LLM_MODEL",
+  "CLOUD_LLM_BASE_URL",
+  "CLOUD_LLM_MODEL",
+  "llmDefaults",
+  "buildLlm",
+  "SPLIT_LAZY",
+  "SPLIT_LLM",
+  "SPLIT_MODES",
+  "splitModeFor",
+  "splitText",
+  "estimateCost",
+  "LOCAL_BENCHMARK",
+  "estimateTime",
+  "describeTime",
+  "waitBudgetMs",
+  "listModels",
+  "downloadModel",
+  "cancelModelDownload",
+  "formatBytes",
+  "describeDownload",
+  "describeModels",
+  "deleteScene",
+];
+
+test("brief 018: popup.js imports nothing of the hidden providers — and api.js still has every one of those exports", () => {
+  const imported = POPUP_JS.match(/import \{([\s\S]*?)\} from "\.\/api\.js";/)[1].split(",").map((name) => name.trim()).filter(Boolean);
+  assert.ok(imported.length > 20, "the import list was read");
+  assert.equal(POPUP_JS.split('from "./api.js"').length - 1, 1, "one import of api.js, and that list is all of it");
+  assert.equal(/import\(/.test(POPUP_JS), false, "and no dynamic one");
+  for (const name of HIDDEN_FROM_POPUP) {
+    assert.equal(imported.includes(name), false, `popup.js imports ${name}`);
+    assert.equal(new RegExp(`\\b${name}\\b`).test(POPUP_JS), false, `popup.js mentions ${name}`);
+    // Retained, not deleted: the code of the other providers is still there for whoever brings the choice back.
+    assert.ok(Object.hasOwn(API, name), `api.js no longer exports ${name}`);
+  }
+  // Everything it does import exists, and is used.
+  for (const name of imported) {
+    assert.ok(Object.hasOwn(API, name), `popup.js imports ${name}, which api.js does not export`);
+    assert.ok(POPUP_JS.split(new RegExp(`\\b${name}\\b`)).length - 1 >= 2, `${name} is imported and never used`);
+  }
+  // What it needs for the one path: the plan, the request, the credential's rules, the account.
+  for (const name of ["buildLazySplitBody", "splitLazy", "buildGenerateBody", "generate", "createBatch", "getBatch", "stitchBatch", "regenerateScene", "usableSettings", "startLogin", "authStatus", "logout", "HIGGSFIELD_COST_NOTE"]) {
+    assert.ok(imported.includes(name), name);
+  }
+  // The routes it can reach are the ones of that path: no /split, no /models, by any spelling.
+  assert.equal(/["'`/]split(?!-lazy)\b|\/models/.test(POPUP_JS), false);
+});
+
+test("brief 018: usableSettings — a saved comfy provider, a local model, an LLM setup and another provider's key are ignored; only what Higgsfield takes is restored", () => {
+  // An install left on 全本機模式: nothing of it comes back but the clip length, which Wan 3.0 also takes.
+  assert.deepEqual(
+    usableSettings({ provider: "comfy", model: "wan2.2-ti2v-5b", duration: "5", splitMode: "llm", llmBaseUrl: "http://127.0.0.1:11434/v1", llmModel: "hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-Q3_K_XL", llmMature: "off" }),
+    { duration: "5" },
+  );
+  // A pika install: its key, its model and its LLM key are not settings; the server and the credential are.
+  assert.deepEqual(
+    usableSettings({ provider: "pika", model: "pika/pika-h3-flex/text-to-video", apiKey: KEY, llmApiKey: "sk-llm", serverUrl: "http://192.168.1.20:8787", higgsfieldKey: HF_CREDENTIAL, resolution: "720p" }),
+    { serverUrl: "http://192.168.1.20:8787", higgsfieldKey: HF_CREDENTIAL, resolution: "720p" },
+  );
+  // Whatever a retired key says, it is never in the answer — and never changes it.
+  for (const key of RETIRED_KEYS) {
+    for (const value of ["comfy", "higgsfield", "llm", "1", KEY]) {
+      assert.deepEqual(usableSettings({ [key]: value }), {}, `${key}=${value}`);
+      assert.deepEqual(usableSettings({ [key]: value, duration: "8", mainText: "夜色很深。" }), { duration: "8", mainText: "夜色很深。" }, `${key}=${value}`);
+    }
+  }
+  // A clip length chosen for another provider is kept only inside Wan 3.0's 2–30 s; otherwise the default stands.
+  for (const duration of ["2", "3", "5", "12", "30", "2.5"]) {
+    assert.deepEqual(usableSettings({ duration }), { duration }, duration);
+  }
+  for (const duration of ["1", "1.9", "0", "-3", "31", "45", "600", "abc", " ", "Infinity", "NaN"]) {
+    assert.deepEqual(usableSettings({ provider: "pika", duration }), {}, duration);
+  }
+  // The same for the resolution: one of the three, or the default.
+  for (const resolution of ["480p", "720p", "1080p"]) {
+    assert.deepEqual(usableSettings({ resolution }), { resolution });
+  }
+  for (const resolution of ["4k", "1280x704", "720", "720P"]) {
+    assert.deepEqual(usableSettings({ resolution }), {}, resolution);
+  }
+  // The draft is restored as it was; things that are not stored strings are not restored at all.
+  assert.deepEqual(usableSettings({ mainText: " 第一段。\n\n第二段。 ", notes: "水墨", quickSingle: "1" }), { mainText: " 第一段。\n\n第二段。 ", notes: "水墨", quickSingle: "1" });
+  assert.deepEqual(usableSettings({ serverUrl: "", higgsfieldKey: 7, duration: 5, mainText: null, chapterDraft: { scenes: [] }, singleJob: { id: "j" } }), {});
+  for (const nothing of [undefined, null, "comfy", 7, []]) {
+    assert.deepEqual(usableSettings(nothing), {});
+  }
+  // The answer never holds a key the popup has no element for.
+  const everything = Object.fromEntries([...PERSISTED, ...RETIRED_KEYS, "chapterDraft", "singleJob", "bogus"].map((key) => [key, key === "duration" ? "5" : key === "resolution" ? "480p" : "x"]));
+  assert.deepEqual(Object.keys(usableSettings(everything)), PERSISTED);
+});
+
+test("brief 018, popup: a clip length and a resolution left from another provider fall back to Higgsfield's defaults instead of failing every request", async (t) => {
+  // pika allowed 1 s clips; a hand-edited or older install may hold a resolution Wan 3.0 does not have.
+  const popup = await openPopup("stale-limits", { provider: "pika", duration: "1", resolution: "4k", higgsfieldKey: HF_CREDENTIAL, quickSingle: "1", mainText: "a cat walks in" }, failingServer());
+  t.after(popup.close);
+  const { $ } = popup;
+  assert.equal($("duration").value, "5");
+  assert.equal($("resolution").value, "480p");
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  assert.deepEqual(popup.requests.filter((request) => request.path === "/generate").map((request) => request.body), [
+    { provider: "higgsfield", apiKey: HF_CREDENTIAL, request: { model: WAN, prompt: "a cat walks in", durationSec: 5, resolution: "480p" } },
+  ]);
+  assert.equal($("status").textContent, "failed：stopped by the test", "the request went out: it was not stopped by a stale 1 s");
+  assert.deepEqual(strayRequests(popup), []);
+});
+
+test("brief 018, popup: a plan and a batch saved by a local run are picked up as any other — the saved local flag and its hours-long wait are not kept", async (t) => {
+  // What a comfy batch left in storage: its plan, its batch id, `local: true` and a wait of several hours.
+  const scenes = [{ title: "Scene 1", prompt: "A man walks into heavy rain at dusk.", id: "s1" }, { title: "Scene 2", prompt: "A woman waits under a stone bridge.", id: "s2" }];
+  const stored = { provider: "comfy", higgsfieldKey: HF_CREDENTIAL, chapterDraft: { scenes, batchId: "batch-old", base: BASE, local: true, waitMs: 5088 * 3 * 1000 + 30 * 60 * 1000 } };
+  const popup = await openPopup("stale-batch", stored, failingServer());
+  t.after(popup.close);
+  const { $ } = popup;
+
+  // The server no longer has that batch (it was restarted): the plan is still good, and says so.
+  assert.deepEqual(popup.requests.map((request) => `${request.method} ${request.path}`).sort(), ["GET /batches/batch-old", "GET /health"]);
+  assert.match($("chapterStatus").textContent, /^上次的生成已經不在 server 上/);
+  assert.equal($("planHeader").textContent, "2 段・費用以 Higgsfield 帳單為準");
+  // Written back without the local flag or its wait: nothing of the local path is carried forward.
+  assert.deepEqual(popup.storage.chapterDraft, { scenes: scenes.map((scene) => ({ ...scene, id: "" })), batchId: "", base: "" });
+
+  // 開始生成 from that plan is a Higgsfield batch — and no scene of the old one is deleted first (that was the local path's).
+  await $("startBatch").fire("click");
+  await popup.settle();
+  assert.deepEqual(popup.requests.filter((request) => request.path === "/batches").map((request) => request.body), [
+    { provider: "higgsfield", apiKey: HF_CREDENTIAL, model: WAN, scenes: scenes.map(({ prompt }) => ({ prompt, durationSec: 5, resolution: "480p" })) },
+  ]);
+  assert.equal(popup.requests.some((request) => request.method === "DELETE"), false);
+  assert.deepEqual(strayRequests(popup), []);
+});
+
+test("these tests never used the real fetch", () => {
+  // Runs last: every request above went to a fake handed in, or to a popup's own stand-in.
+  assert.deepEqual(USED_THE_REAL_FETCH, []);
 });

@@ -1,9 +1,15 @@
 /**
  * Client for the local ViVid generation server (`apps/server`). Pure logic: no DOM, no
  * `chrome.*`, no dependencies — the popup wires it up and the tests drive it with a fake fetch.
+ *
+ * Since brief 018 the popup is Higgsfield-only: it builds requests for that one provider
+ * (`buildGenerateBody`) and plans scenes through `/split-lazy` alone. The rules and route
+ * clients of what it no longer offers — pika, fal, local generation (ComfyUI), the text LLM,
+ * models by Hugging Face link — are kept in this file, like their adapters and server routes,
+ * but `popup.js` imports none of them (a test holds it to that).
  */
 
-/** Model suggestions per provider (the cloud ones are the same as the server's test page). The first one is the default. */
+/** The models of every provider the server takes. The popup uses one: `HIGGSFIELD_MODEL`. */
 export const MODELS = {
   fal: ["fal-ai/kling-video/v3/pro/text-to-video", "minimax/h3-max/text-to-video"],
   pika: [
@@ -19,8 +25,8 @@ export const MODELS = {
 };
 
 export const DEFAULT_SERVER_URL = "http://127.0.0.1:8787";
-/** The cloud path stays the default; local generation is a choice made in the settings. */
-export const DEFAULT_PROVIDER = "pika";
+/** The one provider of the popup. There is no setting for it, so nothing stored can change it. */
+export const DEFAULT_PROVIDER = "higgsfield";
 
 /**
  * Providers that generate on the server's own machine instead of calling a paid API: no video
@@ -35,6 +41,8 @@ export function isLocal(provider) {
 // ---- Higgsfield API (Wan 3.0): a credential of its own, billed by Higgsfield ---------------------
 
 export const HIGGSFIELD = "higgsfield";
+/** The one model of the Higgsfield API: every request of the popup names it. */
+export const HIGGSFIELD_MODEL = MODELS.higgsfield[0];
 /**
  * What Wan 3.0 text-to-video takes, and the clip length the popup starts from — the same
  * numbers as `packages/providers/src/higgsfield.ts` (a test keeps the two in step).
@@ -159,6 +167,7 @@ export const LAZY_PLAN_SCENES = 20;
 export const LAZY_CHARS_PER_SCENE = 240;
 
 /**
+ * (Not used by the popup since brief 018: it always plans through `/split-lazy`.)
  * The 分鏡方式 of an install: what it stored, else lazy for a fresh install and the LLM for one
  * that has stored anything at all — it was set up before lazy mode existed, and keeps the LLM
  * it has until the user switches. `saved` is what `chrome.storage.local` returned.
@@ -194,20 +203,63 @@ const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
 
 /**
  * The popup fields kept in `chrome.storage.local`: the element id is the storage key, so an
- * id in these lists is never renamed. `LEGACY_FIELDS` are the six that shipped before the
- * settings view existed — an older install has its keys and URLs stored under these names.
+ * id in these lists is never renamed. The settings are the server, the Higgsfield credential
+ * and the two things a clip can be asked for.
  */
-export const LEGACY_FIELDS = ["serverUrl", "apiKey", "llmBaseUrl", "llmModel", "llmApiKey", "llmMature"];
-/** Everything in the settings view. The provider comes before the model it picks the default of. */
-export const SETTINGS_FIELDS = [...LEGACY_FIELDS, "provider", "model", "duration", "resolution", "higgsfieldKey", "splitMode"];
+export const SETTINGS_FIELDS = ["serverUrl", "higgsfieldKey", "duration", "resolution"];
 /** The draft in the main view: the text, 補充說明 and the 快速單支 switch. */
 export const DRAFT_FIELDS = ["mainText", "notes", "quickSingle"];
 export const PERSISTED = [...SETTINGS_FIELDS, ...DRAFT_FIELDS];
 /**
- * Storage keys an earlier version wrote and nothing reads any more (the translation card,
- * removed in brief 010). The popup deletes them on opening, so no old draft stays behind.
+ * Storage keys an earlier version wrote and the popup no longer reads. It deletes them on
+ * opening, so nothing of a removed feature stays behind — least of all a key in plain text
+ * with no field left to show or clear it.
+ * - brief 010: the translation card's draft and target language.
+ * - brief 018 (Higgsfield only): the provider and model that were chosen, 分鏡方式, the text
+ *   LLM's base URL, model, key and 18+ handling, and the video key pika and fal shared.
  */
-export const RETIRED_KEYS = ["translationDraft", "defaultTargetLang"];
+export const RETIRED_KEYS = [
+  "translationDraft",
+  "defaultTargetLang",
+  "provider",
+  "model",
+  "splitMode",
+  "apiKey",
+  "llmBaseUrl",
+  "llmModel",
+  "llmApiKey",
+  "llmMature",
+];
+
+/**
+ * What the stored settings of an install mean to the Higgsfield-only popup: `saved` is what
+ * `chrome.storage.local` returned, the answer holds the `PERSISTED` fields worth restoring and
+ * nothing else. A retired key is not looked at, whatever it says — an install left on the local
+ * provider, on another model or on an LLM opens like a fresh one. A clip length or resolution
+ * chosen for another provider is kept only where Wan 3.0 takes it (`HIGGSFIELD_LIMITS`);
+ * otherwise the popup's default stands.
+ */
+export function usableSettings(saved) {
+  const entries = saved !== null && typeof saved === "object" ? saved : {};
+  const kept = {};
+  for (const key of PERSISTED) {
+    const value = entries[key];
+    if (typeof value !== "string" || value === "") {
+      continue;
+    }
+    if (key === "duration") {
+      const seconds = Number(value);
+      if (!(seconds >= HIGGSFIELD_LIMITS.minDurationSec && seconds <= HIGGSFIELD_LIMITS.maxDurationSec)) {
+        continue;
+      }
+    }
+    if (key === "resolution" && !HIGGSFIELD_LIMITS.resolutions.includes(value)) {
+      continue;
+    }
+    kept[key] = value;
+  }
+  return kept;
+}
 
 /**
  * The single clip's prompt: 本文 (the main text) stays primary; 補充說明 (optional) only adds
@@ -227,62 +279,51 @@ export function composePrompt(mainText, notes) {
 }
 
 /**
- * Map the popup's form fields onto the body of `POST /generate`, validating as it goes.
- * `fields` is `{ model, prompt, duration, resolution }` (strings as typed, or a number for
- * the duration). An empty duration or resolution is left out so the provider's default applies.
- * A local provider takes no key and has one fixed frame: the body carries neither `apiKey`
- * (a key stored for a cloud provider is not sent along) nor `resolution`.
- * For Higgsfield `apiKey` is its credential, `keyId:secret`, and the model, the duration (2–30 s)
- * and the resolution are held to what Wan 3.0 takes — checked here, before anything is sent.
+ * Map the popup's form fields onto the body of `POST /generate`, validating as it goes. The
+ * provider is always Higgsfield and the model always `HIGGSFIELD_MODEL`: neither is an argument,
+ * so nothing typed or stored can send a request anywhere else. `apiKey` is the Higgsfield
+ * credential, `keyId:secret`, and is always part of the body — there is no keyless path.
+ * `fields` is `{ prompt, duration, resolution }` (strings as typed, or a number for the
+ * duration); anything else in it is ignored. An empty duration or resolution is left out so the
+ * adapter's default applies; a duration outside 2–30 s or a resolution Wan 3.0 does not have
+ * stops here, before anything is sent.
  * Throws an `Error` with a user-facing message when something is missing or malformed; the
  * message never quotes the key.
  */
-export function buildGenerateBody(provider, apiKey, fields) {
+export function buildGenerateBody(apiKey, fields) {
   const input = fields ?? {};
-  if (typeof provider !== "string" || !Object.hasOwn(MODELS, provider)) {
-    throw new Error(`unknown provider (expected one of: ${Object.keys(MODELS).join(", ")})`);
-  }
-  const local = isLocal(provider);
   const key = text(apiKey).trim();
-  if (!local && key === "") {
+  if (key === "") {
     throw new Error("API key is required");
   }
-  const higgsfield = provider === HIGGSFIELD;
-  if (higgsfield && !isHiggsfieldKey(key)) {
+  if (!isHiggsfieldKey(key)) {
     throw new Error("Higgsfield 憑證格式不對：應為 keyId:secret（key id、冒號、key secret，中間沒有空白）");
-  }
-  const model = text(input.model).trim();
-  if (model === "") {
-    throw new Error("model is required");
-  }
-  if (higgsfield && !MODELS.higgsfield.includes(model)) {
-    throw new Error(`Higgsfield 只支援 ${MODELS.higgsfield.join("、")}`);
   }
   const prompt = text(input.prompt).trim();
   if (prompt === "") {
     throw new Error("請輸入本文或補充說明");
   }
 
-  const request = { model, prompt };
+  const request = { model: HIGGSFIELD_MODEL, prompt };
   const duration = text(input.duration).trim();
   if (duration !== "") {
     const seconds = Number(duration);
     if (!Number.isFinite(seconds) || seconds <= 0) {
       throw new Error("duration must be a positive number of seconds");
     }
-    if (higgsfield && (seconds < HIGGSFIELD_LIMITS.minDurationSec || seconds > HIGGSFIELD_LIMITS.maxDurationSec)) {
+    if (seconds < HIGGSFIELD_LIMITS.minDurationSec || seconds > HIGGSFIELD_LIMITS.maxDurationSec) {
       throw new Error(`Higgsfield（Wan 3.0）每段秒數必須在 ${HIGGSFIELD_LIMITS.minDurationSec} 到 ${HIGGSFIELD_LIMITS.maxDurationSec} 秒之間`);
     }
     request.durationSec = seconds;
   }
   const resolution = text(input.resolution).trim();
-  if (higgsfield && resolution !== "" && !HIGGSFIELD_LIMITS.resolutions.includes(resolution)) {
-    throw new Error(`Higgsfield（Wan 3.0）的解析度只有 ${HIGGSFIELD_LIMITS.resolutions.join("、")}`);
-  }
-  if (!local && resolution !== "") {
+  if (resolution !== "") {
+    if (!HIGGSFIELD_LIMITS.resolutions.includes(resolution)) {
+      throw new Error(`Higgsfield（Wan 3.0）的解析度只有 ${HIGGSFIELD_LIMITS.resolutions.join("、")}`);
+    }
     request.resolution = resolution;
   }
-  return local ? { provider, request } : { provider, apiKey: key, request };
+  return { provider: HIGGSFIELD, apiKey: key, request };
 }
 
 /** `POST {baseUrl}/generate`. Resolves to the new job, `{ id, provider, status, ... }`. */

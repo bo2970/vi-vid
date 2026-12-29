@@ -50,12 +50,6 @@
   .saved { margin-top: 2px; min-height: 22px; }
   .saved .note { margin-top: 0; }
   .saved button { padding: 0 8px; font-size: 12px; }
-  .presets { display: flex; gap: 6px; align-items: center; margin-top: 4px; }
-  .presets button { padding: 0 8px; font-size: 12px; }
-  #useLocal { margin-top: 10px; width: 100%; }
-  #localModels { margin-top: 8px; padding: 8px; border: 1px solid #ddd; border-radius: 6px; }
-  #localModels label { margin-top: 0; }
-  #modelStatus, #hfProgress, #localStackStatus { margin-top: 4px; white-space: pre-wrap; overflow-wrap: anywhere; }
   #accountStatus { margin-top: 0; overflow-wrap: anywhere; }
 </style>
 </head>
@@ -105,7 +99,6 @@
     <div id="chapterArea">
       <div id="confirm" hidden>
         <div id="planHeader"></div>
-        <div id="planNote" class="note" hidden></div>
         <button id="startBatch" type="button" class="primary">開始生成</button>
       </div>
       <details id="planDetails" hidden>
@@ -132,28 +125,6 @@
   </div>
   <div id="healthResult"></div>
 
-  <button id="useLocal" type="button">全本機模式：影片與分鏡都在這台機器上，不需要任何 API key</button>
-  <div id="localStackStatus" class="note"></div>
-
-  <div id="videoKeyField">
-    <div id="sharedKeyField">
-      <label for="apiKey">影片 API key（<span id="providerName">pika</span>）</label>
-      <input id="apiKey" type="password" autocomplete="off" spellcheck="false">
-      <div class="row saved">
-        <span id="apiKeySaved" class="note grow"></span>
-        <button id="apiKeyClear" type="button" hidden>清除</button>
-      </div>
-    </div>
-    <div id="higgsfieldKeyField" hidden>
-      <label for="higgsfieldKey">Higgsfield API 憑證（keyId:secret）</label>
-      <input id="higgsfieldKey" type="password" autocomplete="off" spellcheck="false" placeholder="KEY_ID:KEY_SECRET">
-      <div class="row saved">
-        <span id="higgsfieldKeySaved" class="note grow"></span>
-        <button id="higgsfieldKeyClear" type="button" hidden>清除</button>
-      </div>
-      <div id="higgsfieldNote" class="note">Higgsfield（Wan 3.0 文字轉影片）：把 key id 和 key secret 用冒號接成一個字串貼上（keyId:secret）。憑證只由 Server URL 那台 server 送給 Higgsfield，瀏覽器不會直接呼叫 Higgsfield。每段 2–30 秒，解析度 480p／720p／1080p。費用以 Higgsfield 帳單為準。</div>
-    </div>
-  </div>
   <div id="higgsfieldAccount">
     <div class="label">Higgsfield 帳號</div>
     <div class="row">
@@ -161,78 +132,28 @@
       <button id="accountLogin" type="button">用 Higgsfield 登入</button>
       <button id="accountLogout" type="button" hidden>登出</button>
     </div>
-    <div id="accountNote" class="note">登入會在新分頁開啟 Higgsfield 的授權頁；完成後回到這裡，狀態會變成「已登入」。登入資料（token）只放在 Server URL 那台 server 的記憶體裡：不會進到瀏覽器，也不會寫進磁碟，server 重新啟動後要重新登入。只支援和瀏覽器同一台機器上的 server（http://127.0.0.1:8787）。目前登入還不會用來生成影片：生成仍然使用影片 API key，或 Higgsfield API 憑證（keyId:secret）。</div>
-  </div>
-  <div id="localNote" class="bar warn" hidden>本機生成（ComfyUI・Wan2.2 TI2V-5B）：不需要影片 API key，也不計費。影片在 Server URL 那台機器上生成，一次一段，5 秒一段約 14 分鐘（估計）；文字和 prompt 會送到那台機器。畫面固定 1280×704、24 fps，每段最長 5 秒，解析度設定不適用。</div>
-
-  <div id="localModels" hidden>
-    <label for="hfLink">本機影片模型：貼上 Hugging Face 模型連結</label>
-    <div class="row">
-      <input id="hfLink" type="url" autocomplete="off" spellcheck="false" placeholder="https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B">
-      <button id="hfDownload" type="button">下載</button>
-      <button id="hfCancel" type="button" hidden>取消</button>
-    </div>
-    <div id="modelStatus" class="note"></div>
-    <div id="hfProgress"></div>
-    <div class="note">只支援清單上的模型（目前：Wan2.2 TI2V-5B fp16，三個檔案約 18 GB）。權重下載到 server 那台機器的 ComfyUI models 資料夾；已經有的檔案不會重新下載，中斷後再按「下載」會接續。</div>
+    <div id="accountNote" class="note">登入會在新分頁開啟 Higgsfield 的授權頁；完成後回到這裡，狀態會變成「已登入」。登入資料（token）只放在 Server URL 那台 server 的記憶體裡：不會進到瀏覽器，也不會寫進磁碟，server 重新啟動後要重新登入。只支援和瀏覽器同一台機器上的 server（http://127.0.0.1:8787）。目前登入還不會用來生成影片：生成仍然使用下面的 Higgsfield API 憑證（keyId:secret）。</div>
   </div>
 
-  <label for="splitMode">分鏡方式</label>
-  <select id="splitMode">
-    <option value="lazy" selected>懶人（免 key）</option>
-    <option value="llm">智慧（LLM）</option>
-  </select>
-  <div id="lazyNote" class="note">懶人：不呼叫任何文字 LLM，也不需要 key。server 依段落和句子把文字切成每段約 240 字的分鏡（一次最多 20 段，超過的文字不會排進去），原文直接當作 prompt，後面加上固定的鏡頭描述；保留原文的語言，不改寫。18+ 的原文也會原樣送給影片供應商：對方的內容審核可能拒絕那一段（Higgsfield 被拒絕的片段不計費），ViVid 不會替你改寫。想要 LLM 編寫的分鏡，改選「智慧」。</div>
-
-  <div id="llmFields" hidden>
-  <label for="llmBaseUrl">文字 LLM Base URL</label>
-  <input id="llmBaseUrl" type="url" autocomplete="off" spellcheck="false" value="http://127.0.0.1:11434/v1">
-  <div class="presets">
-    <span class="note">快速填入：</span>
-    <button id="llmUseLocal" type="button">本機（Ollama）</button>
-    <button id="llmUseCloud" type="button">OpenRouter</button>
-  </div>
-  <label for="llmModel">文字 LLM Model</label>
-  <input id="llmModel" type="text" autocomplete="off" spellcheck="false" value="hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-Q3_K_XL">
-  <div class="note">整章分鏡用；「快速單支」不需要。可以填本機 LLM server 認得的任何模型 id（`ollama list`）。</div>
-  <div id="llmLocalNote" class="note" hidden>本機 LLM（127.0.0.1 / localhost）：不需要 API key，文字不會離開這台機器。</div>
-
-  <div id="llmKeyField">
-    <label for="llmApiKey">文字 LLM API key（OpenRouter 或相容服務）</label>
-    <input id="llmApiKey" type="password" autocomplete="off" spellcheck="false">
+  <div id="higgsfieldKeyField">
+    <label for="higgsfieldKey">Higgsfield API 憑證（keyId:secret）</label>
+    <input id="higgsfieldKey" type="password" autocomplete="off" spellcheck="false" placeholder="KEY_ID:KEY_SECRET">
     <div class="row saved">
-      <span id="llmApiKeySaved" class="note grow"></span>
-      <button id="llmApiKeyClear" type="button" hidden>清除</button>
+      <span id="higgsfieldKeySaved" class="note grow"></span>
+      <button id="higgsfieldKeyClear" type="button" hidden>清除</button>
     </div>
-    <div class="note">Base URL 不在這台機器上時才需要。</div>
+    <div id="higgsfieldNote" class="note">Higgsfield（Wan 3.0 文字轉影片）：把 key id 和 key secret 用冒號接成一個字串貼上（keyId:secret）。憑證只由 Server URL 那台 server 送給 Higgsfield，瀏覽器不會直接呼叫 Higgsfield。每段 2–30 秒，解析度 480p／720p／1080p。費用以 Higgsfield 帳單為準。</div>
   </div>
 
-  <label for="llmMature">18+ 段落處理</label>
-  <select id="llmMature">
-    <option value="adapt" selected>含蓄改編</option>
-    <option value="off">忠實呈現</option>
-  </select>
-  <div class="note">忠實呈現：不加入「含蓄改編」規則，需要自己設定願意處理原文的模型（上面的 Model 可填任何本機模型 id；ViVid 不內建、不推薦、也不會下載任何無審查模型）。本機開放權重沒有供應商的內容審核：生成內容的法律與道德責任由使用者自負。主流雲端影片供應商仍然會擋。</div>
-  </div>
-  <div class="note">金鑰以明文存在這個瀏覽器（chrome.storage.local），而且每次都會送到上面的 Server URL。畫面上遮住只是不讓旁人看到，不是加密。</div>
+  <div class="label">分鏡與 18+ 內容</div>
+  <div id="lazyNote" class="note">分鏡不呼叫任何文字 LLM，也不需要 key。server 依段落和句子把文字切成每段約 240 字的分鏡（一次最多 20 段，超過的文字不會排進去），原文直接當作 prompt，後面加上固定的鏡頭描述；保留原文的語言，不改寫。18+ 的原文也會原樣送給 Higgsfield：對方的內容審核可能拒絕那一段（被拒絕的片段不計費），ViVid 不會替你改寫。</div>
+  <div class="note">Higgsfield 憑證以明文存在這個瀏覽器（chrome.storage.local），而且每次生成都會送到上面的 Server URL。畫面上遮住只是不讓旁人看到，不是加密。</div>
 
   <details id="settingsAdvanced">
-    <summary>進階（模型）</summary>
-    <label>影片 Provider
-      <select id="provider">
-        <option value="fal">fal</option>
-        <option value="pika" selected>pika</option>
-        <option value="comfy">本機（ComfyUI）</option>
-        <option value="higgsfield">Higgsfield（Wan 3.0）</option>
-      </select>
-    </label>
-    <label>影片 Model
-      <input id="model" type="text" list="models" autocomplete="off" spellcheck="false">
-    </label>
-    <datalist id="models"></datalist>
+    <summary>進階（秒數與解析度）</summary>
     <div class="pair">
       <label>每段秒數
-        <input id="duration" type="number" min="1" step="1" value="3">
+        <input id="duration" type="number" min="2" max="30" step="1" value="5">
       </label>
       <label>解析度
         <select id="resolution">

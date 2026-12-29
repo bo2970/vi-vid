@@ -1,58 +1,32 @@
 // Popup wiring: DOM and chrome.* only. The rules live in api.js and grab.js.
 //
-// One flow, two cards sharing one text: ① 抓出文本 → ② 製作影片. Keys, models and every other
-// knob live in the settings view, which is this same document with the main view hidden — so
-// nothing typed or running is lost by opening it.
+// One flow, two cards sharing one text: ① 抓出文本 → ② 製作影片. One provider, Higgsfield: the
+// account, the API credential and the two knobs of a clip live in the settings view, which is
+// this same document with the main view hidden — so nothing typed or running is lost by opening it.
 import {
   AUTH_POLL_MS,
   AUTH_WAIT_MS,
-  CLOUD_LLM_BASE_URL,
-  CLOUD_LLM_MODEL,
-  DEFAULT_PROVIDER,
   DEFAULT_SERVER_URL,
-  HIGGSFIELD,
-  HIGGSFIELD_LIMITS,
+  HIGGSFIELD_COST_NOTE,
   LAZY_PLAN_SCENES,
-  LOCAL_LLM_BASE_URL,
-  LOCAL_LLM_MODEL,
-  LOCAL_PROVIDERS,
   MAX_COST_POLLS,
   MAX_POLL_ERRORS,
-  MODELS,
   PERSISTED,
   RETIRED_KEYS,
-  SPLIT_LAZY,
-  SPLIT_LLM,
-  SPLIT_MODES,
   authStatus,
   batchVideoUrl,
   buildGenerateBody,
   buildLazySplitBody,
-  buildLlm,
-  cancelModelDownload,
   clipText,
   composePrompt,
   costNote,
   createBatch,
-  deleteScene,
   describeAccount,
-  describeDownload,
-  describeModels,
-  describeTime,
-  downloadModel,
-  estimateCost,
-  estimateTime,
-  formatDuration,
   generate,
   getBatch,
   getJob,
   health,
   hostPattern,
-  isLocal,
-  isLoopbackUrl,
-  keyFieldFor,
-  listModels,
-  llmDefaults,
   loginRedirectProblem,
   logout,
   maskKey,
@@ -60,12 +34,10 @@ import {
   regenerateScene,
   remoteHost,
   splitLazy,
-  splitModeFor,
-  splitText,
   startLogin,
   stitchBatch,
+  usableSettings,
   videoUrl,
-  waitBudgetMs,
 } from "./api.js";
 import { grabPageText } from "./grab.js";
 
@@ -74,14 +46,12 @@ const POLL_MS = 3000;
 const SINGLE_CHARS = 2000;
 /** Characters of 抓取全章. */
 const FULL_GRAB_CHARS = 50000;
-/** The server's limit on the text of one `/split`. */
+/** The server's limit on the text of one scene plan. */
 const MAX_SPLIT_CHARS = 100000;
-/** How long the popup waits for a cloud batch before it stops polling; a local one gets `waitBudgetMs`. */
+/** How long the popup waits for a batch before it stops polling. */
 const BATCH_TIMEOUT_MS = 30 * 60 * 1000;
-/** The same for a single cloud clip. */
+/** The same for a single clip. */
 const SINGLE_TIMEOUT_MS = 10 * 60 * 1000;
-/** How often the settings look again at a model download that is running. */
-const MODELS_POLL_MS = 2000;
 /** Drafts typed into a textarea are saved this long after the last keystroke. */
 const SAVE_DELAY_MS = 300;
 /**
@@ -91,15 +61,9 @@ const SAVE_DELAY_MS = 300;
 const CHAPTER_KEY = "chapterDraft";
 const SINGLE_KEY = "singleJob";
 
-const NEED_VIDEO_KEY = "還沒有影片 API key：請貼在這裡，按「完成」後再試一次。";
 const NEED_HIGGSFIELD_KEY = "還沒有 Higgsfield 憑證：請把 keyId:secret 貼在這裡，按「完成」後再試一次。";
-/** The fields that hold a secret: shown masked, each with a button that removes it. */
-const KEY_IDS = ["apiKey", "llmApiKey", "higgsfieldKey"];
-const NEED_LLM_KEY =
-  "這個文字 LLM 不在這台機器上，需要 API key：請貼在這裡，按「完成」後再試一次。（改用本機 LLM 就不需要：按 Base URL 下面的「本機（Ollama）」；把「分鏡方式」改成「懶人」則完全不用 LLM。）";
-/** Under a local plan's estimate: where the numbers come from, and what the wait is like. */
-const LOCAL_PLAN_NOTE =
-  "估計值：依 DGX Spark 的公開實測推算（1280×704，模型已載入），第一段另加模型載入時間。本機一次只生成一段；按下「開始生成」後可以關掉這個視窗，server 會繼續，之後再打開接續。";
+/** The one field that holds a secret: shown masked, with a button that removes it. */
+const KEY_ID = "higgsfieldKey";
 
 const $ = (id) => document.getElementById(id);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -115,11 +79,6 @@ function show(el, text, isError = false) {
 
 function serverUrl() {
   return $("serverUrl").value.trim() || DEFAULT_SERVER_URL;
-}
-
-/** 分鏡方式 is 懶人: the scene plan is cut from the text by the server — no LLM, no key. */
-function isLazy() {
-  return $("splitMode").value === SPLIT_LAZY;
 }
 
 // ---- Storage --------------------------------------------------------------------------------
@@ -163,7 +122,11 @@ function flushSave(name) {
   }
 }
 
-/** Fill the fields from storage. Resolves to everything read, the drafts included. */
+/**
+ * Fill the fields from storage. Resolves to everything read, the drafts included. What an
+ * earlier version stored for a provider, a model or an LLM is not read at all, and a clip
+ * length or resolution Higgsfield does not take leaves the default (`usableSettings`).
+ */
 async function restore() {
   let saved = {};
   try {
@@ -171,83 +134,18 @@ async function restore() {
   } catch {
     // Nothing saved yet, or storage is unavailable: the defaults stand.
   }
-  for (const key of PERSISTED) {
-    const value = saved[key];
+  for (const [key, value] of Object.entries(usableSettings(saved))) {
     const input = $(key);
-    if (typeof value !== "string" || value === "") {
-      continue;
-    }
     if (input.type === "checkbox") {
       input.checked = value === "1";
-      continue;
+    } else {
+      input.value = value;
     }
-    // A select only takes a value it has an option for; anything else leaves its default.
-    if (input.options && !Array.from(input.options).some((option) => option.value === value)) {
-      continue;
-    }
-    input.value = value;
-    if (key === "provider") {
-      // Its suggestions and default model first; the saved model, if any, comes next in the list.
-      useProvider();
-    }
-  }
-  // An LLM field with nothing stored: local for a fresh install (zero keys); the cloud service
-  // for an install that already holds an LLM key — and there it is written down, so it stays.
-  const defaults = llmDefaults(saved);
-  for (const [key, value] of [["llmBaseUrl", defaults.baseUrl], ["llmModel", defaults.model]]) {
-    if (typeof saved[key] !== "string" || saved[key] === "") {
-      $(key).value = value;
-      if (!isLoopbackUrl(defaults.baseUrl)) {
-        saveField(key);
-      }
-    }
-  }
-  // 分鏡方式 with nothing stored: 懶人 for a fresh install; an install that has stored anything
-  // was set up before lazy mode and keeps its LLM. Written down either way, so it stays put.
-  if (!SPLIT_MODES.includes(saved.splitMode)) {
-    $("splitMode").value = splitModeFor(saved);
-    saveField("splitMode");
   }
   return saved;
 }
 
 // ---- Settings view --------------------------------------------------------------------------
-
-/** Fill the model suggestions for the selected provider and switch to its default model. */
-function useProvider() {
-  const provider = $("provider").value;
-  const models = MODELS[provider] ?? [];
-  const list = $("models");
-  list.textContent = "";
-  for (const model of models) {
-    const option = document.createElement("option");
-    option.value = model;
-    list.appendChild(option);
-  }
-  $("model").value = models[0] ?? "";
-  $("providerName").textContent = provider;
-  // A local provider has no video key to ask for, and one fixed frame.
-  const local = isLocal(provider);
-  $("videoKeyField").hidden = local;
-  $("localNote").hidden = !local;
-  $("resolution").disabled = local;
-  // Higgsfield has a credential of its own (keyId:secret): its field takes the place of the shared video key.
-  const higgsfield = provider === HIGGSFIELD;
-  $("sharedKeyField").hidden = higgsfield;
-  $("higgsfieldKeyField").hidden = !higgsfield;
-  $("duration").min = higgsfield ? String(HIGGSFIELD_LIMITS.minDurationSec) : "1";
-  $("duration").max = local ? "5" : higgsfield ? String(HIGGSFIELD_LIMITS.maxDurationSec) : "";
-  // Its models are files on the server's machine: the block that loads them by Hugging Face link.
-  $("localModels").hidden = !local;
-  // What 全本機模式 said about itself is not true of a cloud API.
-  $("localStackStatus").hidden = higgsfield;
-}
-
-/** The credential of the selected video provider, as typed: `""` for a local one, which has none. */
-function videoKey(provider) {
-  const id = keyFieldFor(provider);
-  return id === "" ? "" : $(id).value;
-}
 
 /** Open the settings view; with `focusId`, on that field, and with `notice` saying why. */
 function showSettings(focusId, notice = "") {
@@ -257,7 +155,6 @@ function showSettings(focusId, notice = "") {
   bar.textContent = notice;
   bar.hidden = notice === "";
   updateKeys();
-  refreshModels();
   refreshAccount();
   if (focusId) {
     const field = $(focusId);
@@ -270,7 +167,6 @@ function showSettings(focusId, notice = "") {
 }
 
 function showMain() {
-  clearTimeout(modelsTimer); // the download carries on in the server; only the watching stops
   clearTimeout(accountTimer); // a login under way carries on in its tab; the settings look again when they are opened
   $("settingsView").hidden = true;
   $("mainView").hidden = false;
@@ -289,124 +185,11 @@ function requireKey(id, notice) {
   return false;
 }
 
-/** A stored key shows as 「已儲存 ••••末四碼」 with a button that removes it. A local LLM has no key field at all. */
+/** The stored credential shows as 「已儲存 ••••末四碼」 with a button that removes it. */
 function updateKeys() {
-  for (const id of KEY_IDS) {
-    const masked = maskKey($(id).value);
-    $(`${id}Saved`).textContent = masked === "" ? "尚未設定" : `已儲存 ${masked}`;
-    $(`${id}Clear`).hidden = masked === "";
-  }
-  // An empty field is read by the rule the request and the next open go by (`llmDefaults`):
-  // the popup never says "stays on this machine" about an LLM the text would not stay with.
-  const localLlm = isLoopbackUrl(llmDefaults({ llmApiKey: $("llmApiKey").value, llmBaseUrl: $("llmBaseUrl").value }).baseUrl);
-  $("llmKeyField").hidden = localLlm;
-  $("llmLocalNote").hidden = !localLlm;
-  if ($("provider").value === HIGGSFIELD) {
-    // The scene prompts go to Higgsfield: "the text does not leave this machine" would not be the whole story.
-    $("llmLocalNote").hidden = true;
-  }
-  // 懶人 uses no LLM: nothing about one is on screen — least of all a key field.
-  const lazy = isLazy();
-  $("lazyNote").hidden = !lazy;
-  $("llmFields").hidden = lazy;
-  if (lazy) {
-    $("llmKeyField").hidden = true;
-    $("llmLocalNote").hidden = true;
-  }
-}
-
-/** Fill the text-LLM fields with a preset and keep them. */
-function useLlm(baseUrl, model) {
-  $("llmBaseUrl").value = baseUrl;
-  $("llmModel").value = model;
-  saveField("llmBaseUrl");
-  saveField("llmModel");
-  updateKeys();
-}
-
-/**
- * 全本機模式: one click to the zero-key setup — video through the local provider (ComfyUI),
- * scene plans through the local LLM, 5 s clips. Nothing here asks for, stores or sends a key.
- */
-function useLocalStack() {
-  $("provider").value = LOCAL_PROVIDERS[0];
-  useProvider();
-  $("duration").value = "5";
-  for (const key of ["provider", "model", "duration"]) {
-    saveField(key);
-  }
-  // What this button says it does: the scene plan comes from the local LLM, not from 懶人.
-  $("splitMode").value = SPLIT_LLM;
-  saveField("splitMode");
-  useLlm(LOCAL_LLM_BASE_URL, LOCAL_LLM_MODEL);
-  updateChapter();
-  refreshModels();
-  show($("localStackStatus"), "已切換為全本機：影片用本機 ComfyUI，分鏡用本機 LLM，每段 5 秒。不需要任何 API key。");
-}
-
-// ---- Local models, by Hugging Face link ---------------------------------------------------------
-
-let modelsTimer;
-/** Bumped by every look at the models, so an answer that comes back late does not overwrite a newer one. */
-let modelsLook = 0;
-
-/** Show what the server has on disk and how a download is doing; while one runs, look again every 2 s. */
-async function refreshModels() {
-  clearTimeout(modelsTimer);
-  if (!isLocal($("provider").value) || $("settingsView").hidden) {
-    return;
-  }
-  const look = (modelsLook += 1);
-  let info;
-  try {
-    info = await listModels(serverUrl());
-  } catch (err) {
-    if (look === modelsLook) {
-      show($("modelStatus"), `讀不到模型清單：${message(err)}`, true);
-      $("hfDownload").disabled = false;
-    }
-    return;
-  }
-  if (look !== modelsLook) {
-    return;
-  }
-  show($("modelStatus"), describeModels(info));
-  const download = info.download;
-  const running = download?.status === "downloading";
-  show($("hfProgress"), describeDownload(download), download?.status === "failed");
-  $("hfCancel").hidden = !running;
-  $("hfDownload").disabled = running || info.configured !== true;
-  if (running) {
-    modelsTimer = setTimeout(refreshModels, MODELS_POLL_MS);
-  }
-}
-
-/** 下載: hand the pasted link to the server, which checks it against its list and starts fetching. */
-async function startModelDownload() {
-  const button = $("hfDownload");
-  button.disabled = true;
-  show($("hfProgress"), "檢查連結…");
-  try {
-    const download = await downloadModel(serverUrl(), $("hfLink").value);
-    show($("hfProgress"), describeDownload(download));
-  } catch (err) {
-    show($("hfProgress"), `無法下載：${message(err)}`, true);
-    button.disabled = false;
-    return;
-  }
-  await refreshModels();
-}
-
-async function stopModelDownload() {
-  $("hfCancel").disabled = true;
-  try {
-    await cancelModelDownload(serverUrl());
-  } catch (err) {
-    show($("hfProgress"), `取消失敗：${message(err)}`, true);
-  } finally {
-    $("hfCancel").disabled = false;
-  }
-  await refreshModels();
+  const masked = maskKey($(KEY_ID).value);
+  $(`${KEY_ID}Saved`).textContent = masked === "" ? "尚未設定" : `已儲存 ${masked}`;
+  $(`${KEY_ID}Clear`).hidden = masked === "";
 }
 
 // ---- Higgsfield account: a login the server holds ------------------------------------------------
@@ -504,18 +287,17 @@ async function logoutAccount() {
   }
 }
 
-function clearKey(id) {
-  $(id).value = "";
-  saveField(id);
+function clearKey() {
+  $(KEY_ID).value = "";
+  saveField(KEY_ID);
   updateKeys();
 }
 
-/** The keys and the text go to the server: when that is not this machine, the main view says where. */
+/** The credential and the text go to the server: when that is not this machine, the main view says where. */
 function updateServerNote() {
   const host = remoteHost(serverUrl());
-  const sent = isLocal($("provider").value) ? "文字、prompt 和文字 LLM 的 API key 會送到這台主機" : "你的 API key 會送到這台主機";
   $("serverHost").hidden = host === "";
-  $("serverHost").textContent = host === "" ? "" : `Server：${host} — ${sent}`;
+  $("serverHost").textContent = host === "" ? "" : `Server：${host} — 文字、prompt 和你的 Higgsfield 憑證會送到這台主機`;
 }
 
 /** The server URL the last health check was for. */
@@ -534,7 +316,7 @@ async function checkHealth() {
   try {
     const info = await health(base);
     if (info.ok === true) {
-      ok = `連線正常（providers: ${Array.isArray(info.providers) ? info.providers.join(", ") : ""}）`;
+      ok = "連線正常";
     } else {
       problem = "server 有回應，但不是 ViVid server";
     }
@@ -614,29 +396,18 @@ function isSingle() {
   return $("quickSingle").checked;
 }
 
-/** Show the half of ② that belongs to the chosen path, and what that path will cost. */
+/** Show the half of ② that belongs to the chosen path, and what is known of its cost: whose bill it is, never a figure. */
 function updateMode() {
   const single = isSingle();
   $("singleArea").hidden = !single;
   $("chapterArea").hidden = single;
   $("modeNote").textContent = single
-    ? `只用文字的前 ${SINGLE_CHARS} 字生成一支短片；不會用到文字 LLM。`
-    : "整章：先把文字拆成分鏡，確認段數和預估費用後，每段各生成一支短片，再合併成一支影片。";
-  const provider = $("provider").value;
-  if (single && isLocal(provider)) {
-    const time = estimateTime([0], provider, $("duration").value);
-    $("estimate").textContent = time
-      ? `本機・$0・預估時間（${time.label}）：約 ${formatDuration(time.perClipSec)}（一支短片）`
-      : "本機・$0・預估時間依秒數而定";
-  } else if (single) {
-    const cost = estimateCost([0], provider, $("duration").value, $("resolution").value);
-    $("estimate").textContent = cost === undefined ? costNote(provider) || "費用依模型而定" : `預估 ≈$${cost.toFixed(2)}（一支短片）`;
-  } else if (isLocal(provider)) {
-    const planning = isLazy() ? "產生分鏡不會呼叫任何 LLM" : "產生分鏡只會呼叫文字 LLM";
-    $("estimate").textContent = chapter.planned ? "" : `${planning}；影片要等你確認預估時間、按下「開始生成」才開始。`;
+    ? `只用文字的前 ${SINGLE_CHARS} 字生成一支短片，不經過分鏡。`
+    : "整章：先把文字拆成分鏡，確認段數後，每段各生成一支短片，再合併成一支影片。";
+  if (single) {
+    $("estimate").textContent = HIGGSFIELD_COST_NOTE;
   } else {
-    const planning = isLazy() ? "產生分鏡不會呼叫任何 LLM，也不花錢" : "產生分鏡只會呼叫文字 LLM";
-    $("estimate").textContent = chapter.planned ? "" : `${planning}；影片要等你按下「開始生成」才開始計費。`;
+    $("estimate").textContent = chapter.planned ? "" : "產生分鏡不會呼叫任何 LLM，也不花錢；影片要等你按下「開始生成」才開始計費。";
   }
   updateMakeButton();
 }
@@ -647,7 +418,7 @@ function updateMakeButton() {
   button.textContent = !isSingle() && chapter.planned ? "重新產生分鏡" : "製作影片";
 }
 
-// ---- 快速單支: one clip straight from the text, no LLM ------------------------------------------
+// ---- 快速單支: one clip straight from the text, no scene plan -----------------------------------
 
 const single = { busy: false };
 
@@ -690,10 +461,6 @@ function showVideo(base, id) {
 }
 
 function showCost(job) {
-  if (isLocal(job.provider)) {
-    $("cost").textContent = "花費：本機・$0";
-    return;
-  }
   if (costNote(job.provider) !== "") {
     $("cost").textContent = costNote(job.provider); // no figure is reported, and none is made up
     return;
@@ -702,14 +469,10 @@ function showCost(job) {
 }
 
 async function startSingle() {
-  const provider = $("provider").value;
-  if (provider === HIGGSFIELD ? !requireKey("higgsfieldKey", NEED_HIGGSFIELD_KEY) : !isLocal(provider) && !requireKey("apiKey", NEED_VIDEO_KEY)) {
+  if (!requireKey(KEY_ID, NEED_HIGGSFIELD_KEY)) {
     return;
   }
-  // A local clip takes minutes, not seconds: the wait follows its estimate.
-  const waitMs = waitBudgetMs(estimateTime([0], provider, $("duration").value), SINGLE_TIMEOUT_MS);
-  const body = buildGenerateBody(provider, videoKey(provider), {
-    model: $("model").value,
+  const body = buildGenerateBody($(KEY_ID).value, {
     prompt: composePrompt(clipText($("mainText").value.trim(), SINGLE_CHARS), $("notes").value),
     duration: $("duration").value,
     resolution: $("resolution").value,
@@ -721,12 +484,12 @@ async function startSingle() {
   const started = Date.now();
   const job = await generate(base, body);
   // Remembered, so the clip is still reachable when the popup was closed while it rendered.
-  storeSet(SINGLE_KEY, { id: job.id, base, started, waitMs });
-  await watchSingle(base, job, started, waitMs);
+  storeSet(SINGLE_KEY, { id: job.id, base, started });
+  await watchSingle(base, job, started);
 }
 
 /** Follow a submitted job to its end: the status line counts the seconds, the clip plays as soon as it is ready. */
-async function watchSingle(base, submitted, started, waitMs = SINGLE_TIMEOUT_MS) {
+async function watchSingle(base, submitted, started) {
   const status = $("status");
   let job = submitted;
   let state = job.status;
@@ -737,7 +500,7 @@ async function watchSingle(base, submitted, started, waitMs = SINGLE_TIMEOUT_MS)
     if (job.status !== "failed") {
       job = await pollUntilDone(base, job.id, fetch, {
         intervalMs: POLL_MS,
-        timeoutMs: waitMs,
+        timeoutMs: SINGLE_TIMEOUT_MS,
         // A provider that reports no cost is not waited on for one.
         maxCostPolls: costNote(job.provider) === "" ? undefined : 0,
         onUpdate(update) {
@@ -793,8 +556,7 @@ async function resumeSingle(saved) {
     return;
   }
   const started = typeof saved.started === "number" ? saved.started : Date.now();
-  const waitMs = typeof saved.waitMs === "number" ? saved.waitMs : SINGLE_TIMEOUT_MS;
-  await singleOp(() => watchSingle(saved.base, { ...job, id: saved.id }, started, waitMs));
+  await singleOp(() => watchSingle(saved.base, { ...job, id: saved.id }, started));
 }
 
 // ---- 整章: text → scene plan → one clip per scene → one stitched video --------------------------
@@ -810,9 +572,6 @@ const chapter = {
   /** The batch being generated, and the server it lives on. `""` while there is only a plan. */
   batchId: "",
   base: "",
-  /** Whether that batch is generated locally (one scene at a time, minutes each), and how long to wait for it. */
-  local: false,
-  waitMs: BATCH_TIMEOUT_MS,
   /** One operation at a time; the section's buttons are disabled while it runs. */
   busy: false,
   /** Bumped by every operation, so a background wait left over from an earlier one lets go. */
@@ -833,8 +592,6 @@ function saveChapter() {
     scenes: chapter.scenes.map((scene) => ({ title: scene.title, prompt: scene.prompt, id: scene.id ?? "" })),
     batchId: chapter.batchId,
     base: chapter.base,
-    local: chapter.local,
-    waitMs: chapter.waitMs,
   });
 }
 
@@ -853,8 +610,6 @@ function restoreChapter(saved) {
   const hasBatch = typeof saved.batchId === "string" && saved.batchId !== "" && typeof saved.base === "string";
   chapter.batchId = hasBatch ? saved.batchId : "";
   chapter.base = hasBatch ? saved.base : "";
-  chapter.local = hasBatch && saved.local === true;
-  chapter.waitMs = hasBatch && typeof saved.waitMs === "number" ? saved.waitMs : BATCH_TIMEOUT_MS;
 }
 
 /** Typed text lives in the textareas: take it into the plan before anything re-renders. */
@@ -867,27 +622,11 @@ function syncPrompts() {
 }
 
 /**
- * 「N 段・預估 $X」 next to 開始生成: the one place the user confirms a spend. For a local
- * provider the spend is time: 「本機・$0・預估時間（估計）：N 段 × 約 M 分鐘 ≈ 總時間」.
+ * 「N 段・費用以 Higgsfield 帳單為準」 next to 開始生成: the one place the user confirms a spend.
+ * The API reports no price, so none is shown — not an estimate, and never a zero.
  */
 function updatePlanHeader() {
-  const note = $("planNote");
-  note.hidden = true;
-  if (!chapter.planned) {
-    $("planHeader").textContent = "";
-    return;
-  }
-  const provider = $("provider").value;
-  if (isLocal(provider)) {
-    const time = estimateTime(chapter.scenes, provider, $("duration").value);
-    $("planHeader").textContent = time ? describeTime(time) : `${chapter.scenes.length} 段・本機・$0・預估時間依秒數而定`;
-    note.textContent = LOCAL_PLAN_NOTE;
-    note.hidden = false;
-    return;
-  }
-  const cost = estimateCost(chapter.scenes, provider, $("duration").value, $("resolution").value);
-  const estimate = cost === undefined ? costNote(provider) || "費用依模型而定" : `預估 ≈$${cost.toFixed(2)}`;
-  $("planHeader").textContent = `${chapter.scenes.length} 段・${estimate}`;
+  $("planHeader").textContent = chapter.planned ? `${chapter.scenes.length} 段・${HIGGSFIELD_COST_NOTE}` : "";
 }
 
 /**
@@ -1011,24 +750,8 @@ async function batchOp(operation) {
 }
 
 /**
- * The user's own text LLM. One on this machine needs no key and gets none; for any other, a
- * missing key opens the settings on that field and this returns `undefined`.
- */
-function llmConfig() {
-  try {
-    return buildLlm($("llmApiKey").value, $("llmBaseUrl").value, $("llmModel").value);
-  } catch (err) {
-    if (err?.needsKey !== true) {
-      throw err;
-    }
-    showSettings("llmApiKey", NEED_LLM_KEY);
-    return undefined;
-  }
-}
-
-/**
- * 製作影片 (整章): make the scene plan, then show it to confirm. 懶人: `POST /split-lazy` with the
- * text alone. 智慧: `POST /split` with the text and the user's own LLM.
+ * 製作影片 (整章): make the scene plan, then show it to confirm. The server cuts the text into
+ * scenes itself (`POST /split-lazy` with the text alone): no LLM is called and no key is sent.
  */
 async function makePlan() {
   const text = $("mainText").value;
@@ -1038,21 +761,8 @@ async function makePlan() {
   if (text.length > MAX_SPLIT_CHARS) {
     throw new Error(`文字有 ${text.length} 字，超過上限 ${MAX_SPLIT_CHARS} 字`);
   }
-  let plan;
-  if (isLazy()) {
-    // No LLM setting is read on this path: whatever key is stored, none can go along.
-    show($("chapterStatus"), "產生分鏡中…");
-    plan = await splitLazy(serverUrl(), buildLazySplitBody(text));
-  } else {
-    const llm = llmConfig();
-    if (!llm) {
-      return;
-    }
-    const mature = $("llmMature").value === "off" ? "off" : "adapt";
-    // A local LLM that was unloaded reads its weights back in first: say so, or minutes of nothing look like a hang.
-    show($("chapterStatus"), isLoopbackUrl(llm.baseUrl) ? "產生分鏡中…（本機 LLM：第一次要先載入模型，可能需要幾分鐘）" : "產生分鏡中…");
-    plan = await splitText(serverUrl(), { text, llm, mature });
-  }
+  show($("chapterStatus"), "產生分鏡中…");
+  const plan = await splitLazy(serverUrl(), buildLazySplitBody(text));
   const scenes = [];
   for (const scene of plan.scenes) {
     if (scene && typeof scene.prompt === "string" && scene.prompt.trim() !== "") {
@@ -1068,16 +778,13 @@ async function makePlan() {
   chapter.planned = true;
   chapter.batchId = "";
   chapter.base = "";
-  chapter.local = false;
-  chapter.waitMs = BATCH_TIMEOUT_MS;
   $("chapterResult").replaceChildren();
   $("planDetails").open = false;
   saveChapter();
   renderPlan();
-  const what = isLocal($("provider").value) ? "預估時間" : costNote($("provider").value) !== "" ? "費用說明" : "預估費用";
-  // A lazy plan stops at its last scene: text that went on after it is in no scene, and the user is told.
-  const cut = plan.truncated === true ? `懶人模式一次最多 ${LAZY_PLAN_SCENES} 段：文字比較長，後面的部分沒有排進分鏡（可以分次貼上）。` : "";
-  show($("chapterStatus"), `分鏡好了：確認段數和${what}後按「開始生成」。要改內容可以展開「分鏡」。${cut}`);
+  // A plan stops at its last scene: text that went on after it is in no scene, and the user is told.
+  const cut = plan.truncated === true ? `一次最多 ${LAZY_PLAN_SCENES} 段：文字比較長，後面的部分沒有排進分鏡（可以分次貼上）。` : "";
+  show($("chapterStatus"), `分鏡好了：確認段數和費用說明後按「開始生成」。要改內容可以展開「分鏡」。${cut}`);
 }
 
 /** 開始生成: one `POST /batches` for the whole plan, then watch it through to the stitched video. */
@@ -1091,14 +798,12 @@ async function startBatch() {
     $("planDetails").open = true;
     throw new Error(`第 ${empty + 1} 段的 prompt 是空的`);
   }
-  // Provider, key, model, duration and resolution come from the settings, validated like a single clip's.
-  const provider = $("provider").value;
-  if (provider === HIGGSFIELD ? !requireKey("higgsfieldKey", NEED_HIGGSFIELD_KEY) : !isLocal(provider) && !requireKey("apiKey", NEED_VIDEO_KEY)) {
+  // The credential, the duration and the resolution come from the settings, validated like a single clip's.
+  if (!requireKey(KEY_ID, NEED_HIGGSFIELD_KEY)) {
     return;
   }
   const built = chapter.scenes.map((scene) =>
-    buildGenerateBody(provider, videoKey(provider), {
-      model: $("model").value,
+    buildGenerateBody($(KEY_ID).value, {
       prompt: scene.prompt,
       duration: $("duration").value,
       resolution: $("resolution").value,
@@ -1107,14 +812,8 @@ async function startBatch() {
   const base = serverUrl();
 
   show($("chapterStatus"), "送出中…");
-  // 重新生成全部, locally: what the old batch still has waiting would render first — for nobody.
-  if (chapter.batchId !== "" && chapter.local) {
-    const { base: oldBase, batchId: oldId } = chapter;
-    const waiting = chapter.scenes.filter((scene) => scene.id && !isTerminal(scene));
-    await Promise.allSettled(waiting.map((scene) => deleteScene(oldBase, oldId, scene.id)));
-  }
   const batch = await createBatch(base, {
-    provider,
+    provider: built[0].provider,
     apiKey: built[0].apiKey,
     model: built[0].request.model,
     scenes: built.map(({ request }) => ({
@@ -1125,8 +824,6 @@ async function startBatch() {
   });
   chapter.base = base;
   chapter.batchId = batch.id;
-  chapter.local = isLocal(provider);
-  chapter.waitMs = waitBudgetMs(estimateTime(chapter.scenes, provider, $("duration").value), BATCH_TIMEOUT_MS);
   chapter.scenes.forEach((scene, index) => {
     // The server answers with the scenes in the order they were sent.
     const created = batch.scenes[index];
@@ -1191,13 +888,11 @@ async function watchBatch() {
   const status = $("chapterStatus");
   const total = chapter.scenes.length;
   const started = Date.now();
-  const { waitMs } = chapter;
-  const hint = chapter.local ? "（本機一次生成一段；關掉這個視窗也會繼續）" : "";
   let errors = 0;
   while (!chapter.scenes.every(isTerminal)) {
-    show(status, `生成中… ${chapter.scenes.filter(isTerminal).length}/${total} 段完成${hint}`);
-    if (Date.now() - started >= waitMs) {
-      throw new Error(`等了 ${Math.round(waitMs / 60000)} 分鐘仍未完成，已停止等待`);
+    show(status, `生成中… ${chapter.scenes.filter(isTerminal).length}/${total} 段完成`);
+    if (Date.now() - started >= BATCH_TIMEOUT_MS) {
+      throw new Error(`等了 ${Math.round(BATCH_TIMEOUT_MS / 60000)} 分鐘仍未完成，已停止等待`);
     }
     await sleep(POLL_MS);
     let batch;
@@ -1245,8 +940,6 @@ async function resumeBatch() {
     // The server was restarted (batches live in its memory): the plan is still good.
     chapter.batchId = "";
     chapter.base = "";
-    chapter.local = false;
-    chapter.waitMs = BATCH_TIMEOUT_MS;
     for (const scene of chapter.scenes) {
       scene.id = "";
       scene.status = undefined;
@@ -1320,9 +1013,6 @@ function refreshMain() {
   updateChapter();
 }
 
-$("provider").value = DEFAULT_PROVIDER;
-useProvider();
-
 for (const key of PERSISTED) {
   const input = $(key);
   // A long text is not written to storage on every keystroke.
@@ -1346,42 +1036,11 @@ $("checkHealth").addEventListener("click", async () => {
 });
 $("serverUrl").addEventListener("input", updateServerNote);
 $("serverUrl").addEventListener("change", checkHealth);
-$("serverUrl").addEventListener("change", refreshModels);
 $("serverUrl").addEventListener("change", refreshAccount);
 $("accountLogin").addEventListener("click", loginAccount);
 $("accountLogout").addEventListener("click", logoutAccount);
-for (const id of KEY_IDS) {
-  $(id).addEventListener("input", updateKeys);
-  $(`${id}Clear`).addEventListener("click", () => clearKey(id));
-}
-// Whether the LLM key field shows at all follows the base URL.
-$("llmBaseUrl").addEventListener("input", updateKeys);
-// 分鏡方式 decides whether anything about an LLM is on screen, and what the main view says a plan costs.
-$("splitMode").addEventListener("change", () => {
-  updateKeys();
-  updateMode();
-});
-$("llmUseLocal").addEventListener("click", () => useLlm(LOCAL_LLM_BASE_URL, LOCAL_LLM_MODEL));
-$("llmUseCloud").addEventListener("click", () => useLlm(CLOUD_LLM_BASE_URL, CLOUD_LLM_MODEL));
-$("useLocal").addEventListener("click", useLocalStack);
-$("hfDownload").addEventListener("click", startModelDownload);
-$("hfCancel").addEventListener("click", stopModelDownload);
-$("provider").addEventListener("change", () => {
-  useProvider();
-  saveField("model"); // the provider's default model replaced whatever was saved
-  if ($("provider").value === HIGGSFIELD) {
-    // Wan 3.0 on Higgsfield starts at 5 s a clip; any length from 2 to 30 s can be typed over it.
-    $("duration").value = String(HIGGSFIELD_LIMITS.defaultDurationSec);
-    saveField("duration");
-  }
-  updateKeys(); // the local-LLM note follows the provider as well
-  refreshModels();
-});
-// The estimates follow the provider, the duration and the resolution.
-for (const id of ["provider", "duration", "resolution"]) {
-  $(id).addEventListener("input", updateChapter);
-  $(id).addEventListener("change", updateChapter);
-}
+$(KEY_ID).addEventListener("input", updateKeys);
+$(`${KEY_ID}Clear`).addEventListener("click", clearKey);
 
 $("mainText").addEventListener("input", textChanged);
 $("grabFull").addEventListener("click", () => grab($("grabFull"), FULL_GRAB_CHARS));
@@ -1392,7 +1051,8 @@ $("makeVideo").addEventListener("click", () => (isSingle() ? singleOp(startSingl
 $("startBatch").addEventListener("click", () => batchOp(startBatch));
 
 const saved = await restore();
-// What a removed feature left in storage goes with it.
+// What a removed feature left in storage goes with it: the settings of the providers and the
+// LLM the popup no longer offers, their keys included.
 chrome.storage.local.remove(RETIRED_KEYS).catch(() => {});
 restoreChapter(saved[CHAPTER_KEY]);
 renderPlan();
