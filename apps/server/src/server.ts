@@ -14,6 +14,7 @@ import {
   parseHiggsfieldCredential,
 } from "../../../packages/providers/src/index.ts";
 import type { ComfyOptions, HiggsfieldOptions, Job, VideoProvider, VideoRequest } from "../../../packages/providers/src/index.ts";
+import { LAZY_CHARS_PER_SCENE_RANGE, lazySplit } from "./lazy-split.ts";
 import { isLoopbackUrl, llmFetch as defaultLlmFetch, splitScenes } from "./llm.ts";
 import type { LlmConfig, LlmUnloader, LocalLlmHint, MatureMode, ScenePlan } from "./llm.ts";
 import { MODEL_FAMILIES, ModelLoaderError } from "./model-loader.ts";
@@ -163,6 +164,7 @@ const SCENE_PATH = /^\/batches\/([^/]+)\/scenes\/([^/]+)$/;
  * one `/split` call and not kept at all. Keys are never logged, never persisted and never
  * sent back. A local provider (`comfy`) has no key: its record holds `""`. An LLM on this
  * machine (a loopback base URL) needs none either — the fully local path has no key at all.
+ * `/split-lazy` makes a scene plan with no LLM whatsoever.
  */
 export function createServer(opts: ServerOptions = {}): http.Server {
   const providers = opts.providers ?? defaultProviders(opts.comfy, opts.higgsfield);
@@ -472,6 +474,35 @@ export function createServer(opts: ServerOptions = {}): http.Server {
         localSplits -= 1;
       }
     }
+  }
+
+  /**
+   * `POST /split-lazy`: the scene plan without an LLM — the text itself, cut into scenes on
+   * this server. No key is read, nothing is called, and no memory is shared with a video
+   * model, so it is never refused for local generation's sake. Answers like `/split`.
+   */
+  async function splitLazy(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const input = await readJsonObject(req, res);
+    if (!input) {
+      return;
+    }
+    const { text, maxScenes, charsPerScene } = input;
+    if (!isNonEmptyString(text) || text.length > MAX_SPLIT_TEXT_CHARS) {
+      return sendJson(res, 400, { error: `text must be a string of 1 to ${MAX_SPLIT_TEXT_CHARS} characters` });
+    }
+    // Any count may be asked for; the plan never has more than `LAZY_MAX_SCENES`.
+    if (maxScenes !== undefined && !(Number.isInteger(maxScenes) && (maxScenes as number) > 0)) {
+      return sendJson(res, 400, { error: "maxScenes must be a positive integer" });
+    }
+    const { min, max } = LAZY_CHARS_PER_SCENE_RANGE;
+    if (charsPerScene !== undefined && !(Number.isInteger(charsPerScene) && (charsPerScene as number) >= min && (charsPerScene as number) <= max)) {
+      return sendJson(res, 400, { error: `charsPerScene must be an integer from ${min} to ${max}` });
+    }
+    const plan = lazySplit(text, { maxScenes: maxScenes as number | undefined, charsPerScene: charsPerScene as number | undefined });
+    if (plan.scenes.length === 0) {
+      return sendJson(res, 400, { error: "text has nothing to make a scene from: only markup or white space" });
+    }
+    sendJson(res, 200, { style: plan.style, scenes: plan.scenes });
   }
 
   /** `POST /batches`: submit one job per scene, in order. */
@@ -798,7 +829,7 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     const batchMatch = BATCH_PATH.exec(path);
     const sceneMatch = SCENE_PATH.exec(path);
     const allowed =
-      path === "/generate" || path === "/split" || path === "/batches"
+      path === "/generate" || path === "/split" || path === "/split-lazy" || path === "/batches"
         ? ["POST"]
         : path === "/models/download"
           ? ["POST", "DELETE"]
@@ -828,6 +859,9 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     }
     if (path === "/split") {
       return split(req, res);
+    }
+    if (path === "/split-lazy") {
+      return splitLazy(req, res);
     }
     if (path === "/batches") {
       return createBatch(req, res);
