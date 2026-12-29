@@ -107,7 +107,14 @@ function llmTimeoutMs(): number | undefined {
 let server: ReturnType<typeof createServer>;
 let options: ServerOptions;
 try {
-  options = { comfy: comfyOptions(), llmUnload: llmUnloader(), models: modelLoader(), llmTimeoutMs: llmTimeoutMs() };
+  options = {
+    comfy: comfyOptions(),
+    // The Higgsfield API provider (Wan 3.0): always on, nothing to configure — the credential comes with each request.
+    higgsfield: {},
+    llmUnload: llmUnloader(),
+    models: modelLoader(),
+    llmTimeoutMs: llmTimeoutMs(),
+  };
   server = createServer(options);
 } catch (err) {
   // A bad COMFY_* or LLM_* value, or a workflow file the adapter cannot drive: say which, and do not start.

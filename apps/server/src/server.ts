@@ -4,8 +4,16 @@ import http from "node:http";
 import os from "node:os";
 import { join } from "node:path";
 
-import { COMFY_MODEL, ComfyProvider, FalProvider, PikaProvider } from "../../../packages/providers/src/index.ts";
-import type { ComfyOptions, Job, VideoProvider, VideoRequest } from "../../../packages/providers/src/index.ts";
+import {
+  COMFY_MODEL,
+  ComfyProvider,
+  FalProvider,
+  HIGGSFIELD_MODEL,
+  HiggsfieldProvider,
+  PikaProvider,
+  parseHiggsfieldCredential,
+} from "../../../packages/providers/src/index.ts";
+import type { ComfyOptions, HiggsfieldOptions, Job, VideoProvider, VideoRequest } from "../../../packages/providers/src/index.ts";
 import { isLoopbackUrl, llmFetch as defaultLlmFetch, splitScenes } from "./llm.ts";
 import type { LlmConfig, LlmUnloader, LocalLlmHint, MatureMode, ScenePlan } from "./llm.ts";
 import { MODEL_FAMILIES, ModelLoaderError } from "./model-loader.ts";
@@ -18,10 +26,20 @@ import { TEST_PAGE } from "./testpage.ts";
 export type ProviderFactory = (apiKey: string) => VideoProvider;
 
 export interface ServerOptions {
-  /** Provider id → adapter factory. Default: the fal and pika adapters, and the local `comfy` one. */
+  /**
+   * Provider id → adapter factory. Default: the fal and pika adapters, the local `comfy` one,
+   * and — when `higgsfield` is set — the Higgsfield one.
+   */
   providers?: Record<string, ProviderFactory>;
   /** Options for the built-in `comfy` adapter (ComfyUI's address, the memory guard, the workflow). Unused when `providers` is given. */
   comfy?: ComfyOptions;
+  /**
+   * Turns the built-in `higgsfield` adapter on (Higgsfield API, Wan 3.0 text-to-video), with
+   * these options — `{}` for the real API. The credential is not one of them: it comes with
+   * each request, as `apiKey` (`KEY_ID:KEY_SECRET`). Default: off (`main.ts` always sets it).
+   * Unused when `providers` is given.
+   */
+  higgsfield?: Omit<HiggsfieldOptions, "apiKey">;
   /**
    * Providers that generate on this machine instead of calling a paid API. They take no API
    * key (one that is sent is neither used nor kept), and a batch's scenes are polled one at a
@@ -83,14 +101,30 @@ interface BatchRecord {
  * the caller's key; the local one is a single instance for the whole server — its queue is
  * what keeps local generation to one job at a time.
  */
-function defaultProviders(comfy: ComfyOptions = {}): Record<string, ProviderFactory> {
+function defaultProviders(
+  comfy: ComfyOptions = {},
+  higgsfield?: Omit<HiggsfieldOptions, "apiKey">,
+): Record<string, ProviderFactory> {
   const local = new ComfyProvider(comfy);
-  return {
+  const providers: Record<string, ProviderFactory> = {
     fal: (apiKey) => new FalProvider({ apiKey }),
     pika: (apiKey) => new PikaProvider({ apiKey }),
     comfy: () => local,
   };
+  if (higgsfield) {
+    providers.higgsfield = (apiKey) => new HiggsfieldProvider({ ...higgsfield, apiKey });
+  }
+  return providers;
 }
+
+/**
+ * Built-in providers whose key has a shape of its own. It is checked when a request comes in —
+ * a malformed one is the caller's mistake (`400`), not a failed job — and the check throws an
+ * `Error` that says what is wrong without quoting the key.
+ */
+const DEFAULT_CREDENTIAL_CHECKS: Record<string, (apiKey: string) => unknown> = {
+  higgsfield: parseHiggsfieldCredential,
+};
 
 const DEFAULT_LOCAL_PROVIDERS: readonly string[] = ["comfy"];
 
@@ -99,6 +133,7 @@ const DEFAULT_MODELS: Record<string, string> = {
   fal: "fal-ai/kling-video/v3/pro/text-to-video",
   pika: "pika/pika-h3-flex/text-to-video",
   comfy: COMFY_MODEL,
+  higgsfield: HIGGSFIELD_MODEL,
 };
 
 const MAX_BODY_BYTES = 1024 * 1024;
@@ -130,7 +165,9 @@ const SCENE_PATH = /^\/batches\/([^/]+)\/scenes\/([^/]+)$/;
  * machine (a loopback base URL) needs none either — the fully local path has no key at all.
  */
 export function createServer(opts: ServerOptions = {}): http.Server {
-  const providers = opts.providers ?? defaultProviders(opts.comfy);
+  const providers = opts.providers ?? defaultProviders(opts.comfy, opts.higgsfield);
+  // The checks belong to the built-in adapters: a caller's own `providers` judge their keys themselves.
+  const credentialChecks = opts.providers ? {} : DEFAULT_CREDENTIAL_CHECKS;
   const localProviders = new Set(opts.localProviders ?? DEFAULT_LOCAL_PROVIDERS);
   const maxJobs = Math.max(1, opts.maxJobs ?? 100);
   const maxBatches = Math.max(1, opts.maxBatches ?? 20);
@@ -278,7 +315,8 @@ export function createServer(opts: ServerOptions = {}): http.Server {
 
   /**
    * The `provider` and `apiKey` of a request body, or `undefined` after answering 400.
-   * A local provider needs no key, and one that came along is dropped here.
+   * A local provider needs no key, and one that came along is dropped here. A key with a shape
+   * of its own (Higgsfield's `KEY_ID:KEY_SECRET`) is refused here when it does not have it.
    */
   function readCredentials(
     input: Record<string, unknown>,
@@ -296,6 +334,14 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     if (apiKey === "") {
       sendJson(res, 400, { error: "apiKey must be a non-empty string" });
       return undefined;
+    }
+    if (Object.hasOwn(credentialChecks, providerId)) {
+      try {
+        credentialChecks[providerId](apiKey);
+      } catch (err) {
+        sendJson(res, 400, { error: redact(errorMessage(err, "apiKey is malformed"), apiKey) });
+        return undefined;
+      }
     }
     return { providerId, apiKey };
   }
