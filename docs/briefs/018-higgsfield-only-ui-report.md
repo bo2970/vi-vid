@@ -320,6 +320,6 @@ corrected (it called MCP generation "brief 018").
 
     70e389b extension: Higgsfield-only popup - pika, fal, local generation and the text LLM leave the flow
     a315718 docs: Higgsfield-only popup - README and decisions
-    (this report)
+    36674b5 docs: brief 018 report - Higgsfield-only popup (this file; a later commit records this line)
 
 All authored `Bo Lin <bo@nissology.ai>`, on `main`, local only.
