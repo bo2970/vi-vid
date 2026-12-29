@@ -1,6 +1,6 @@
 # Brief 018 run report — Higgsfield-only popup
 
-**Status: built, committed locally on `main` (three commits, listed under "Commits"), not
+**Status: built, committed locally on `main` (listed under "Commits"), not
 pushed. All four `done_when` gates are green on the evidence below; nothing is red.**
 
 Tests **381/381** (376 before, +5, 0 skipped). No live API, OAuth or MCP call, no key, no
@@ -320,6 +320,8 @@ corrected (it called MCP generation "brief 018").
 
     70e389b extension: Higgsfield-only popup - pika, fal, local generation and the text LLM leave the flow
     a315718 docs: Higgsfield-only popup - README and decisions
-    36674b5 docs: brief 018 report - Higgsfield-only popup (this file; a later commit records this line)
+    36674b5 docs: brief 018 report - Higgsfield-only popup
+    …and the commits after it, which touch only this file
 
-All authored `Bo Lin <bo@nissology.ai>`, on `main`, local only.
+All authored `Bo Lin <bo@nissology.ai>`, on `main`, local only. `main` is ahead of `origin/main`
+by these and by `d8b902d`, the commit that added the brief.
