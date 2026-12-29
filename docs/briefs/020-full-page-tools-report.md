@@ -77,27 +77,17 @@ Nothing is red. Four places where what was built is not the brief to the letter:
 
 ## Contradictions in the brief
 
-1. **"verified live tool list, see brief 019"** — brief 019 and its report record the
-   arguments and answers of `generate_video` and `jobs_wait` only. For `generate_video_batch`,
-   `models_explore` (beyond `{action: "list", type: "video"}`, which the brief gives),
-   `estimate_video_cost`, `balance`, `media_upload` and `media_confirm` there is no schema in
-   the repo, and I was not allowed to make a live call (a web search for public documentation
-   was declined by the permission mode). What is sent is one table, `TOOL_ARGUMENTS`
-   (`packages/providers/src/higgsfield-mcp.ts:39`):
-
-   | Tool | Sent (guess) | Answer read as |
-   |---|---|---|
-   | `models_explore` | `{action: "list", type: "video"}` (from the brief) | first list under `models` / `items` / `results` / `data` / `list`; entry id from `id` / `model` / `name` / `slug`; purpose from `purpose` / `description` / `summary` / `title` |
-   | `generate_video_batch` | `{items: [{params}, …]}` — `params` as `generate_video` takes them | `results[]` + `wait_args.jobs[{index, job_id}]`, as `generate_video` answers |
-   | `estimate_video_cost` | `{params}` | a number under `credits` / `cost` / `total_credits` / … (two levels down at most) |
-   | `balance` | `{}` | a number under `balance` / `credits` / `available_credits` / … |
-   | `media_upload` | `{filename, content_type}` | `upload_url` (or `url`, `presigned_url`, …) + `media_id` (or `id`) |
-   | `media_confirm` | `{media_id}` | `media_id` if given, else the one from `media_upload` |
-
-   A wrong argument shape is refused by Higgsfield before anything is generated, and its
-   reason is shown. The one risky case is the batch: if `items` is not the field, all scenes
-   of a batch fail with Higgsfield's validation message (no spend). **Fix the table from
-   `GET /mcp/tools` before the first real run.**
+1. **RESOLVED by the orchestrator from the owner's live `GET /mcp/tools` output** (the 1.6 MB
+   tool list saved in this session). `TOOL_ARGUMENTS` was corrected accordingly:
+   `generate_video_batch` takes `{requests:[{index, params}, …]}` (1–12, required key is
+   `requests`, not `items`); its answer carries `jobs[{index, job_id, status,…}]`, so `poll`
+   accepts both that live shape and the older `results`/`wait_args` shape;
+   `media_confirm` requires `type:"image"` in addition to `media_id`; `models_explore`
+   `{action:"list",type:"video"}` matches `action ∈ {list,search,get}` and `type ∈
+   {image,video,audio,3d}`; `estimate_video_cost {params}` and `balance {}` match; and
+   `media_upload {filename, content_type}` matches. Tests were updated with real shapes;
+   `node --test` is 450/450 green after the correction. No live call was made by the
+   coding agent; the owner's first real batch is still the live test.
 2. **Batch by login vs. the pinned brief-019 server test** — see EXPECTED vs SAW 1.
 3. **"Full page holds the two main cards" vs. 抓取** — a full page is its own tab, so
    `activeTab` no longer points at the page being read. Built: the launcher records the tab it

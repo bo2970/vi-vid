@@ -187,7 +187,7 @@ async function fakeHiggsfield(t: TestContext) {
       }
       const call = batchCalls;
       batchCalls += 1;
-      const made = (args.items as { params: unknown }[])
+      const made = (args.requests as { params: unknown }[])
         .map((item, index) => ({ index, id: `b${call + 1}-${index}`, status: "queued", params: item.params }))
         .filter((clip) => !quirks.drop.includes(`${call}-${clip.index}`));
       for (const clip of made) {
@@ -538,10 +538,10 @@ test("a batch by login goes out together, twelve clips to a call — every scene
 
   // Two calls: scenes 1–12, then 13–20 — in order, each with the params generate_video would get.
   const calls = fake.calls("generate_video_batch");
-  assert.deepEqual(calls.map((call) => call.items.length), [12, 8]);
+  assert.deepEqual(calls.map((call) => call.requests.length), [12, 8]);
   assert.deepEqual(
-    calls.flatMap((call) => call.items),
-    Array.from({ length: 20 }, (_, at) => ({ params: { model: "kling-3.0", prompt: `scene ${at + 1}`, duration: 5, aspect_ratio: "16:9" } })),
+    calls.flatMap((call) => call.requests),
+    Array.from({ length: 20 }, (_, at) => ({ index: at < 12 ? at : at - 12, params: { model: "kling-3.0", prompt: `scene ${at + 1}`, duration: 5, aspect_ratio: "16:9" } })),
   );
   assert.deepEqual(fake.calls("generate_video"), [], "not one clip went out on its own");
   assert.deepEqual(fake.tools(), ["models_explore", "generate_video_batch", "generate_video_batch"]);
@@ -614,7 +614,7 @@ test("a batch the tool refuses is twelve failed scenes that say why; a server wi
     assert.equal(scene.status, "failed");
     assert.match(scene.error, /^no credits left \(called with Bearer \[redacted\]\)$/);
   }
-  assert.deepEqual(fake.calls("generate_video_batch").map((call) => call.items.length), [12, 1], "a refusal is not a missing tool: nothing falls back to single clips");
+  assert.deepEqual(fake.calls("generate_video_batch").map((call) => call.requests.length), [12, 1], "a refusal is not a missing tool: nothing falls back to single clips");
   assert.deepEqual(fake.calls("generate_video"), []);
   assert.deepEqual(fake.started(), []);
   for (const text of [...h.seen, ...h.logs]) {
@@ -729,7 +729,7 @@ test("POST /character takes one image of at most 10 MB, hands it to Higgsfield a
   assert.deepEqual(uploaded.json, { present: true, type: "image/png", bytes: PNG.byteLength });
   assert.deepEqual(fake.tools(), ["media_upload", "media_confirm"]);
   assert.deepEqual(fake.calls("media_upload"), [{ filename: "character.png", content_type: "image/png" }]);
-  assert.deepEqual(fake.calls("media_confirm"), [{ media_id: "media-1" }]);
+  assert.deepEqual(fake.calls("media_confirm"), [{ type: "image", media_id: "media-1" }]);
   assert.equal(fake.storage.requests.length, 1);
   const put = fake.storage.requests[0];
   assert.equal(`${put.method} ${put.path}`, `PUT /put/media-1?signature=${SIGNATURE}`);
@@ -751,7 +751,7 @@ test("POST /character takes one image of at most 10 MB, hands it to Higgsfield a
   // A batch: every clip carries it.
   const batch = await h.call("POST", "/batches", { provider: "higgsfield", model: HIGGSFIELD_MODEL, scenes: scenesOf(3), account: { image: true, model: "kling-3.0" } });
   assert.equal(batch.status, 201, batch.text);
-  assert.deepEqual(fake.calls("generate_video_batch")[0].items.map((item: { params: { medias: unknown } }) => item.params.medias), [medias, medias, medias]);
+  assert.deepEqual(fake.calls("generate_video_batch")[0].requests.map((item: { params: { medias: unknown } }) => item.params.medias), [medias, medias, medias]);
   for (const sent of fake.mcp.requests.filter((seen) => /^generate_video/.test(seen.body?.params?.name ?? ""))) {
     assert.equal(/https?:/.test(sent.text), false, "no URL goes to a generation");
   }
@@ -827,7 +827,7 @@ test("重生 after the login changed does not send the image of the login before
   assert.equal(batch.status, 201, batch.text);
   const { id, scenes } = batch.json;
   const medias = [{ value: "media-1", role: "image" }];
-  assert.deepEqual(fake.calls("generate_video_batch")[0].items.map((item: { params: { medias: unknown } }) => item.params.medias), [medias, medias]);
+  assert.deepEqual(fake.calls("generate_video_batch")[0].requests.map((item: { params: { medias: unknown } }) => item.params.medias), [medias, medias]);
 
   // The same login: a regenerated scene keeps the image the batch was made with.
   assert.equal((await h.call("POST", `/batches/${id}/scenes/${scenes[0].id}`, {})).status, 200);

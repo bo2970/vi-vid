@@ -40,12 +40,17 @@ const TOOL_ARGUMENTS = {
   /** Brief 020: `{ action: "list", type: "video" }`. */
   models_explore: (): Record<string, unknown> => ({ action: "list", type: "video" }),
   /** One entry per clip, each with the `params` `generate_video` would get. */
-  generate_video_batch: (params: Record<string, unknown>[]): Record<string, unknown> => ({ items: params.map((entry) => ({ params: entry })) }),
+  /**
+   * Live schema: `{requests:[{index, params}, …]}` (1–12), not `items`. The stable index is what
+   * `jobs_wait` and the batch answer use to map results back to scenes.
+   */
+  generate_video_batch: (params: Record<string, unknown>[]): Record<string, unknown> => ({ requests: params.map((entry, index) => ({ index, params: entry })) }),
   /** The `params` of the clip a price is asked for. */
   estimate_video_cost: (params: Record<string, unknown>): Record<string, unknown> => ({ params }),
   balance: (): Record<string, unknown> => ({}),
   media_upload: (fileName: string, contentType: string): Record<string, unknown> => ({ filename: fileName, content_type: contentType }),
-  media_confirm: (mediaId: string): Record<string, unknown> => ({ media_id: mediaId }),
+  /** Live schema requires `type:"image"`; a bare `media_id` is refused. */
+  media_confirm: (mediaId: string): Record<string, unknown> => ({ type: "image", media_id: mediaId }),
 } as const;
 
 /** `jobs_wait` statuses of a job that has not started. */
@@ -349,8 +354,10 @@ export class HiggsfieldMcpProvider implements VideoProvider {
     if (isError) {
       return group.map((params) => failed(said || quote(text.trim(), token) || "generate_video_batch was refused (Higgsfield gave no reason)", params, output));
     }
-    const results = (Array.isArray(output?.results) ? output.results : []).map(asRecord);
-    const waits = asRecord(output?.wait_args)?.jobs;
+    // Live `generate_video_batch` answers with `jobs[]` ({index, job_id, status,…}); older mocks
+    // and `generate_video` use `results[]` plus `wait_args.jobs`. Accept both.
+    const results = (Array.isArray(output?.results) ? output.results : Array.isArray(output?.jobs) ? output.jobs : []).map(asRecord);
+    const waits = asRecord(output?.wait_args)?.jobs ?? (Array.isArray(output?.jobs) ? output.jobs : undefined);
     const waitByIndex = new Map<number, Record<string, unknown>>();
     for (const entry of (Array.isArray(waits) ? waits : []).map(asRecord)) {
       if (entry && Number.isInteger(entry.index) && typeof entry.job_id === "string" && entry.job_id !== "" && !waitByIndex.has(entry.index as number)) {

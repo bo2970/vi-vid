@@ -791,10 +791,14 @@ function withTools(t: TestContext, tools: Record<string, (args: any, nth: number
 
 /** `generate_video_batch` as the brief describes it: a job per clip, and `wait_args` that name each by its index — here in reverse order. */
 function batchAnswer(args: any, nth: number): ToolResult {
-  const jobs = args.items.map((_: unknown, index: number) => ({ index, job_id: `b${nth}-gen-${index}` }));
+  const requests = args.requests ?? args.items ?? [];
+  const jobs = requests.map((_: unknown, index: number) => ({ index, job_id: `b${nth}-gen-${index}` }));
   return structured({
-    results: args.items.map((item: any, index: number) => ({ index, id: `b${nth}-gen-${index}`, status: "queued", params: item.params })),
-    cost: 20 * args.items.length,
+    // The live schema answers with `jobs[]`; the legacy `results`/`wait_args` pair stays for the
+    // parser's other branch and for tests that check index mapping when the answer is reversed.
+    jobs: [...jobs].reverse(),
+    results: requests.map((item: any, index: number) => ({ index, id: `b${nth}-gen-${index}`, status: "queued", params: item.params })),
+    cost: 20 * requests.length,
     request_id: `batch-request-${nth}`,
     wait_args: { jobs: [...jobs].reverse() },
   });
@@ -811,7 +815,7 @@ test("submitBatch: the clips go out in one generate_video_batch call, and each j
 
   const jobs = await p.submitBatch(clips(5));
   // One call, the five clips in it, each with the params generate_video would have got.
-  assert.deepEqual(fake.calls("generate_video_batch"), [{ items: [1, 2, 3, 4, 5].map((n) => ({ params: paramsOf(n) })) }]);
+  assert.deepEqual(fake.calls("generate_video_batch"), [{ requests: [1, 2, 3, 4, 5].map((n) => ({ index: n - 1, params: paramsOf(n) })) }]);
   assert.equal(fake.calls("generate_video").length, 0, "not one by one");
   assert.equal(fake.rpc("initialize").length, 1);
   // A job per clip, in the order of the requests — although the tool listed them backwards.
@@ -837,10 +841,10 @@ test("submitBatch: more than twelve clips are split into groups of at most twelv
     const before = fake.calls("generate_video_batch").length;
     const jobs = await p.submitBatch(clips(count));
     const calls = fake.calls("generate_video_batch").slice(before);
-    assert.deepEqual(calls.map((call) => call.items.length), sizes, `${count} clips`);
-    assert.ok(calls.every((call) => call.items.length <= HIGGSFIELD_MCP_BATCH_MAX));
+    assert.deepEqual(calls.map((call) => call.requests.length), sizes, `${count} clips`);
+    assert.ok(calls.every((call) => call.requests.length <= HIGGSFIELD_MCP_BATCH_MAX));
     // Every clip went out exactly once, in order, across the groups.
-    assert.deepEqual(calls.flatMap((call) => call.items.map((item: any) => item.params.prompt)), clips(count).map((clip) => clip.prompt));
+    assert.deepEqual(calls.flatMap((call) => call.requests.map((item: any) => item.params.prompt)), clips(count).map((clip) => clip.prompt));
     // And every clip has its own job: the same number, none failed, none shared.
     assert.equal(jobs.length, count);
     assert.ok(jobs.every((job) => job.status === "queued" && job.jobId !== ""));
@@ -856,7 +860,7 @@ test("submitBatch: a clip the tool gave no job for is a failed job that says so 
   let shape = "";
   const fake = await withTools(t, {
     generate_video_batch: (args) => {
-      const n = args.items.length;
+      const n = args.requests.length;
       if (shape === "one-missing") {
         // No job for index 1; index 2 was refused with a reason of its own.
         return structured({ results: [{ index: 0, id: "g0" }, { index: 2, error: `prompt rejected (${TOKEN})` }, { index: 3, id: "g3" }], wait_args: { jobs: [{ index: 3, job_id: "g3" }, { index: 0, job_id: "g0" }] } });
@@ -916,7 +920,7 @@ test("submitBatch: a clip the tool gave no job for is a failed job that says so 
 test("a token the MCP server echoes back is not kept in Job.raw either — after submit, after submitBatch, after poll", async (t) => {
   const fake = await withTools(
     t,
-    { generate_video_batch: (args) => structured({ results: args.items.map((_: unknown, index: number) => ({ index, id: `e-${index}`, debug: `auth ${TOKEN}` })), request_id: `r-${TOKEN}` }) },
+    { generate_video_batch: (args) => structured({ results: args.requests.map((_: unknown, index: number) => ({ index, id: `e-${index}`, debug: `auth ${TOKEN}` })), request_id: `r-${TOKEN}` }) },
     {
       generate: () => structured({ results: [{ id: "gen-1", trace: `Bearer ${TOKEN}` }], request_id: `r-${TOKEN}` }),
       wait: (args) => structured({ jobs: [{ index: args.jobs[0].index, job_id: args.jobs[0].job_id, status: "queued", debug: `auth ${TOKEN}` }], all_terminal: false }),
@@ -942,7 +946,7 @@ test("submitBatch never throws once it has started: a group that got no answer, 
   const p = provider(fake);
   const jobs = await p.submitBatch(clips(30));
   assert.equal(jobs.length, 30);
-  assert.deepEqual(fake.calls("generate_video_batch").map((call) => call.items.length), [12, 12, 6], "each group is sent once — a failed one is not sent again");
+  assert.deepEqual(fake.calls("generate_video_batch").map((call) => call.requests.length), [12, 12, 6], "each group is sent once — a failed one is not sent again");
   // Group 1 has its twelve jobs.
   assert.ok(jobs.slice(0, 12).every((job, at) => job.status === "queued" && job.jobId === `b1-gen-${at}`));
   // Group 2 got HTTP 500: nothing is known of its clips, and each says what happened — and that it may have been accepted.
@@ -1130,7 +1134,7 @@ test("uploadImage: media_upload, a PUT of the bytes to the URL it gives — with
 
   assert.equal(await p.uploadImage(bytes, "image/png", "character.png"), "media-1");
   assert.deepEqual(fake.calls("media_upload"), [{ filename: "character.png", content_type: "image/png" }]);
-  assert.deepEqual(fake.calls("media_confirm"), [{ media_id: "media-1" }]);
+  assert.deepEqual(fake.calls("media_confirm"), [{ type: "image", media_id: "media-1" }]);
   // The bytes, as they were, by PUT, typed — and with no Authorization: the token is the MCP server's alone.
   assert.equal(storage.requests.length, 1);
   assert.equal(storage.requests[0].method, "PUT");
@@ -1148,7 +1152,7 @@ test("uploadImage: media_upload, a PUT of the bytes to the URL it gives — with
   assert.equal(await p.uploadImage(bytes, "IMAGE/JPEG; charset=binary"), "media-final");
   assert.equal(storage.requests[1].headers["content-type"], "image/jpeg");
   assert.deepEqual(fake.calls("media_upload")[1], { filename: "reference", content_type: "image/jpeg" });
-  assert.deepEqual(fake.calls("media_confirm")[1], { media_id: "tmp-9" });
+  assert.deepEqual(fake.calls("media_confirm")[1], { type: "image", media_id: "tmp-9" });
   // A confirm that says nothing of an id: the one media_upload gave stands.
   confirm = structured({ ok: true });
   assert.equal(await p.uploadImage(bytes, "image/webp"), "tmp-9");
