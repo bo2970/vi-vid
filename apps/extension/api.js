@@ -4,7 +4,9 @@
  *
  * Since brief 018 the popup is Higgsfield-only: it builds requests for that one provider
  * (`buildGenerateBody`, or `buildLoginGenerateBody` when the server holds a Higgsfield login —
- * brief 019) and plans scenes through `/split-lazy` alone. The rules and route
+ * brief 019) and plans scenes through `/split-lazy` alone. Since brief 020 the same wiring runs
+ * in a full page (`app.html`) with the popup as its launcher, and the login has tools of its
+ * own: a model to choose, a quote in credits, a character reference image. The rules and route
  * clients of what it no longer offers — pika, fal, local generation (ComfyUI), the text LLM,
  * models by Hugging Face link — are kept in this file, like their adapters and server routes,
  * but `popup.js` imports none of them (a test holds it to that).
@@ -212,10 +214,11 @@ const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
 
 /**
  * The popup fields kept in `chrome.storage.local`: the element id is the storage key, so an
- * id in these lists is never renamed. The settings are the server, the Higgsfield credential
- * and the two things a clip can be asked for.
+ * id in these lists is never renamed. The settings are the server, the Higgsfield credential,
+ * the two things a clip can be asked for and — for a generation by login — the model and
+ * whether the character reference image goes along.
  */
-export const SETTINGS_FIELDS = ["serverUrl", "higgsfieldKey", "duration", "resolution"];
+export const SETTINGS_FIELDS = ["serverUrl", "higgsfieldKey", "duration", "resolution", "higgsfieldModel", "useCharacter"];
 /** The draft in the main view: the text, 補充說明 and the 快速單支 switch. */
 export const DRAFT_FIELDS = ["mainText", "notes", "quickSingle"];
 export const PERSISTED = [...SETTINGS_FIELDS, ...DRAFT_FIELDS];
@@ -263,6 +266,9 @@ export function usableSettings(saved) {
       }
     }
     if (key === "resolution" && !HIGGSFIELD_LIMITS.resolutions.includes(value)) {
+      continue;
+    }
+    if (key === "higgsfieldModel" && !isModelId(value)) {
       continue;
     }
     kept[key] = value;
@@ -373,11 +379,14 @@ export function buildGenerateBody(apiKey, fields) {
  * The body of `POST /generate` for a generation by the Higgsfield login the server holds:
  * `{ provider, request }` — the same provider and the same validated request as
  * `buildGenerateBody`, and no `apiKey` field at all. Takes no credential, so none can be in it.
- * The server generates through the account (it picks the model itself, and has no resolution
- * to set); without a login there, it refuses the request.
+ * The server generates through the account (it has no resolution to set); without a login
+ * there, it refuses the request. What only a login can be told goes in `account`, and only
+ * when it is not the default (`accountChoice`): `fields.accountModel` and `fields.characterImage`.
  */
 export function buildLoginGenerateBody(fields) {
-  return { provider: HIGGSFIELD, request: buildRequest(fields) };
+  const body = { provider: HIGGSFIELD, request: buildRequest(fields) };
+  const account = accountChoice(fields);
+  return account === undefined ? body : { ...body, account };
 }
 
 /** The body for `auth` (what `generationAuth` answered): by login, or by the credential it holds. */
@@ -876,6 +885,206 @@ export function describeAccount(status, now = Date.now()) {
     return "已登入";
   }
   return `已登入（目前的 token 約 ${formatDuration((until - now) / 1000)}後到期）`;
+}
+
+// ---- The tools of the Higgsfield login (brief 020): model, credits, character image ---------------
+
+/** The model of a generation by login when none is chosen: Higgsfield picks. Never sent — it is the server's default. */
+export const ACCOUNT_MODEL_AUTO = "auto";
+/** The largest character reference image: 10 MB — the server's limit, checked here before anything is sent. */
+export const MAX_CHARACTER_BYTES = 10 * 1024 * 1024;
+
+/** A model id as the server takes one: visible ASCII, no spaces, at most 100 characters. */
+export function isModelId(value) {
+  return typeof value === "string" && /^[\x21-\x7e]{1,100}$/.test(value);
+}
+
+/**
+ * The `account` of a body that generates (or quotes) with the login, from the form fields:
+ * `{ model?, image? }`, or `undefined` when there is nothing to say — the model is `auto` (or
+ * empty) and the character image is off. So a request with the defaults is exactly what it was
+ * before there was anything to choose. A model id that is not one throws, before anything is sent.
+ */
+export function accountChoice(fields) {
+  const model = text(fields?.accountModel).trim();
+  const account = {};
+  if (model !== "" && model !== ACCOUNT_MODEL_AUTO) {
+    if (!isModelId(model)) {
+      throw new Error("模型代號格式不對：請在設定重新選擇模型");
+    }
+    account.model = model;
+  }
+  if (fields?.characterImage === true) {
+    account.image = true;
+  }
+  return Object.keys(account).length === 0 ? undefined : account;
+}
+
+/**
+ * `GET {baseUrl}/mcp/models`. Resolves to the video models the logged-in account can generate
+ * with, `[{ id, purpose }]` — what the server read from Higgsfield, held to ids that are ids.
+ * Rejects (with `.status`: 401 without a login, 404 from a server that has no such route).
+ */
+export async function accountModels(baseUrl, fetchImpl = fetch) {
+  const answer = await call(fetchImpl, `${serverBase(baseUrl)}/mcp/models`);
+  if (!Array.isArray(answer.models)) {
+    throw new Error("server did not return a model list");
+  }
+  const models = [];
+  for (const entry of answer.models) {
+    const id = typeof entry?.id === "string" ? entry.id.trim() : "";
+    if (isModelId(id) && !models.some((model) => model.id === id)) {
+      models.push({ id, purpose: typeof entry.purpose === "string" ? entry.purpose.trim() : "" });
+    }
+  }
+  return models;
+}
+
+/**
+ * The options of the model dropdown, `[{ value, label }]`: `auto` first, then every model as
+ * 「id — purpose」. A `chosen` id that is not in the list stays an option of its own, marked —
+ * the list may simply not be loaded yet — so what was chosen is never silently swapped for another.
+ */
+export function modelOptions(models, chosen) {
+  const options = [{ value: ACCOUNT_MODEL_AUTO, label: `${ACCOUNT_MODEL_AUTO}（由 Higgsfield 自動選擇）` }];
+  for (const model of Array.isArray(models) ? models : []) {
+    if (isModelId(model?.id) && !options.some((option) => option.value === model.id)) {
+      const purpose = text(model.purpose).trim();
+      options.push({ value: model.id, label: purpose === "" ? model.id : `${model.id} — ${purpose}` });
+    }
+  }
+  const kept = text(chosen).trim();
+  if (isModelId(kept) && !options.some((option) => option.value === kept)) {
+    options.push({ value: kept, label: `${kept}（不在目前的清單裡）` });
+  }
+  return options;
+}
+
+/**
+ * The body of `POST /quote` for a plan: `{ scenes: [{ prompt, durationSec? }], account? }` —
+ * the scenes as `POST /batches` would get them (validated the same way), and no credential:
+ * a quote is the login's. `fields` is `{ duration, accountModel, characterImage }`.
+ */
+export function buildQuoteBody(scenes, fields) {
+  const list = Array.isArray(scenes) ? scenes : [];
+  if (list.length === 0) {
+    throw new Error("沒有分鏡可以預估");
+  }
+  const body = {
+    scenes: list.map((scene) => {
+      const { prompt, durationSec } = buildRequest({ prompt: scene?.prompt, duration: fields?.duration });
+      return durationSec === undefined ? { prompt } : { prompt, durationSec };
+    }),
+  };
+  const account = accountChoice(fields);
+  return account === undefined ? body : { ...body, account };
+}
+
+/**
+ * `POST {baseUrl}/quote` with the body of `buildQuoteBody`. Resolves to `{ credits, scenes }`:
+ * what Higgsfield says the plan would cost, in its credits. Nothing is generated by asking.
+ */
+export async function quoteCredits(baseUrl, body, fetchImpl = fetch) {
+  const answer = await call(fetchImpl, `${serverBase(baseUrl)}/quote`, { method: "POST", headers: JSON_POST, body: JSON.stringify(body) });
+  if (!isCredits(answer.credits)) {
+    throw new Error("server did not return a quote");
+  }
+  return { credits: answer.credits, scenes: answer.scenes };
+}
+
+/** `GET {baseUrl}/credits`. Resolves to the credits the logged-in account has left, a number. */
+export async function creditBalance(baseUrl, fetchImpl = fetch) {
+  const answer = await call(fetchImpl, `${serverBase(baseUrl)}/credits`);
+  if (!isCredits(answer.credits)) {
+    throw new Error("server did not return a balance");
+  }
+  return answer.credits;
+}
+
+function isCredits(value) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+/** Credits as Higgsfield counts them, to two decimals at most: never a currency, never a `$`. */
+function formatCredits(value) {
+  return String(Math.round(value * 100) / 100);
+}
+
+/**
+ * The line next to 開始生成 for a plan that will be generated by login: 「預計 X credits／剩餘 Y」.
+ * Either figure may be missing (`undefined`) and is then left out; with neither, `""`. A
+ * balance below the quote adds a warning — the user may still start: nothing is bought, and
+ * nothing is held back.
+ */
+export function describeCredits(quote, balance) {
+  const parts = [];
+  if (isCredits(quote)) {
+    parts.push(`預計 ${formatCredits(quote)} credits`);
+  }
+  if (isCredits(balance)) {
+    parts.push(`剩餘 ${formatCredits(balance)}`);
+  }
+  if (parts.length === 0) {
+    return "";
+  }
+  const short = isCredits(quote) && isCredits(balance) && balance < quote;
+  return parts.join("／") + (short ? "（餘額低於預計用量：仍然可以開始生成，但 Higgsfield 可能拒絕超出的片段；ViVid 不會替你加購）" : "");
+}
+
+/**
+ * Why `file` cannot be the character reference image, or `""`: it has to be an image
+ * (`image/*`) of at most 10 MB. Checked before anything is sent; the server checks again.
+ */
+export function characterProblem(file) {
+  if (file === null || typeof file !== "object") {
+    return "請選擇一張圖片";
+  }
+  if (!/^image\/[a-z0-9][a-z0-9.+-]*$/i.test(text(file.type))) {
+    return "角色參考圖必須是圖片檔（image/*）";
+  }
+  if (!(typeof file.size === "number" && file.size > 0)) {
+    return "這個圖片檔是空的";
+  }
+  if (file.size > MAX_CHARACTER_BYTES) {
+    return `圖片太大：上限 ${MAX_CHARACTER_BYTES / (1024 * 1024)} MB`;
+  }
+  return "";
+}
+
+function characterOf(answer) {
+  return answer.present === true ? { present: true, type: text(answer.type), bytes: typeof answer.bytes === "number" ? answer.bytes : 0 } : { present: false };
+}
+
+/** `GET {baseUrl}/character`. Resolves to `{ present, type?, bytes? }`: whether the server holds a character reference image for the login. */
+export async function characterStatus(baseUrl, fetchImpl = fetch) {
+  return characterOf(await call(fetchImpl, `${serverBase(baseUrl)}/character`));
+}
+
+/**
+ * `POST {baseUrl}/character` with the image as the body. The server hands it to Higgsfield and
+ * keeps the media id it gets back, in memory, for as long as the login lasts — the browser gets
+ * neither the id nor a URL. Throws (`characterProblem`) before sending what is not an image or is too large.
+ */
+export async function uploadCharacter(baseUrl, file, fetchImpl = fetch) {
+  const problem = characterProblem(file);
+  if (problem !== "") {
+    throw new Error(problem);
+  }
+  return characterOf(await call(fetchImpl, `${serverBase(baseUrl)}/character`, { method: "POST", headers: { "Content-Type": file.type, Accept: "application/json" }, body: file }));
+}
+
+/** `DELETE {baseUrl}/character`: the server forgets the character reference image. */
+export async function removeCharacter(baseUrl, fetchImpl = fetch) {
+  return characterOf(await call(fetchImpl, `${serverBase(baseUrl)}/character`, { method: "DELETE", headers: { Accept: "application/json" } }));
+}
+
+/** The line under the upload field: 「已上傳（image/png，1.2 MB）」 (KB below one MB) or 「尚未上傳」. */
+export function describeCharacter(status) {
+  if (status?.present !== true) {
+    return "尚未上傳";
+  }
+  const size = status.bytes < 1e6 ? `${Math.max(1, Math.round(status.bytes / 1e3))} KB` : formatBytes(status.bytes);
+  return `已上傳（${text(status.type) || "image"}，${size}）`;
 }
 
 // ---- Small rules for the settings view ------------------------------------------------------

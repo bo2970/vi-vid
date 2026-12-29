@@ -513,11 +513,15 @@ test("getJob asks /jobs/{id} once; an unknown job rejects with the status", asyn
 
 // ---- Persistence ----------------------------------------------------------------------------
 
-const POPUP_HTML = readFileSync(new URL("../popup.html", import.meta.url), "utf8");
+// Since brief 020 the two cards and the settings are a full page, app.html; popup.html is its
+// launcher. Both load popup.js. What these tests held the popup's markup to, they hold app.html
+// to; the launcher has tests of its own further down, and is held to the same bans there.
+const APP_HTML = readFileSync(new URL("../app.html", import.meta.url), "utf8");
+const LAUNCHER_HTML = readFileSync(new URL("../popup.html", import.meta.url), "utf8");
 const POPUP_JS = readFileSync(new URL("../popup.js", import.meta.url), "utf8");
 
-test("the settings kept in storage are Higgsfield's four; of the six keys of earlier versions only serverUrl is still one", () => {
-  assert.deepEqual(SETTINGS_FIELDS, ["serverUrl", "higgsfieldKey", "duration", "resolution"]);
+test("the settings kept in storage are Higgsfield's four and, since brief 020, the login's two (its model, its character-image switch); of the six keys of earlier versions only serverUrl is still one", () => {
+  assert.deepEqual(SETTINGS_FIELDS, ["serverUrl", "higgsfieldKey", "duration", "resolution", "higgsfieldModel", "useCharacter"]);
   assert.deepEqual(DRAFT_FIELDS, ["mainText", "notes", "quickSingle"]);
   assert.deepEqual(PERSISTED, [...SETTINGS_FIELDS, ...DRAFT_FIELDS]);
   assert.equal(new Set(PERSISTED).size, PERSISTED.length);
@@ -537,17 +541,17 @@ test("the settings kept in storage are Higgsfield's four; of the six keys of ear
 
 test("every persisted key is the id of exactly one popup element, and popup.js persists that list", () => {
   for (const key of PERSISTED) {
-    assert.equal(POPUP_HTML.split(`id="${key}"`).length - 1, 1, key);
+    assert.equal(APP_HTML.split(`id="${key}"`).length - 1, 1, key);
   }
   // The credential stays in a password field; the popup takes its list from api.js rather than keeping its own.
-  assert.match(POPUP_HTML, /<input id="higgsfieldKey" type="password"/);
+  assert.match(APP_HTML, /<input id="higgsfieldKey" type="password"/);
   assert.match(POPUP_JS, /\bPERSISTED\b/);
   assert.match(POPUP_JS, /chrome\.storage\.local/);
   assert.equal(/chrome\.storage\.(sync|session)/.test(POPUP_JS), false);
 });
 
 test("the popup never builds markup from text: no innerHTML, outerHTML, insertAdjacentHTML or document.write", () => {
-  for (const source of [POPUP_JS, POPUP_HTML]) {
+  for (const source of [POPUP_JS, APP_HTML]) {
     assert.equal(/innerHTML|outerHTML|insertAdjacentHTML|document\.write/.test(source), false);
   }
 });
@@ -560,6 +564,8 @@ test("the persisted fields are the settings and the draft — nothing of the tra
     "higgsfieldKey", // brief 015: the Higgsfield credential; since brief 018 the only key there is
     "duration",
     "resolution",
+    "higgsfieldModel", // brief 020: the model a generation by login asks for (`auto` is never stored as a choice of the server's)
+    "useCharacter", // brief 020: whether the character reference image goes along
     "mainText",
     "notes",
     "quickSingle",
@@ -567,7 +573,7 @@ test("the persisted fields are the settings and the draft — nothing of the tra
   for (const key of PERSISTED) {
     assert.equal(/translat|lang/i.test(key), false, key);
     // Each one is the id of exactly one element of the popup.
-    assert.equal(POPUP_HTML.split(`id="${key}"`).length - 1, 1, key);
+    assert.equal(APP_HTML.split(`id="${key}"`).length - 1, 1, key);
   }
   // What a removed feature kept in storage is retired: never persisted again, no element left, deleted on opening.
   // Brief 010: the translation card. Brief 018: the provider choice, 分鏡方式, the text LLM and the key pika and fal shared.
@@ -585,28 +591,28 @@ test("the persisted fields are the settings and the draft — nothing of the tra
   ]);
   for (const key of RETIRED_KEYS) {
     assert.equal(PERSISTED.includes(key), false, key);
-    assert.equal(POPUP_HTML.includes(`id="${key}"`), false, key);
+    assert.equal(APP_HTML.includes(`id="${key}"`), false, key);
   }
   assert.match(POPUP_JS, /chrome\.storage\.local\.remove\(RETIRED_KEYS\)/);
 });
 
 test("the popup has exactly two cards, 抓出文本 and 製作影片, and nothing of the translation", () => {
-  const titles = [...POPUP_HTML.matchAll(/<section class="card">\s*<h2><span class="step">(\d)<\/span>([^<]*)/g)];
+  const titles = [...APP_HTML.matchAll(/<section class="card">\s*<h2><span class="step">(\d)<\/span>([^<]*)/g)];
   assert.deepEqual(titles.map(([, step, title]) => [step, title]), [["1", "抓出文本"], ["2", "製作影片"]]);
-  assert.equal(POPUP_HTML.split("<section").length - 1, 2);
-  for (const source of [POPUP_HTML, POPUP_JS]) {
+  assert.equal(APP_HTML.split("<section").length - 1, 2);
+  for (const source of [APP_HTML, POPUP_JS]) {
     assert.equal(/翻譯|譯文|translat|targetLang/i.test(source), false);
   }
   for (const id of ["targetLang", "translate", "translation", "translationBox", "translateStatus", "translateParts", "copyTranslation", "retryFailed", "copyStatus", "defaultTargetLang"]) {
-    assert.equal(POPUP_HTML.includes(`id="${id}"`), false, id);
+    assert.equal(APP_HTML.includes(`id="${id}"`), false, id);
   }
   // The settings view keeps the server URL, the Higgsfield credential and the advanced fold;
   // the two keys of the other providers and the LLM's 18+ switch are gone (brief 018).
   for (const id of ["serverUrl", "higgsfieldKey", "settingsAdvanced"]) {
-    assert.equal(POPUP_HTML.split(`id="${id}"`).length - 1, 1, id);
+    assert.equal(APP_HTML.split(`id="${id}"`).length - 1, 1, id);
   }
   for (const id of ["apiKey", "llmApiKey", "llmMature"]) {
-    assert.equal(POPUP_HTML.includes(`id="${id}"`), false, id);
+    assert.equal(APP_HTML.includes(`id="${id}"`), false, id);
   }
 });
 
@@ -814,33 +820,37 @@ test("the popup has no provider choice and nothing of pika, fal or local generat
     "localNote", "localModels", "hfLink", "hfDownload", "hfCancel", "modelStatus", "hfProgress", "useLocal", "localStackStatus", "planNote",
   ];
   for (const id of gone) {
-    assert.equal(POPUP_HTML.includes(`id="${id}"`), false, id);
+    assert.equal(APP_HTML.includes(`id="${id}"`), false, id);
     assert.equal(POPUP_JS.includes(`$("${id}")`), false, id);
   }
-  assert.equal(/#provider\b/.test(POPUP_HTML + POPUP_JS), false);
-  // The one select left is the resolution: there is nothing else to choose between.
-  assert.deepEqual([...POPUP_HTML.matchAll(/<select id="([^"]+)"/g)].map(([, id]) => id), ["resolution"]);
+  assert.equal(/#provider\b/.test(APP_HTML + POPUP_JS), false);
+  // Two selects: the resolution, and — brief 020 — the model of a generation by login. Neither is a choice
+  // of provider, and the page itself offers one model: `auto`. The rest of that list is the account's own.
+  assert.deepEqual([...APP_HTML.matchAll(/<select id="([^"]+)"/g)].map(([, id]) => id), ["higgsfieldModel", "resolution"]);
+  const modelSelect = APP_HTML.slice(APP_HTML.indexOf('<select id="higgsfieldModel">')).split("</select>")[0];
+  assert.deepEqual([...modelSelect.matchAll(/<option value="([^"]*)"/g)].map(([, value]) => value), ["auto"]);
   // Not a word of the other providers or of local generation, in the markup or in the wiring.
-  for (const source of [POPUP_HTML, POPUP_JS]) {
+  for (const source of [APP_HTML, POPUP_JS]) {
     assert.equal(/pika|\bfal\b|fal-ai|comfy|hugging|wan2\.2|TI2V|DGX|Spark|本機|全本機/i.test(source), false);
     assert.equal(/isLocal|LOCAL_|estimateTime|describeTime|waitBudgetMs|estimateCost|keyFieldFor|\bMODELS\b|DEFAULT_PROVIDER/.test(source), false);
   }
 
-  // The confirm step: the header next to 開始生成, and nothing else — no note for a local estimate.
-  const confirm = POPUP_HTML.match(/<div id="confirm" hidden>([\s\S]*?)<\/div>\s*<details id="planDetails"/);
+  // The confirm step: the header next to 開始生成, the login's credits under it (brief 020: what Higgsfield
+  // quotes, in its credits), and nothing else — no note for a local estimate.
+  const confirm = APP_HTML.match(/<div id="confirm" hidden>([\s\S]*?)<\/div>\s*<details id="planDetails"/);
   assert.ok(confirm);
-  assert.deepEqual([...confirm[1].matchAll(/ id="([^"]+)"/g)].map(([, id]) => id), ["planHeader", "startBatch"]);
+  assert.deepEqual([...confirm[1].matchAll(/ id="([^"]+)"/g)].map(([, id]) => id), ["planHeader", "creditsNote", "startBatch"]);
   // What it says is whose bill it is — the one string, from api.js. No price is computed, so none can be zero.
   assert.match(POPUP_JS, /\$\("planHeader"\)\.textContent = chapter\.planned \? `\$\{chapter\.scenes\.length\} 段・\$\{HIGGSFIELD_COST_NOTE\}` : "";/);
   assert.equal(POPUP_JS.split('$("planHeader").textContent').length - 1, 1, "the header is written in one place");
-  for (const source of [POPUP_HTML, POPUP_JS]) {
+  for (const source of [APP_HTML, POPUP_JS]) {
     assert.equal(/\$0|預估時間|估計|預估 ≈|toFixed/.test(source), false);
   }
   // Generation still starts from that button and nowhere else.
   assert.equal(POPUP_JS.split("batchOp(startBatch)").length - 1, 1);
 
-  assert.equal(POPUP_HTML.split("<section").length - 1, 2);
-  assert.equal(POPUP_HTML.split('class="card"').length - 1, 2);
+  assert.equal(APP_HTML.split("<section").length - 1, 2);
+  assert.equal(APP_HTML.split('class="card"').length - 1, 2);
 });
 
 test("the manifest grants only this machine up front; any other http host is optional, asked for one host at a time", () => {
@@ -920,18 +930,18 @@ test("the text-LLM presets are kept in api.js — Ollama on this machine, OpenRo
   // Brief 018: the popup has no LLM field of any kind — no base URL, no model, no key, no preset, no 18+ switch —
   // and neither default is written anywhere in it.
   for (const id of ["llmBaseUrl", "llmModel", "llmApiKey", "llmApiKeySaved", "llmApiKeyClear", "llmKeyField", "llmLocalNote", "llmUseLocal", "llmUseCloud", "llmMature", "llmFields"]) {
-    assert.equal(POPUP_HTML.includes(`id="${id}"`), false, id);
+    assert.equal(APP_HTML.includes(`id="${id}"`), false, id);
   }
-  for (const source of [POPUP_HTML, POPUP_JS]) {
+  for (const source of [APP_HTML, POPUP_JS]) {
     assert.equal(/11434|ollama|openrouter|deepseek|qwen|gguf|Base URL/i.test(source), false);
     assert.equal(/\$\("llm|llmDefaults|buildLlm|LLM_BASE_URL|LLM_MODEL/.test(source), false);
   }
   // The 進階 fold holds what is left to tune: seconds per clip and the resolution.
-  const fold = POPUP_HTML.match(/<details id="settingsAdvanced">([\s\S]*?)<\/details>/);
+  const fold = APP_HTML.match(/<details id="settingsAdvanced">([\s\S]*?)<\/details>/);
   assert.ok(fold);
   assert.deepEqual([...fold[1].matchAll(/ id="([^"]+)"/g)].map(([, id]) => id), ["duration", "resolution"]);
   // No uncensored model is named anywhere in the extension: the model id is the user's to fill in.
-  for (const source of [POPUP_HTML, POPUP_JS, readFileSync(new URL("../api.js", import.meta.url), "utf8")]) {
+  for (const source of [APP_HTML, POPUP_JS, readFileSync(new URL("../api.js", import.meta.url), "utf8")]) {
     assert.equal(/uncensored|abliterat|nsfw/i.test(source), false);
   }
   assert.equal(/uncensored|abliterat/i.test(LOCAL_LLM_MODEL), false);
@@ -1104,14 +1114,17 @@ test("describeModels: installed means usable; otherwise what is missing — and 
   const total = MODEL_FAMILIES[0].files.reduce((sum, file) => sum + file.bytes, 0);
   assert.equal(formatBytes(total), "18.1 GB");
   // Brief 018: the popup no longer offers the download, so it no longer quotes the size.
-  assert.equal(/18 GB|三個檔案/.test(POPUP_HTML), false);
+  assert.equal(/18 GB|三個檔案/.test(APP_HTML), false);
 });
 
 test("the settings: one secret field — the Higgsfield credential — no model loader, no LLM key; still two cards, nothing new asked of Chrome", () => {
   // Exactly one password field in the whole popup, and exactly one input that is a key.
-  assert.equal(POPUP_HTML.split('type="password"').length - 1, 1);
-  assert.match(POPUP_HTML, /<input id="higgsfieldKey" type="password"/);
-  assert.deepEqual([...POPUP_HTML.matchAll(/<input id="([^"]+)"/g)].map(([, id]) => id), ["quickSingle", "serverUrl", "higgsfieldKey", "duration"]);
+  assert.equal(APP_HTML.split('type="password"').length - 1, 1);
+  assert.match(APP_HTML, /<input id="higgsfieldKey" type="password"/);
+  // (Brief 020 adds two inputs, neither of them a key: the character image's file field and its switch.)
+  assert.deepEqual([...APP_HTML.matchAll(/<input id="([^"]+)"/g)].map(([, id]) => id), ["quickSingle", "serverUrl", "characterFile", "useCharacter", "higgsfieldKey", "duration"]);
+  assert.match(APP_HTML, /<input id="characterFile" type="file" accept="image\/\*">/);
+  assert.match(APP_HTML, /<input id="useCharacter" type="checkbox">/);
   // It is the only key there is. Since brief 019 it is read for a generation in exactly one place —
   // where the server's login and the credential are weighed — and both places a request is built ask there first.
   assert.match(POPUP_JS, /const KEY_ID = "higgsfieldKey";/);
@@ -1125,14 +1138,14 @@ test("the settings: one secret field — the Higgsfield credential — no model 
   assert.equal(POPUP_JS.split("buildBodyFor(").length - 1, 2);
   assert.equal(/buildGenerateBody|buildLoginGenerateBody/.test(POPUP_JS), false, "the popup does not pick the builder itself");
   // The demand of before — a credential, logged in or not — is gone, with its words.
-  assert.equal(/requireKey|NEED_HIGGSFIELD_KEY|還沒有 Higgsfield 憑證/.test(POPUP_JS + POPUP_HTML + API_JS_SOURCE), false);
+  assert.equal(/requireKey|NEED_HIGGSFIELD_KEY|還沒有 Higgsfield 憑證/.test(POPUP_JS + APP_HTML + API_JS_SOURCE), false);
 
   // No model loader: nothing to paste a link into, nothing to download, no route for it.
   assert.equal(/listModels|downloadModel|cancelModelDownload|describeModels|describeDownload|\/models/.test(POPUP_JS), false);
-  assert.equal(/huggingface/i.test(POPUP_JS + POPUP_HTML), false);
+  assert.equal(/huggingface/i.test(POPUP_JS + APP_HTML), false);
 
-  assert.equal(POPUP_HTML.split("<section").length - 1, 2);
-  assert.equal(POPUP_HTML.split('class="card"').length - 1, 2);
+  assert.equal(APP_HTML.split("<section").length - 1, 2);
+  assert.equal(APP_HTML.split('class="card"').length - 1, 2);
   // Nothing new is asked of Chrome: the popup talks to the server, and only the server to anyone else.
   assert.deepEqual(MANIFEST.host_permissions, ["http://127.0.0.1/*", "http://localhost/*"]);
   assert.equal(JSON.stringify(MANIFEST).includes("huggingface"), false);
@@ -1145,7 +1158,7 @@ test("the settings: one secret field — the Higgsfield credential — no model 
  * are the ones `popup.html` declares (id, tag, type, initial value, `hidden`, the options of a
  * select). Evidence about the wiring, not about Chrome.
  */
-async function openPopup(name, stored, respond, extraGlobals = {}) {
+async function openPopup(name, stored, respond, extraGlobals = {}, { html = APP_HTML, hash = "", activeTab = { id: 7 }, scripting } = {}) {
   const elements = new Map();
   const makeElement = (tagName, attrs = {}) => {
     const listeners = new Map();
@@ -1181,10 +1194,10 @@ async function openPopup(name, stored, respond, extraGlobals = {}) {
     };
     return element;
   };
-  for (const [tag, id, rest] of [...POPUP_HTML.matchAll(/<(\w+) id="([^"]+)"([^>]*)>/g)].map((match) => match.slice(1))) {
+  for (const [tag, id, rest] of [...html.matchAll(/<(\w+) id="([^"]+)"([^>]*)>/g)].map((match) => match.slice(1))) {
     const attrs = { type: /type="([^"]*)"/.exec(rest)?.[1], value: /value="([^"]*)"/.exec(rest)?.[1], hidden: /\shidden\b/.test(rest) };
     if (tag === "select") {
-      const body = POPUP_HTML.slice(POPUP_HTML.indexOf(`<select id="${id}"`)).split("</select>")[0];
+      const body = html.slice(html.indexOf(`<select id="${id}"`)).split("</select>")[0];
       attrs.options = [...body.matchAll(/<option value="([^"]*)"( selected)?>/g)].map(([, value, selected]) => ({ value, selected: Boolean(selected) }));
       attrs.value = attrs.options.find((option) => option.selected)?.value ?? attrs.options[0]?.value;
     }
@@ -1198,10 +1211,13 @@ async function openPopup(name, stored, respond, extraGlobals = {}) {
   const globals = {
     ...extraGlobals,
     document: {
-      getElementById: (id) => elements.get(id) ?? assert.fail(`popup.js asked for #${id}, which popup.html does not have`),
+      getElementById: (id) => elements.get(id) ?? assert.fail(`popup.js asked for #${id}, which this document does not have`),
       createElement: (tag) => makeElement(tag),
+      // What the document says it is: `<body data-page="launcher">` for popup.html, nothing for app.html.
+      body: { dataset: { page: /<body data-page="([^"]*)"/.exec(html)?.[1] } },
     },
     window: { addEventListener() {} },
+    location: { hash },
     chrome: {
       storage: {
         local: {
@@ -1220,10 +1236,15 @@ async function openPopup(name, stored, respond, extraGlobals = {}) {
           tabs.push(properties);
           return { id: tabs.length };
         },
+        // Brief 020: the launcher notes which tab it was opened on.
+        query: async () => (activeTab ? [activeTab] : []),
       },
+      runtime: { getURL: (page) => `chrome-extension://vivid-test-id/${page}` },
+      ...(scripting ? { scripting } : {}),
     },
     fetch: async (url, init = {}) => {
-      const request = { method: init.method ?? "GET", path: new URL(url).pathname, body: init.body === undefined ? undefined : JSON.parse(init.body) };
+      // A JSON body is read as JSON; an upload's body (a file) is kept as it was handed over.
+      const request = { method: init.method ?? "GET", path: new URL(url).pathname, body: typeof init.body === "string" ? JSON.parse(init.body) : init.body };
       requests.push(request);
       const [status, body] = respond(request);
       answers.push([status, body]);
@@ -1366,7 +1387,13 @@ test("popup, fresh install: one path — nothing of a provider, a model or an LL
   await popup.settle();
   assert.equal($("settingsView").hidden, true);
   assert.equal($("settingsNotice").textContent, "");
-  assert.deepEqual(popup.requests.slice(1), [{ method: "POST", path: "/split-lazy", body: { text, maxScenes: 21 } }]);
+  // Brief 020: with the plan on screen the server is asked, once, whether it holds a login — a plan generated
+  // by login is quoted in credits. This one holds none (it has no such route): nothing more is asked, nothing shown.
+  assert.deepEqual(popup.requests.slice(1), [
+    { method: "POST", path: "/split-lazy", body: { text, maxScenes: 21 } },
+    { method: "GET", path: "/auth/status", body: undefined },
+  ]);
+  assert.equal($("creditsNote").textContent, "");
   assert.match($("chapterStatus").textContent, /^分鏡好了/);
   assert.equal($("confirm").hidden, false);
   // Nothing was generated: a plan is only a plan until 開始生成.
@@ -1646,16 +1673,16 @@ test("pollUntilDone: a provider that reports no cost is not waited on for one (m
 
 test("the settings are Higgsfield's: one credential field, the limits and whose bill it is — and the browser never calls Higgsfield", () => {
   // No provider select to pick it from: it is the only one.
-  assert.equal(POPUP_HTML.includes('<select id="provider"'), false);
-  assert.equal(/<option value="(fal|pika|comfy|higgsfield)"/.test(POPUP_HTML), false);
+  assert.equal(APP_HTML.includes('<select id="provider"'), false);
+  assert.equal(/<option value="(fal|pika|comfy|higgsfield)"/.test(APP_HTML), false);
 
   // The credential is one password field in one block of the settings view, on screen from the start (not `hidden`).
-  const block = POPUP_HTML.match(/<div id="higgsfieldKeyField">([\s\S]*?)\n  <\/div>/);
+  const block = APP_HTML.match(/<div id="higgsfieldKeyField">([\s\S]*?)\n  <\/div>/);
   assert.ok(block, "the credential field is one block, and is not hidden");
-  assert.ok(POPUP_HTML.indexOf('<div id="settingsView" hidden>') < POPUP_HTML.indexOf('<div id="higgsfieldKeyField">'));
+  assert.ok(APP_HTML.indexOf('<div id="settingsView" hidden>') < APP_HTML.indexOf('<div id="higgsfieldKeyField">'));
   for (const id of ["higgsfieldKey", "higgsfieldKeySaved", "higgsfieldKeyClear", "higgsfieldNote"]) {
     assert.ok(block[1].includes(`id="${id}"`), id);
-    assert.equal(POPUP_HTML.split(`id="${id}"`).length - 1, 1, id);
+    assert.equal(APP_HTML.split(`id="${id}"`).length - 1, 1, id);
   }
   assert.equal(block[1].split("<input").length - 1, 1, "a single field: keyId:secret in one string");
   assert.match(block[1], /<label for="higgsfieldKey">[^<]*keyId:secret[^<]*<\/label>/);
@@ -1670,21 +1697,21 @@ test("the settings are Higgsfield's: one credential field, the limits and whose 
     assert.ok(note.includes(part), part);
   }
   // Resolution stays a choice of the three; the clip length starts at the adapter's default, inside its limits.
-  const resolutions = [...POPUP_HTML.slice(POPUP_HTML.indexOf('<select id="resolution">')).split("</select>")[0].matchAll(/<option value="([^"]*)"/g)];
+  const resolutions = [...APP_HTML.slice(APP_HTML.indexOf('<select id="resolution">')).split("</select>")[0].matchAll(/<option value="([^"]*)"/g)];
   assert.deepEqual(resolutions.map(([, value]) => value), [...HIGGSFIELD_LIMITS.resolutions]);
   assert.deepEqual(resolutions.map(([, value]) => value), ["480p", "720p", "1080p"]);
   assert.ok(
-    POPUP_HTML.includes(
+    APP_HTML.includes(
       `<input id="duration" type="number" min="${HIGGSFIELD_LIMITS.minDurationSec}" max="${HIGGSFIELD_LIMITS.maxDurationSec}" step="1" value="${HIGGSFIELD_DEFAULTS.durationSec}">`,
     ),
   );
-  assert.ok(POPUP_HTML.includes('<input id="duration" type="number" min="2" max="30" step="1" value="5">'));
+  assert.ok(APP_HTML.includes('<input id="duration" type="number" min="2" max="30" step="1" value="5">'));
 
   // The wiring: the login or the credential is asked for in both paths, and the note stands where a price would.
   assert.equal(POPUP_JS.split("const auth = await credentialNow();").length - 1, 2, "asked for in both paths: single clip and batch");
   assert.match(POPUP_JS, /\$\("estimate"\)\.textContent = HIGGSFIELD_COST_NOTE;/);
   // The secret is only ever sent to the ViVid server: neither the popup nor the manifest knows Higgsfield's host.
-  for (const source of [POPUP_JS, API_JS_SOURCE, POPUP_HTML, JSON.stringify(MANIFEST)]) {
+  for (const source of [POPUP_JS, API_JS_SOURCE, APP_HTML, JSON.stringify(MANIFEST)]) {
     assert.equal(/higgsfield\.ai/i.test(source), false);
   }
   assert.deepEqual(MANIFEST.host_permissions, ["http://127.0.0.1/*", "http://localhost/*"]);
@@ -1879,11 +1906,14 @@ test("popup, a saved comfy provider is ignored: with a Higgsfield credential sto
     assert.equal(sent.includes(KEY), false, `${request.method} ${request.path}`);
     assert.equal(/comfy|wan2\.2/.test(sent), false, `${request.method} ${request.path}`);
   }
-  // Before each generation the server is asked, once, whether it holds a login (brief 019); a plan asks nothing of the kind.
+  // Before each generation the server is asked, once, whether it holds a login (brief 019). Since brief 020 a
+  // plan asks the same once it is on screen — to quote it in credits when it will be generated by login — and,
+  // with no login held, asks for no quote and no balance.
   assert.deepEqual(
     popup.requests.map((request) => `${request.method} ${request.path}`),
-    ["GET /health", "GET /auth/status", "POST /generate", "POST /split-lazy", "GET /auth/status", "POST /batches"],
+    ["GET /health", "GET /auth/status", "POST /generate", "POST /split-lazy", "GET /auth/status", "GET /auth/status", "POST /batches"],
   );
+  assert.equal($("creditsNote").textContent, "");
 });
 
 // ---- 懶人 mode: a scene plan with no LLM and no key (brief 016) --------------------------------------
@@ -1942,7 +1972,7 @@ test("分鏡方式 (the rule is kept in api.js; the popup has no such setting): 
   assert.equal(LAZY_PLAN_SCENES, 20);
   assert.ok(LAZY_PLAN_SCENES + 1 <= LAZY_MAX_SCENES);
   assert.equal(LAZY_CHARS_PER_SCENE, SERVER_LAZY_CHARS);
-  assert.ok(POPUP_HTML.includes(`每段約 ${LAZY_CHARS_PER_SCENE} 字的分鏡（一次最多 ${LAZY_PLAN_SCENES} 段`));
+  assert.ok(APP_HTML.includes(`每段約 ${LAZY_CHARS_PER_SCENE} 字的分鏡（一次最多 ${LAZY_PLAN_SCENES} 段`));
 });
 
 test("buildLazySplitBody: the text and a scene count, nothing else — there is no place for an LLM key in it", () => {
@@ -1988,18 +2018,18 @@ test("splitLazy posts to /split-lazy and returns the plan, held to 20 scenes —
 
 test("the settings have no 分鏡方式 selector and no LLM block: one note says how the scenes are cut and what happens to 18+ text", () => {
   for (const id of ["splitMode", "llmFields", "llmMature"]) {
-    assert.equal(POPUP_HTML.includes(`id="${id}"`), false, id);
+    assert.equal(APP_HTML.includes(`id="${id}"`), false, id);
   }
-  assert.equal(/智慧|懶人（免 key）/.test(POPUP_HTML), false, "there is no other mode to name");
+  assert.equal(/智慧|懶人（免 key）/.test(APP_HTML), false, "there is no other mode to name");
 
   // What the plan is, said plainly: no key, text as written, and what Higgsfield's moderation may do with 18+ text.
-  assert.match(POPUP_HTML, /<div id="lazyNote" class="note">[^<]*不需要 key[^<]*不改寫[^<]*18\+[^<]*內容審核可能拒絕[^<]*不計費[^<]*不會替你改寫[^<]*<\/div>/);
-  const note = POPUP_HTML.match(/<div id="lazyNote" class="note">([^<]*)<\/div>/)[1];
+  assert.match(APP_HTML, /<div id="lazyNote" class="note">[^<]*不需要 key[^<]*不改寫[^<]*18\+[^<]*內容審核可能拒絕[^<]*不計費[^<]*不會替你改寫[^<]*<\/div>/);
+  const note = APP_HTML.match(/<div id="lazyNote" class="note">([^<]*)<\/div>/)[1];
   assert.ok(note.includes("原樣送給 Higgsfield"), "the one provider is named, not 影片供應商");
   assert.equal(note.includes("智慧"), false);
   // It is in the settings view, in plain sight: not hidden, not inside the 進階 fold.
-  assert.ok(POPUP_HTML.indexOf('<div id="settingsView" hidden>') < POPUP_HTML.indexOf('<div id="lazyNote"'));
-  const fold = POPUP_HTML.match(/<details id="settingsAdvanced">([\s\S]*?)<\/details>/);
+  assert.ok(APP_HTML.indexOf('<div id="settingsView" hidden>') < APP_HTML.indexOf('<div id="lazyNote"'));
+  const fold = APP_HTML.match(/<details id="settingsAdvanced">([\s\S]*?)<\/details>/);
   assert.equal(fold[1].includes('id="lazyNote"'), false);
   assert.equal(POPUP_JS.includes('$("lazyNote")'), false, "nothing hides it");
 
@@ -2256,12 +2286,12 @@ test("describeAccount: 已登入 with how long the current token lasts, or 尚�
 });
 
 test("the settings have a Higgsfield 帳號 block — 狀態, 用 Higgsfield 登入, 登出 — first, and the API credential right after it as the fallback", () => {
-  const block = POPUP_HTML.match(/<div id="higgsfieldAccount">([\s\S]*?)\n  <\/div>/);
+  const block = APP_HTML.match(/<div id="higgsfieldAccount">([\s\S]*?)\n  <\/div>/);
   assert.ok(block, "the account is one block of the settings view");
-  assert.ok(POPUP_HTML.indexOf('<div id="settingsView" hidden>') < POPUP_HTML.indexOf('<div id="higgsfieldAccount">'));
+  assert.ok(APP_HTML.indexOf('<div id="settingsView" hidden>') < APP_HTML.indexOf('<div id="higgsfieldAccount">'));
   for (const id of ["accountStatus", "accountLogin", "accountLogout", "accountNote"]) {
     assert.ok(block[1].includes(`id="${id}"`), id);
-    assert.equal(POPUP_HTML.split(`id="${id}"`).length - 1, 1, id);
+    assert.equal(APP_HTML.split(`id="${id}"`).length - 1, 1, id);
   }
   assert.match(block[1], /<div class="label">Higgsfield 帳號<\/div>/);
   assert.match(block[1], /<button id="accountLogin" type="button">用 Higgsfield 登入<\/button>/);
@@ -2276,29 +2306,37 @@ test("the settings have a Higgsfield 帳號 block — 狀態, 用 Higgsfield 登
   }
   assert.equal(/影片 API key/.test(note), false, "there is no other key to point at");
   // What brief 017 had to say here is no longer true, and no longer said — anywhere in the popup.
-  assert.equal(/還不會用來生成影片|生成仍然使用/.test(POPUP_HTML + POPUP_JS), false);
+  assert.equal(/還不會用來生成影片|生成仍然使用/.test(APP_HTML + POPUP_JS), false);
 
   // The fallback: the API credential field, one password input, in a block of its own — after
   // the account (the login comes first), before the notes and the 進階 fold, and never hidden.
   assert.equal(block[1].includes('id="higgsfieldKey"'), false);
-  assert.match(POPUP_HTML, /<input id="higgsfieldKey" type="password" autocomplete="off"/);
-  const order = ['<div id="settingsView" hidden>', 'id="serverUrl"', '<div id="higgsfieldAccount">', '<div id="higgsfieldKeyField">', '<div id="lazyNote"', '<details id="settingsAdvanced">'].map((mark) => POPUP_HTML.indexOf(mark));
+  assert.match(APP_HTML, /<input id="higgsfieldKey" type="password" autocomplete="off"/);
+  // (Brief 020: what the login can be told — its model, its character image — sits between the two, with the account it belongs to.)
+  const order = ['<div id="settingsView" hidden>', 'id="serverUrl"', '<div id="higgsfieldAccount">', '<div id="higgsfieldTools">', '<div id="higgsfieldKeyField">', '<div id="lazyNote"', '<details id="settingsAdvanced">'].map((mark) => APP_HTML.indexOf(mark));
   assert.ok(order.every((at) => at !== -1), order.join(","));
   assert.deepEqual(order, [...order].sort((a, b) => a - b));
-  assert.equal(POPUP_HTML.split('type="password"').length - 1, 1);
-  assert.equal(POPUP_HTML.split("<section").length - 1, 2);
-  assert.equal(POPUP_HTML.split('class="card"').length - 1, 2);
+  assert.equal(APP_HTML.split('type="password"').length - 1, 1);
+  assert.equal(APP_HTML.split("<section").length - 1, 2);
+  assert.equal(APP_HTML.split('class="card"').length - 1, 2);
   // Nothing of the login is a setting: no storage key for it, so nothing of it is ever written to chrome.storage.
   for (const key of PERSISTED) {
     assert.equal(/account|auth|token|login|state/i.test(key), false, key);
   }
 
-  // The wiring: one place opens a tab, with the URL the server gave; the popup knows no authorization host of its own.
+  // The wiring: one place opens a tab; the popup knows no authorization host of its own. What that place is
+  // handed is the URL the server gave for a login — or, since brief 020, one of the extension's own two pages.
   assert.equal(POPUP_JS.split("chrome.tabs.create(").length - 1, 1);
   assert.match(POPUP_JS, /await chrome\.tabs\.create\(\{ url \}\);/);
+  assert.match(POPUP_JS, /async function openTab\(url\) \{\n  await chrome\.tabs\.create\(\{ url \}\);\n\}/);
+  assert.deepEqual(
+    [...POPUP_JS.matchAll(/openTab\(([^)]*\)?)\)/g)].map(([, argument]) => argument),
+    ["url", "url", 'chrome.runtime.getURL("app.html")', 'chrome.runtime.getURL("app.html#settings")'],
+    "the definition, the login's URL, and the two pages of the launcher",
+  );
   assert.match(POPUP_JS, /\$\("accountLogin"\)\.addEventListener\("click", loginAccount\);/);
   assert.match(POPUP_JS, /\$\("accountLogout"\)\.addEventListener\("click", logoutAccount\);/);
-  for (const source of [POPUP_JS, API_JS_SOURCE, POPUP_HTML, JSON.stringify(MANIFEST)]) {
+  for (const source of [POPUP_JS, API_JS_SOURCE, APP_HTML, JSON.stringify(MANIFEST)]) {
     assert.equal(/higgsfield\.ai|_clerk|oauth-authorization-server|github\.io/i.test(source), false);
     assert.equal(/access_token|refresh_token|code_verifier|client_secret/i.test(source), false);
   }
@@ -2307,7 +2345,7 @@ test("the settings have a Higgsfield 帳號 block — 狀態, 用 Higgsfield 登
   assert.deepEqual(MANIFEST.host_permissions, ["http://127.0.0.1/*", "http://localhost/*"]);
   // Brief 018: Higgsfield is not one option among several — no other is offered.
   assert.equal(DEFAULT_PROVIDER, "higgsfield");
-  assert.equal(/<option value="(pika|fal|comfy)"/.test(POPUP_HTML), false);
+  assert.equal(/<option value="(pika|fal|comfy)"/.test(APP_HTML), false);
 });
 
 /** Timers the test fires by hand: the popup's 2 s look-again never has to be waited for. */
@@ -2687,7 +2725,8 @@ test("brief 018, popup: a plan and a batch saved by a local run are picked up as
   const { $ } = popup;
 
   // The server no longer has that batch (it was restarted): the plan is still good, and says so.
-  assert.deepEqual(popup.requests.map((request) => `${request.method} ${request.path}`).sort(), ["GET /batches/batch-old", "GET /health"]);
+  // (Brief 020: the plan that is left waits to be started again, so the server is asked once whether it holds a login to quote it for.)
+  assert.deepEqual(popup.requests.map((request) => `${request.method} ${request.path}`).sort(), ["GET /auth/status", "GET /batches/batch-old", "GET /health"]);
   assert.match($("chapterStatus").textContent, /^上次的生成已經不在 server 上/);
   assert.equal($("planHeader").textContent, "2 段・費用以 Higgsfield 帳單為準");
   // Written back without the local flag or its wait: nothing of the local path is carried forward.
@@ -2961,6 +3000,661 @@ test("popup, a server that cannot be asked about a login (an older one, another 
   assert.deepEqual(generated, [{ provider: "higgsfield", apiKey: HF_CREDENTIAL, request: { model: WAN, prompt: "a cat walks in", durationSec: 5, resolution: "480p" } }]);
   assert.equal($("settingsView").hidden, true, "with the credential there, the settings stay closed: nothing more is asked for");
   assert.deepEqual(strayRequests(popup), []);
+});
+
+// ---- Brief 020: the full page (app.html), the launcher (popup.html), and the tools of the login ----------
+
+import {
+  ACCOUNT_MODEL_AUTO,
+  MAX_CHARACTER_BYTES,
+  accountChoice,
+  accountModels,
+  buildQuoteBody,
+  characterProblem,
+  characterStatus,
+  creditBalance,
+  describeCharacter,
+  describeCredits,
+  isModelId,
+  modelOptions,
+  quoteCredits,
+  removeCharacter,
+  uploadCharacter,
+} from "../api.js";
+import { HIGGSFIELD_MCP_MAX_IMAGE_BYTES, HIGGSFIELD_MCP_MODEL } from "../../../packages/providers/src/higgsfield-mcp.ts";
+
+const EXTENSION = "chrome-extension://vivid-test-id/";
+const MODELS_OF_THE_ACCOUNT = [
+  { id: "kling-3.0", purpose: "cinematic motion" },
+  { id: "wan-3.0", purpose: "" },
+];
+
+/**
+ * A ViVid server with an account and its tools: `tools` is what it holds — `models`, `quote`
+ * and `balance` (numbers, or a string to refuse with), `character` — and a test changes it.
+ * A batch's scenes end at once, so nothing waits on a timer.
+ */
+function toolServer(account, tools, generated = []) {
+  return accountServer(account, ({ method, path, body }) => {
+    const loggedOut = [401, { error: "請先登入 Higgsfield" }];
+    if (path === "/mcp/models" || path === "/quote" || path === "/credits" || path === "/character") {
+      if (!account.authenticated) {
+        return loggedOut;
+      }
+    }
+    if (method === "GET" && path === "/mcp/models") {
+      return [200, { default: "auto", models: tools.models ?? [] }];
+    }
+    if (method === "POST" && path === "/quote") {
+      return typeof tools.quote === "number" ? [200, { credits: tools.quote, scenes: body.scenes.length }] : [502, { error: tools.quote }];
+    }
+    if (method === "GET" && path === "/credits") {
+      return typeof tools.balance === "number" ? [200, { credits: tools.balance }] : [502, { error: tools.balance }];
+    }
+    if (path === "/character") {
+      if (method === "POST") {
+        tools.character = { present: true, type: body.type, bytes: body.size };
+        return [201, tools.character];
+      }
+      if (method === "DELETE") {
+        tools.character = { present: false };
+        return [200, { ok: true, present: false }];
+      }
+      return [200, tools.character ?? { present: false }];
+    }
+    if (method === "POST" && path === "/generate") {
+      generated.push(body);
+      return [201, { id: "job-t", provider: Object.hasOwn(body, "apiKey") ? "higgsfield" : "higgsfield-mcp", status: "failed", error: "stop here" }];
+    }
+    if (method === "POST" && path === "/batches") {
+      generated.push(body);
+      return [201, { id: "batch-t", scenes: body.scenes.map((_, i) => ({ id: `s${i + 1}`, status: "failed", error: "stop here" })) }];
+    }
+    return undefined;
+  });
+}
+
+const line = (request) => `${request.method} ${request.path}`;
+
+test("brief 020, the manifest: the action still opens popup.html, Chrome's options entry opens the full page on its settings — in a tab — and nothing more is asked of Chrome", () => {
+  assert.deepEqual(MANIFEST.action, { default_popup: "popup.html" });
+  assert.deepEqual(MANIFEST.options_ui, { page: "app.html#settings", open_in_tab: true });
+  assert.deepEqual(MANIFEST.permissions, ["storage", "activeTab", "scripting"], "opening a tab, and noting which one the popup was opened on, need no new permission");
+  assert.deepEqual(MANIFEST.host_permissions, ["http://127.0.0.1/*", "http://localhost/*"]);
+  assert.equal(Object.hasOwn(MANIFEST, "background"), false);
+  assert.equal(Object.hasOwn(MANIFEST, "options_page"), false);
+  // Both documents are run by the one popup.js — no second copy of the logic, and no inline script (MV3 forbids one).
+  for (const [name, html] of [["app.html", APP_HTML], ["popup.html", LAUNCHER_HTML]]) {
+    assert.deepEqual([...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/g)].map(([, attrs, body]) => [attrs.trim(), body]), [['type="module" src="popup.js"', ""]], name);
+    assert.equal(/\son\w+=/.test(html), false, `${name}: no inline handler`);
+  }
+  // The document says which it is: popup.html is the launcher, app.html says nothing.
+  assert.match(LAUNCHER_HTML, /<body data-page="launcher">/);
+  assert.equal(/data-page/.test(APP_HTML), false);
+  assert.match(POPUP_JS, /const LAUNCHER = document\.body\?\.dataset\?\.page === "launcher";/);
+  assert.match(POPUP_JS, /await \(LAUNCHER \? startLauncher\(\) : startApp\(\)\);/);
+});
+
+test("brief 020, popup.html is a launcher: the connection, the login, 開啟完整介面 and ⚙ — no card, no field, nothing of another provider", () => {
+  assert.deepEqual([...LAUNCHER_HTML.matchAll(/ id="([^"]+)"/g)].map(([, id]) => id), ["openSettings", "launcherHealth", "launcherAccount", "openApp"]);
+  assert.match(LAUNCHER_HTML, /<button id="openSettings" type="button" title="設定" aria-label="設定">⚙<\/button>/);
+  assert.match(LAUNCHER_HTML, /<button id="openApp" type="button" class="primary">開啟完整介面<\/button>/);
+  // Nothing is typed, chosen, grabbed or generated here.
+  assert.equal(/<input|<select|<textarea|<section|<video|class="card"|type="password"/.test(LAUNCHER_HTML), false);
+  for (const id of [...PERSISTED, "makeVideo", "startBatch", "grab", "grabFull", "mainView", "settingsView", "accountLogin", "provider", "model", "apiKey"]) {
+    assert.equal(LAUNCHER_HTML.includes(`id="${id}"`), false, id);
+  }
+  // Held to what the full page is held to: Higgsfield only, no markup made from text, no translation, no host of Higgsfield's.
+  assert.equal(/pika|\bfal\b|fal-ai|comfy|hugging|wan2\.2|TI2V|DGX|Spark|本機|全本機/i.test(LAUNCHER_HTML), false);
+  assert.equal(/innerHTML|outerHTML|insertAdjacentHTML|document\.write/.test(LAUNCHER_HTML), false);
+  assert.equal(/翻譯|譯文|translat|\$0|估計|預估/i.test(LAUNCHER_HTML), false);
+  assert.equal(/higgsfield\.ai|access_token|refresh_token/i.test(LAUNCHER_HTML), false);
+  // And the full page keeps everything the popup had: every id of before brief 020 that the wiring asks for.
+  for (const id of ["mainView", "settingsView", "openSettings", "closeSettings", "mainText", "grab", "grabFull", "makeVideo", "startBatch", "confirm", "plan", "accountLogin", "accountLogout", "higgsfieldKey", "duration", "resolution"]) {
+    assert.equal(APP_HTML.split(` id="${id}"`).length - 1, 1, id);
+  }
+});
+
+test("brief 020, the launcher at work: it asks the server two things, shows them, notes the tab it was opened on — and its two buttons open app.html and app.html#settings", async (t) => {
+  const account = { authenticated: true, expiresAt: new Date(Date.now() + 40 * 60 * 1000 + 5000).toISOString() };
+  const popup = await openPopup("launcher", { higgsfieldKey: HF_CREDENTIAL, mainText: "a draft that stays where it is" }, accountServer(account), {}, { html: LAUNCHER_HTML, activeTab: { id: 41 } });
+  t.after(popup.close);
+  const { $ } = popup;
+
+  // Loading it asked for no element the launcher does not have (the stand-in DOM fails on one), and for these two answers.
+  assert.deepEqual(popup.requests.map(line), ["GET /health", "GET /auth/status"]);
+  assert.equal($("launcherHealth").textContent, "連線正常");
+  assert.equal($("launcherAccount").textContent, "Higgsfield 帳號：已登入（目前的 token 約 40 分鐘後到期）");
+  // The page being read is the tab the popup was opened on: its id is all that is noted. Nothing else is written, and nothing is deleted.
+  assert.deepEqual(popup.storage, { higgsfieldKey: HF_CREDENTIAL, mainText: "a draft that stays where it is", sourceTab: 41 });
+  assert.deepEqual(popup.tabs, [], "nothing opens by itself");
+
+  await $("openApp").fire("click");
+  assert.deepEqual(popup.tabs, [{ url: `${EXTENSION}app.html` }]);
+  await $("openSettings").fire("click");
+  assert.deepEqual(popup.tabs, [{ url: `${EXTENSION}app.html` }, { url: `${EXTENSION}app.html#settings` }]);
+
+  // It generated nothing, planned nothing, and sent the credential nowhere.
+  assert.deepEqual(popup.requests.map(line), ["GET /health", "GET /auth/status"]);
+  for (const request of popup.requests) {
+    assert.equal(JSON.stringify(request).includes("hf-test"), false, line(request));
+  }
+  assert.deepEqual(strayRequests(popup), []);
+});
+
+test("brief 020, the launcher when things are not there: no login, an older server, no server at all, a saved Server URL — each said in the words the settings use", async (t) => {
+  const loggedOut = await openPopup("launcher-out", {}, accountServer({ authenticated: false }), {}, { html: LAUNCHER_HTML });
+  assert.equal(loggedOut.$("launcherHealth").textContent, "連線正常");
+  assert.equal(loggedOut.$("launcherAccount").textContent, "Higgsfield 帳號：尚未登入");
+  loggedOut.close();
+
+  const old = await openPopup("launcher-old", {}, vividServer(), {}, { html: LAUNCHER_HTML });
+  assert.equal(old.$("launcherHealth").textContent, "連線正常");
+  assert.equal(old.$("launcherAccount").textContent, "這個 server 還不支援帳號登入（請更新 server）");
+  old.close();
+
+  const down = await openPopup("launcher-down", { serverUrl: "http://127.0.0.1:9000" }, () => { throw new TypeError("Failed to fetch"); }, {}, { html: LAUNCHER_HTML, activeTab: null });
+  t.after(down.close);
+  assert.equal(down.$("launcherHealth").textContent, "連不上 server（http://127.0.0.1:9000）— 連線失敗：Failed to fetch");
+  assert.equal(down.$("launcherAccount").textContent, "讀不到登入狀態：Failed to fetch");
+  assert.equal(Object.hasOwn(down.storage, "sourceTab"), false, "no tab to note");
+  // The buttons work whatever the server does: the settings are where a server is set.
+  await down.$("openSettings").fire("click");
+  assert.deepEqual(down.tabs, [{ url: `${EXTENSION}app.html#settings` }]);
+});
+
+test("brief 020, app.html#settings opens on the settings view; app.html opens on the two cards", async (t) => {
+  const account = { authenticated: false };
+  const settings = await openPopup("app-settings", {}, accountServer(account), handTimers().globals, { hash: "#settings" });
+  t.after(settings.close);
+  assert.equal(settings.$("settingsView").hidden, false);
+  assert.equal(settings.$("mainView").hidden, true);
+  // Opened as the settings are opened by ⚙: the account is asked about at once.
+  assert.deepEqual(settings.requests.map(line), ["GET /health", "GET /auth/status"]);
+  assert.equal(settings.$("accountStatus").textContent, "尚未登入");
+  // 完成 goes to the two cards, in the same tab: nothing was lost by starting on the settings.
+  await settings.$("closeSettings").fire("click");
+  assert.equal(settings.$("settingsView").hidden, true);
+  assert.equal(settings.$("mainView").hidden, false);
+
+  for (const hash of ["", "#", "#main", "#settings-not"]) {
+    const main = await openPopup(`app-main-${hash.length}`, {}, accountServer(account), handTimers().globals, { hash });
+    assert.equal(main.$("settingsView").hidden, true, JSON.stringify(hash));
+    assert.equal(main.$("mainView").hidden, false, JSON.stringify(hash));
+    assert.deepEqual(main.requests.map(line), ["GET /health"]);
+    main.close();
+  }
+  assert.match(POPUP_JS, /if \(globalThis\.location\?\.hash === "#settings"\) \{\n    showSettings\(\);\n  \}/);
+});
+
+test("brief 020, the full page grabs from the tab the launcher was opened on — never from itself — and says what to do when there is none", async (t) => {
+  const ran = [];
+  const scripting = {
+    executeScript: async (injection) => {
+      ran.push(injection);
+      if (injection.target.tabId === 99) {
+        throw new Error("Cannot access contents of the page");
+      }
+      return [{ result: "第一章　夜色很深。" }];
+    },
+  };
+  const popup = await openPopup("app-grab", { sourceTab: 41 }, vividServer(), {}, { scripting, activeTab: { id: 7 } });
+  t.after(popup.close);
+  const { $ } = popup;
+  await $("grabFull").fire("click");
+  assert.equal(ran.length, 1);
+  assert.deepEqual(ran[0].target, { tabId: 41 }, "the noted tab — not the active one, which is this page");
+  assert.deepEqual(ran[0].args, [50000]);
+  assert.equal($("mainText").value, "第一章　夜色很深。");
+  assert.equal($("grabStatus").textContent, "已抓取 9 字");
+
+  // The tab moved on, or was closed: Chrome refuses, and the page says how to get it back.
+  popup.storage.sourceTab = 99;
+  await $("grab").fire("click");
+  assert.equal($("grabStatus").textContent, "抓取失敗：找不到要抓取的頁面：請切到那個頁面，按一下工具列的 ViVid 圖示，再回到這裡抓取（Cannot access contents of the page）");
+  // No tab was ever noted (the page was opened some other way): nothing is run anywhere.
+  delete popup.storage.sourceTab;
+  const before = ran.length;
+  await $("grabFull").fire("click");
+  assert.equal(ran.length, before);
+  assert.equal($("grabStatus").textContent, "抓取失敗：找不到要抓取的頁面：請切到那個頁面，按一下工具列的 ViVid 圖示，再回到這裡抓取");
+  assert.equal($("mainText").value, "第一章　夜色很深。", "what was there stays");
+  // The full page itself never asks Chrome which tab is active: that would be this page.
+  assert.equal(POPUP_JS.split("chrome.tabs.query(").length - 1, 1);
+  assert.match(POPUP_JS, /async function startLauncher\(\) \{[\s\S]*chrome\.tabs\.query\(\{ active: true, currentWindow: true \}\)/);
+});
+
+test("brief 020, the model: accountModels reads /mcp/models, modelOptions puts auto first and keeps what was chosen, and only a model that is not auto goes into a body — by login only", async () => {
+  assert.equal(ACCOUNT_MODEL_AUTO, "auto");
+  assert.equal(ACCOUNT_MODEL_AUTO, HIGGSFIELD_MCP_MODEL, "the popup's default is the adapter's");
+
+  const fetchImpl = fakeFetch([reply(200, { default: "auto", models: [...MODELS_OF_THE_ACCOUNT, { id: "kling-3.0", purpose: "twice" }, { id: "has a space" }, { id: "" }, { purpose: "no id" }, "bare-string", null, { id: 7 }] })]);
+  assert.deepEqual(await accountModels(`${BASE}/`, fetchImpl), MODELS_OF_THE_ACCOUNT, "ids that are ids, once each");
+  assert.deepEqual(fetchImpl.calls, [{ url: `${BASE}/mcp/models`, init: undefined }]);
+  await assert.rejects(accountModels(BASE, fakeFetch([reply(200, { models: "none" })])), /server did not return a model list/);
+  await assert.rejects(accountModels(BASE, fakeFetch([reply(401, { error: "請先登入 Higgsfield" })])), (err) => err.message === "請先登入 Higgsfield" && err.status === 401);
+
+  assert.deepEqual(modelOptions(MODELS_OF_THE_ACCOUNT, "auto"), [
+    { value: "auto", label: "auto（由 Higgsfield 自動選擇）" },
+    { value: "kling-3.0", label: "kling-3.0 — cinematic motion" },
+    { value: "wan-3.0", label: "wan-3.0" },
+  ]);
+  // A list that names auto itself does not list it twice; what was chosen and is not listed stays, marked.
+  assert.deepEqual(modelOptions([{ id: "auto", purpose: "x" }, ...MODELS_OF_THE_ACCOUNT], "wan-3.0").map((option) => option.value), ["auto", "kling-3.0", "wan-3.0"]);
+  assert.deepEqual(modelOptions([], "kling-3.0"), [{ value: "auto", label: "auto（由 Higgsfield 自動選擇）" }, { value: "kling-3.0", label: "kling-3.0（不在目前的清單裡）" }]);
+  assert.deepEqual(modelOptions(undefined, "not an id").map((option) => option.value), ["auto"]);
+
+  for (const [value, expected] of [["kling-3.0", true], ["a/b:c_d-1.0", true], ["", false], ["two words", false], ["模型", false], ["x".repeat(101), false], [7, false], [undefined, false]]) {
+    assert.equal(isModelId(value), expected, String(value));
+  }
+
+  // accountChoice: nothing to say is nothing in the body — the default request is what it was before brief 020.
+  for (const fields of [undefined, {}, { accountModel: "" }, { accountModel: "auto" }, { accountModel: " auto " }, { characterImage: false }, { characterImage: "1" }, { accountModel: "auto", characterImage: undefined }]) {
+    assert.equal(accountChoice(fields), undefined, JSON.stringify(fields));
+  }
+  assert.deepEqual(accountChoice({ accountModel: " kling-3.0 " }), { model: "kling-3.0" });
+  assert.deepEqual(accountChoice({ characterImage: true }), { image: true });
+  assert.deepEqual(accountChoice({ accountModel: "kling-3.0", characterImage: true }), { model: "kling-3.0", image: true });
+  assert.throws(() => accountChoice({ accountModel: "two words" }), /模型代號格式不對/);
+
+  const plain = { provider: "higgsfield", request: { model: WAN, prompt: "a cat walks in", durationSec: 5, resolution: "480p" } };
+  assert.deepEqual(buildLoginGenerateBody({ ...FIELDS, accountModel: "auto", characterImage: false }), plain);
+  assert.deepEqual(buildLoginGenerateBody({ ...FIELDS, accountModel: "kling-3.0", characterImage: true }), { ...plain, account: { model: "kling-3.0", image: true } });
+  assert.deepEqual(buildBodyFor({ login: true }, { ...FIELDS, accountModel: "kling-3.0" }), { ...plain, account: { model: "kling-3.0" } });
+  // `request.model` is still the popup's one model: the account's is told apart from it, and the server checks it against its list.
+  assert.equal(buildLoginGenerateBody({ ...FIELDS, accountModel: "kling-3.0" }).request.model, WAN);
+  // By credential there is no `account`: the model and the image are the login's, and the API-key path is as it was.
+  assert.deepEqual(buildBodyFor({ login: false, apiKey: HF_CREDENTIAL }, { ...FIELDS, accountModel: "kling-3.0", characterImage: true }), { ...plain, apiKey: HF_CREDENTIAL });
+  assert.deepEqual(buildGenerateBody(HF_CREDENTIAL, { ...FIELDS, accountModel: "two words", characterImage: true }), { ...plain, apiKey: HF_CREDENTIAL });
+  assert.throws(() => buildLoginGenerateBody({ ...FIELDS, accountModel: "two words" }), /模型代號格式不對/);
+  // A stored model is restored only when it is an id.
+  assert.deepEqual(usableSettings({ higgsfieldModel: "kling-3.0", useCharacter: "1" }), { higgsfieldModel: "kling-3.0", useCharacter: "1" });
+  assert.deepEqual(usableSettings({ higgsfieldModel: "two words" }), {});
+});
+
+test("brief 020, popup: logged in, the settings load the account's models into the dropdown; the one chosen is kept, and is what a clip and a chapter are generated with", async (t) => {
+  const account = { authenticated: true };
+  const tools = { models: MODELS_OF_THE_ACCOUNT, quote: 40, balance: 100 };
+  const generated = [];
+  const popup = await openPopup("model", { quickSingle: "1", mainText: "a cat walks in" }, toolServer(account, tools, generated), handTimers().globals);
+  t.after(popup.close);
+  const { $ } = popup;
+
+  // As opened: auto, and nothing asked of the account.
+  assert.equal($("higgsfieldModel").value, "auto");
+  assert.deepEqual(popup.requests.map(line), ["GET /health"]);
+
+  await $("openSettings").fire("click");
+  await popup.settle();
+  assert.deepEqual(popup.requests.map(line), ["GET /health", "GET /auth/status", "GET /mcp/models", "GET /character"]);
+  assert.deepEqual($("higgsfieldModel").children.map((option) => [option.value, option.textContent]), [
+    ["auto", "auto（由 Higgsfield 自動選擇）"],
+    ["kling-3.0", "kling-3.0 — cinematic motion"],
+    ["wan-3.0", "wan-3.0"],
+  ]);
+  assert.equal($("higgsfieldModel").value, "auto", "loading the list chooses nothing");
+  assert.equal($("higgsfieldModelNote").textContent, "已載入 2 個影片模型。");
+  assert.deepEqual(popup.storage, { quickSingle: "1", mainText: "a cat walks in" });
+
+  // auto: the request is what it was before there was a choice — no `account` in it.
+  await $("closeSettings").fire("click");
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  assert.deepEqual(generated, [{ provider: "higgsfield", request: { model: WAN, prompt: "a cat walks in", durationSec: 5, resolution: "480p" } }]);
+
+  // Choose one: stored under its own key, and sent — as the account's model, beside the request.
+  $("higgsfieldModel").value = "kling-3.0";
+  await $("higgsfieldModel").fire("change");
+  assert.equal(popup.storage.higgsfieldModel, "kling-3.0");
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  assert.deepEqual(generated[1], { provider: "higgsfield", request: { model: WAN, prompt: "a cat walks in", durationSec: 5, resolution: "480p" }, account: { model: "kling-3.0" } });
+
+  // A chapter: the same choice, once, on the batch.
+  $("quickSingle").checked = false;
+  await $("quickSingle").fire("change");
+  const text = chapterOf(2);
+  $("mainText").value = text;
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  await $("startBatch").fire("click");
+  await popup.settle();
+  assert.deepEqual(generated[2], {
+    provider: "higgsfield",
+    model: WAN,
+    account: { model: "kling-3.0" },
+    scenes: lazyScenes(text).map(({ prompt }) => ({ prompt, durationSec: 5, resolution: "480p" })),
+  });
+  for (const body of generated) {
+    assert.equal(Object.hasOwn(body, "apiKey"), false);
+    assert.equal(/providerOptions/.test(JSON.stringify(body)), false, "the choice is a field of its own, never an escape hatch");
+  }
+  assert.deepEqual(strayRequests(popup), []);
+
+  // Reopened: the choice is back before any list is — as an option of its own — and the list, once loaded, keeps it.
+  const reopened = await openPopup("model-reopened", popup.storage, toolServer(account, { models: [MODELS_OF_THE_ACCOUNT[1]] }), handTimers().globals);
+  t.after(reopened.close);
+  assert.equal(reopened.$("higgsfieldModel").value, "kling-3.0");
+  assert.deepEqual(reopened.$("higgsfieldModel").children.map((option) => option.value), ["auto", "kling-3.0"]);
+  await reopened.$("openSettings").fire("click");
+  await reopened.settle();
+  // The account no longer lists it: it stays chosen — not swapped for another — and the note says the server will refuse it.
+  assert.equal(reopened.$("higgsfieldModel").value, "kling-3.0");
+  assert.deepEqual(reopened.$("higgsfieldModel").children.map((option) => option.textContent), ["auto（由 Higgsfield 自動選擇）", "wan-3.0", "kling-3.0（不在目前的清單裡）"]);
+  assert.equal(reopened.$("higgsfieldModelNote").textContent, "已載入 1 個影片模型；目前選的 kling-3.0 不在清單裡，生成時會被拒絕：請重新選擇。");
+});
+
+test("brief 020, popup: not logged in, the model and the character image are not asked for and not sent — a credential generates as before; an older server says what it lacks", async (t) => {
+  const account = { authenticated: false };
+  const generated = [];
+  const popup = await openPopup("model-by-key", { higgsfieldKey: HF_CREDENTIAL, higgsfieldModel: "kling-3.0", useCharacter: "1", quickSingle: "1", mainText: "a cat walks in" }, toolServer(account, { models: MODELS_OF_THE_ACCOUNT }, generated), handTimers().globals);
+  t.after(popup.close);
+  const { $ } = popup;
+  await $("openSettings").fire("click");
+  await popup.settle();
+  // Not logged in: the account's tools are not asked for at all.
+  assert.deepEqual(popup.requests.map(line), ["GET /health", "GET /auth/status"]);
+  assert.equal($("higgsfieldModelNote").textContent, "登入後，開啟設定時會載入這個帳號可以用的影片模型。");
+  assert.equal($("characterStatus").textContent, "尚未上傳");
+  assert.equal($("characterFile").disabled, true);
+  assert.equal($("useCharacter").checked, false, "no login holds an image: the switch is off");
+  assert.equal(Object.hasOwn(popup.storage, "useCharacter"), false);
+  await $("closeSettings").fire("click");
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  assert.deepEqual(generated, [{ provider: "higgsfield", apiKey: HF_CREDENTIAL, request: { model: WAN, prompt: "a cat walks in", durationSec: 5, resolution: "480p" } }]);
+  assert.deepEqual(strayRequests(popup), []);
+
+  // Logged in on a server from before brief 020: no such routes — said, in the settings, and nothing else breaks.
+  const old = await openPopup("model-old-server", {}, accountServer({ authenticated: true }), handTimers().globals);
+  t.after(old.close);
+  await old.$("openSettings").fire("click");
+  await old.settle();
+  assert.equal(old.$("accountStatus").textContent, "已登入");
+  assert.equal(old.$("higgsfieldModelNote").textContent, "這個 server 還不支援選擇模型（請更新 server）");
+  assert.equal(old.$("characterStatus").textContent, "這個 server 還不支援角色參考圖（請更新 server）");
+  assert.deepEqual(old.$("higgsfieldModel").children.map((option) => option.value), [], "the dropdown is left as the page has it: auto");
+  assert.equal(old.$("higgsfieldModel").value, "auto");
+});
+
+test("brief 020, credits: buildQuoteBody is the plan as /batches would get it, without a credential; a quote and a balance are numbers of credits — never a price", async () => {
+  const scenes = [{ title: "Scene 1", prompt: " rain at dusk " }, { title: "Scene 2", prompt: "a stone bridge" }];
+  assert.deepEqual(buildQuoteBody(scenes, { duration: "8" }), { scenes: [{ prompt: "rain at dusk", durationSec: 8 }, { prompt: "a stone bridge", durationSec: 8 }] });
+  assert.deepEqual(buildQuoteBody(scenes, { duration: "" }), { scenes: [{ prompt: "rain at dusk" }, { prompt: "a stone bridge" }] });
+  assert.deepEqual(buildQuoteBody([scenes[0]], { duration: 5, accountModel: "kling-3.0", characterImage: true, apiKey: HF_CREDENTIAL, resolution: "1080p" }), {
+    scenes: [{ prompt: "rain at dusk", durationSec: 5 }],
+    account: { model: "kling-3.0", image: true },
+  });
+  // The same checks as a generation: nothing is asked for a plan that could not be started.
+  assert.throws(() => buildQuoteBody([], { duration: "5" }), /沒有分鏡可以預估/);
+  assert.throws(() => buildQuoteBody(undefined, { duration: "5" }), /沒有分鏡可以預估/);
+  assert.throws(() => buildQuoteBody([{ prompt: " " }], { duration: "5" }), /請輸入本文或補充說明/);
+  assert.throws(() => buildQuoteBody(scenes, { duration: "45" }), /每段秒數必須在 2 到 30 秒之間/);
+  assert.throws(() => buildQuoteBody(scenes, { duration: "5", accountModel: "two words" }), /模型代號格式不對/);
+
+  const body = buildQuoteBody(scenes, { duration: "5" });
+  const quoting = fakeFetch([reply(200, { credits: 40, scenes: 2 })]);
+  assert.deepEqual(await quoteCredits(BASE, body, quoting), { credits: 40, scenes: 2 });
+  assert.equal(quoting.calls.length, 1);
+  assert.equal(quoting.calls[0].url, `${BASE}/quote`);
+  assert.equal(quoting.calls[0].init.method, "POST");
+  assert.deepEqual(JSON.parse(quoting.calls[0].init.body), body);
+  const asking = fakeFetch([reply(200, { credits: 123.5 })]);
+  assert.equal(await creditBalance(BASE, asking), 123.5);
+  assert.deepEqual(asking.calls, [{ url: `${BASE}/credits`, init: undefined }]);
+  // An answer that is not a number of credits is not one: no figure is made of it.
+  for (const answer of [{}, { credits: "40" }, { credits: -1 }, { credits: Number.NaN }, { costUsd: 4 }, { credits: null }]) {
+    await assert.rejects(quoteCredits(BASE, body, fakeFetch([reply(200, answer)])), /server did not return a quote/, JSON.stringify(answer));
+    await assert.rejects(creditBalance(BASE, fakeFetch([reply(200, answer)])), /server did not return a balance/, JSON.stringify(answer));
+  }
+  await assert.rejects(quoteCredits(BASE, body, fakeFetch([reply(401, { error: "請先登入 Higgsfield" })])), (err) => err.status === 401);
+
+  assert.equal(describeCredits(40, 100), "預計 40 credits／剩餘 100");
+  assert.equal(describeCredits(12.345, 100.5), "預計 12.35 credits／剩餘 100.5");
+  assert.equal(describeCredits(40, 40), "預計 40 credits／剩餘 40", "just enough is enough");
+  assert.equal(describeCredits(40, undefined), "預計 40 credits");
+  assert.equal(describeCredits(undefined, 100), "剩餘 100");
+  assert.equal(describeCredits(undefined, undefined), "");
+  assert.equal(describeCredits("40", null), "");
+  // Below the quote: said — and it is a warning, not a stop. Nothing is bought.
+  assert.equal(describeCredits(40, 12), "預計 40 credits／剩餘 12（餘額低於預計用量：仍然可以開始生成，但 Higgsfield 可能拒絕超出的片段；ViVid 不會替你加購）");
+  for (const text of [describeCredits(40, 12), describeCredits(40, 100)]) {
+    assert.equal(/\$|USD|美元|NT|元/.test(text), false, "credits are not money here");
+  }
+});
+
+test("brief 020, popup: logged in, the confirm step shows 預計 X credits／剩餘 Y beside whose bill it is — asking generates nothing; a balance below the quote warns and still starts", async (t) => {
+  const account = { authenticated: true };
+  const tools = { models: MODELS_OF_THE_ACCOUNT, quote: 40, balance: 100 };
+  const generated = [];
+  const popup = await openPopup("credits", {}, toolServer(account, tools, generated), handTimers().globals);
+  t.after(popup.close);
+  const { $ } = popup;
+  assert.deepEqual(popup.requests.map(line), ["GET /health"], "no plan: nothing to quote");
+  assert.equal($("creditsNote").textContent, "");
+
+  const text = chapterOf(2);
+  const scenes = lazyScenes(text);
+  $("mainText").value = text;
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  // The plan, then: is a login held? It is — a quote for exactly this plan, and the balance.
+  assert.deepEqual(popup.requests.slice(1), [
+    { method: "POST", path: "/split-lazy", body: { text, maxScenes: 21 } },
+    { method: "GET", path: "/auth/status", body: undefined },
+    { method: "POST", path: "/quote", body: { scenes: scenes.map(({ prompt }) => ({ prompt, durationSec: 5 })) } },
+    { method: "GET", path: "/credits", body: undefined },
+  ]);
+  assert.equal($("creditsNote").textContent, "預計 40 credits／剩餘 100");
+  assert.equal($("planHeader").textContent, "2 段・費用以 Higgsfield 帳單為準", "the note of before stays where it was");
+  assert.equal($("confirm").hidden, false);
+  // A quote submitted no job.
+  assert.deepEqual(generated, []);
+  assert.equal(popup.requests.some((request) => request.path === "/batches" || request.path === "/generate"), false);
+
+  // Another clip length, another model: back from the settings the plan is quoted again, for what it now is.
+  await $("openSettings").fire("click");
+  await popup.settle();
+  $("duration").value = "8";
+  await $("duration").fire("change");
+  $("higgsfieldModel").value = "kling-3.0";
+  await $("higgsfieldModel").fire("change");
+  tools.quote = 96;
+  tools.balance = 12.5;
+  const before = popup.requests.length;
+  await $("closeSettings").fire("click");
+  await popup.settle();
+  assert.deepEqual(popup.requests.slice(before), [
+    { method: "GET", path: "/auth/status", body: undefined },
+    { method: "POST", path: "/quote", body: { scenes: scenes.map(({ prompt }) => ({ prompt, durationSec: 8 })), account: { model: "kling-3.0" } } },
+    { method: "GET", path: "/credits", body: undefined },
+  ]);
+  // Not enough: a warning, in words — and 開始生成 is as free as it was.
+  assert.equal($("creditsNote").textContent, "預計 96 credits／剩餘 12.5（餘額低於預計用量：仍然可以開始生成，但 Higgsfield 可能拒絕超出的片段；ViVid 不會替你加購）");
+  assert.equal($("startBatch").disabled, false);
+  await $("startBatch").fire("click");
+  await popup.settle();
+  assert.equal(generated.length, 1, "the owner went ahead, and the batch went out");
+  assert.deepEqual(generated[0].account, { model: "kling-3.0" });
+  assert.equal(generated[0].scenes.length, 2);
+  // Once a batch exists there is nothing left to confirm: the line is cleared, not left to go stale.
+  assert.equal($("creditsNote").textContent, "");
+  assert.equal(popup.requests.filter((request) => request.path === "/batches").length, 1);
+  assert.equal(popup.requests.some((request) => /purchase|buy|topup|checkout/i.test(request.path)), false, "nothing is ever bought");
+  assert.deepEqual(strayRequests(popup), []);
+  assert.equal(Object.keys(popup.storage).some((key) => /credit|quote|balance/i.test(key)), false, "a figure is never stored");
+});
+
+test("brief 020, popup: a quote that cannot be had is said and stops nothing; a balance that cannot is left out; removing a scene quotes what is left", async (t) => {
+  const account = { authenticated: true };
+  const tools = { quote: "higgsfield-mcp: estimate_video_cost was refused: not available", balance: 100 };
+  const generated = [];
+  const popup = await openPopup("credits-failing", {}, toolServer(account, tools, generated), handTimers().globals);
+  t.after(popup.close);
+  const { $ } = popup;
+  $("mainText").value = chapterOf(3);
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  assert.equal($("creditsNote").textContent, "讀不到 credits 預計用量：higgsfield-mcp: estimate_video_cost was refused: not available");
+  assert.equal($("planHeader").textContent, "3 段・費用以 Higgsfield 帳單為準");
+  assert.equal($("startBatch").disabled, false, "not knowing the price is not a reason to hold the owner back");
+
+  // The balance alone failing: the quote is still shown.
+  tools.quote = 60;
+  tools.balance = "higgsfield-mcp: balance was refused";
+  const removal = $("plan").children[2].children[0].children[1];
+  assert.equal(removal.textContent, "刪除");
+  await removal.fire("click");
+  await popup.settle();
+  assert.equal($("planHeader").textContent, "2 段・費用以 Higgsfield 帳單為準");
+  assert.equal(popup.requests.filter((request) => request.path === "/quote").at(-1).body.scenes.length, 2, "quoted again, for the two that are left");
+  assert.equal($("creditsNote").textContent, "預計 60 credits");
+  assert.deepEqual(generated, []);
+  assert.equal(popup.requests.some((request) => request.path === "/batches" || request.path === "/generate"), false);
+});
+
+test("brief 020, the character image: only an image of at most 10 MB is ever sent — as the request body, to /character — and what comes back is that there is one, never an id or a URL", async () => {
+  assert.equal(MAX_CHARACTER_BYTES, 10 * 1024 * 1024);
+  assert.equal(MAX_CHARACTER_BYTES, HIGGSFIELD_MCP_MAX_IMAGE_BYTES, "the popup's limit is the adapter's");
+  const image = { name: "hero.png", type: "image/png", size: 12_345 };
+  assert.equal(characterProblem(image), "");
+  assert.equal(characterProblem({ ...image, type: "image/webp", size: MAX_CHARACTER_BYTES }), "", "exactly 10 MB is allowed");
+  for (const type of ["video/mp4", "application/pdf", "text/html", "", "image/", "image", "image/png; x=1", undefined]) {
+    assert.equal(characterProblem({ ...image, type }), "角色參考圖必須是圖片檔（image/*）", String(type));
+  }
+  assert.equal(characterProblem({ ...image, size: MAX_CHARACTER_BYTES + 1 }), "圖片太大：上限 10 MB");
+  assert.equal(characterProblem({ ...image, size: 0 }), "這個圖片檔是空的");
+  for (const nothing of [undefined, null, "hero.png"]) {
+    assert.equal(characterProblem(nothing), "請選擇一張圖片");
+  }
+
+  // Refused here: the server is not even asked.
+  for (const bad of [{ ...image, type: "video/mp4" }, { ...image, size: MAX_CHARACTER_BYTES + 1 }, { ...image, size: 0 }, undefined]) {
+    const never = fakeFetch([reply(201, { present: true })]);
+    await assert.rejects(uploadCharacter(BASE, bad, never), /角色參考圖必須是圖片檔|圖片太大|這個圖片檔是空的|請選擇一張圖片/);
+    assert.equal(never.calls.length, 0);
+  }
+  const posting = fakeFetch([reply(201, { present: true, type: "image/png", bytes: 12_345, mediaId: "media-1", url: "https://cdn.example.test/hero.png" })]);
+  // What the popup keeps of the answer: that there is one, its type and size — not an id, not a URL, even if a server sent them.
+  assert.deepEqual(await uploadCharacter(BASE, image, posting), { present: true, type: "image/png", bytes: 12_345 });
+  assert.equal(posting.calls.length, 1);
+  assert.equal(posting.calls[0].url, `${BASE}/character`);
+  assert.equal(posting.calls[0].init.method, "POST");
+  assert.equal(posting.calls[0].init.headers["Content-Type"], "image/png");
+  assert.equal(posting.calls[0].init.body, image, "the file itself is the body");
+
+  const asking = fakeFetch([reply(200, { present: false })]);
+  assert.deepEqual(await characterStatus(BASE, asking), { present: false });
+  assert.deepEqual(asking.calls, [{ url: `${BASE}/character`, init: undefined }]);
+  const removing = fakeFetch([reply(200, { ok: true, present: false })]);
+  assert.deepEqual(await removeCharacter(BASE, removing), { present: false });
+  assert.equal(removing.calls[0].init.method, "DELETE");
+
+  assert.equal(describeCharacter({ present: true, type: "image/png", bytes: 12_345 }), "已上傳（image/png，12 KB）");
+  assert.equal(describeCharacter({ present: true, type: "image/jpeg", bytes: 2_400_000 }), "已上傳（image/jpeg，2 MB）");
+  assert.equal(describeCharacter({ present: false }), "尚未上傳");
+  assert.equal(describeCharacter(undefined), "尚未上傳");
+});
+
+test("brief 020, popup: a character image is uploaded from the settings, turns its switch on, rides along as account.image — and is gone, switch and all, at 登出", async (t) => {
+  const account = { authenticated: true };
+  const tools = { models: [] };
+  const generated = [];
+  const popup = await openPopup("character", { quickSingle: "1", mainText: "a cat walks in" }, toolServer(account, tools, generated), handTimers().globals);
+  t.after(popup.close);
+  const { $ } = popup;
+  const request = { model: WAN, prompt: "a cat walks in", durationSec: 5, resolution: "480p" };
+
+  await $("openSettings").fire("click");
+  await popup.settle();
+  assert.equal($("characterStatus").textContent, "尚未上傳");
+  assert.equal($("characterFile").disabled, false);
+  assert.equal($("characterRemove").hidden, true);
+  assert.equal($("useCharacter").disabled, true, "nothing to use yet");
+
+  // Not an image, then too large: said on the spot, and nothing leaves the page.
+  const sent = () => popup.requests.filter((candidate) => candidate.path === "/character" && candidate.method !== "GET");
+  $("characterFile").files = [{ name: "clip.mp4", type: "video/mp4", size: 5000 }];
+  await $("characterFile").fire("change");
+  assert.equal($("characterStatus").textContent, "角色參考圖必須是圖片檔（image/*）");
+  $("characterFile").files = [{ name: "huge.png", type: "image/png", size: MAX_CHARACTER_BYTES + 1 }];
+  await $("characterFile").fire("change");
+  assert.equal($("characterStatus").textContent, "圖片太大：上限 10 MB");
+  assert.deepEqual(sent(), []);
+  assert.equal($("useCharacter").checked, false);
+
+  // An image: handed to the server as it is.
+  const image = { name: "hero.png", type: "image/png", size: 12_345 };
+  $("characterFile").files = [image];
+  await $("characterFile").fire("change");
+  await popup.settle();
+  assert.deepEqual(sent(), [{ method: "POST", path: "/character", body: image }]);
+  assert.equal($("characterStatus").textContent, "已上傳（image/png，12 KB）");
+  assert.equal($("characterRemove").hidden, false);
+  assert.equal($("characterFile").disabled, false);
+  assert.equal($("characterFile").value, "", "the field is free for another file");
+  assert.equal($("useCharacter").disabled, false);
+  assert.equal($("useCharacter").checked, true, "uploaded to be used");
+  assert.equal(popup.storage.useCharacter, "1");
+  // Nothing of the image is stored in the browser: the switch, and that is all.
+  assert.equal(/hero|png|media|12345/.test(JSON.stringify(popup.storage)), false);
+
+  // Generated with it: the request says so — a flag. The media id is the server's to add; no URL is sent from here.
+  await $("closeSettings").fire("click");
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  assert.deepEqual(generated[0], { provider: "higgsfield", request, account: { image: true } });
+  assert.equal(/https?:|media|imageUrl/.test(JSON.stringify(generated[0])), false);
+
+  // Switched off: the image stays on the server, and the clip goes out without it.
+  $("useCharacter").checked = false;
+  await $("useCharacter").fire("change");
+  assert.equal(Object.hasOwn(popup.storage, "useCharacter"), false);
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  assert.deepEqual(generated[1], { provider: "higgsfield", request });
+
+  // 移除 forgets it on the server; the switch cannot be turned back on.
+  $("useCharacter").checked = true;
+  await $("useCharacter").fire("change");
+  await $("openSettings").fire("click");
+  await popup.settle();
+  assert.equal($("characterStatus").textContent, "已上傳（image/png，12 KB）", "the settings asked the server again: it still holds it");
+  await $("characterRemove").fire("click");
+  await popup.settle();
+  assert.equal(sent().at(-1).method, "DELETE");
+  assert.equal($("characterStatus").textContent, "尚未上傳");
+  assert.equal($("useCharacter").checked, false);
+  assert.equal($("useCharacter").disabled, true);
+  assert.equal(Object.hasOwn(popup.storage, "useCharacter"), false);
+
+  // Uploaded again, then 登出: the server drops it with the login, and the page follows — nothing is left switched on.
+  $("characterFile").files = [image];
+  await $("characterFile").fire("change");
+  await popup.settle();
+  assert.equal($("useCharacter").checked, true);
+  await $("accountLogout").fire("click");
+  await popup.settle();
+  assert.equal($("accountStatus").textContent, "尚未登入");
+  assert.equal($("characterStatus").textContent, "尚未上傳");
+  assert.equal($("characterRemove").hidden, true);
+  assert.equal($("characterFile").disabled, true);
+  assert.equal($("useCharacter").checked, false);
+  assert.equal(Object.hasOwn(popup.storage, "useCharacter"), false);
+  assert.deepEqual(strayRequests(popup), []);
+});
+
+test("brief 020, the wiring: what the login is told goes through accountFields in both places a request is built, and the quote reads the same fields", () => {
+  assert.equal(POPUP_JS.split("...accountFields(),").length - 1, 2, "single clip and batch");
+  assert.match(POPUP_JS, /buildQuoteBody\(chapter\.scenes, \{ duration: \$\("duration"\)\.value, \.\.\.accountFields\(\) \}\)/);
+  assert.match(POPUP_JS, /return \{ accountModel: \$\(MODEL_ID\)\.value, characterImage: \$\("useCharacter"\)\.checked \};/);
+  assert.match(POPUP_JS, /\.\.\.\(built\[0\]\.account \? \{ account: built\[0\]\.account \} : \{\}\),/);
+  // The page never names a route of the account's tools itself, and never builds `account` by hand.
+  assert.equal(/\/mcp\/|\/quote|\/credits|\/character/.test(POPUP_JS), false);
+  assert.equal(/providerOptions|medias|media_id/.test(POPUP_JS + API_JS_SOURCE + APP_HTML), false, "a media id never comes to the browser");
+  // The credits line is written by refreshCredits alone, from what describeCredits says: no figure is computed in the page.
+  assert.equal(POPUP_JS.split('$("creditsNote")').length - 1, 1);
+  assert.equal(/costUsd \*|credits \*|\* credits/.test(POPUP_JS), false);
 });
 
 test("these tests never used the real fetch", () => {

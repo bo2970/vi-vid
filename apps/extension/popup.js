@@ -1,10 +1,16 @@
-// Popup wiring: DOM and chrome.* only. The rules live in api.js and grab.js.
+// The wiring of both documents: DOM and chrome.* only. The rules live in api.js and grab.js.
 //
-// One flow, two cards sharing one text: ① 抓出文本 → ② 製作影片. One provider, Higgsfield: the
-// account, the API credential and the two knobs of a clip live in the settings view, which is
-// this same document with the main view hidden — so nothing typed or running is lost by opening it.
-// A generation uses the account login when the server holds one, and the credential otherwise.
+// app.html — the full page, a tab of its own. One flow, two cards sharing one text: ① 抓出文本 →
+// ② 製作影片. One provider, Higgsfield: the account, its model and character reference image, the
+// API credential and the two knobs of a clip live in the settings view, which is this same
+// document with the main view hidden — so nothing typed or running is lost by opening it
+// (`app.html#settings` opens on it). A generation uses the account login when the server holds
+// one, and the credential otherwise. A tab stays open, so a long generation is followed to its end.
+//
+// popup.html — the launcher: whether the server answers, whether it holds a login, and two
+// buttons that open the full page. It generates nothing and holds nothing that runs.
 import {
+  ACCOUNT_MODEL_AUTO,
   AUTH_POLL_MS,
   AUTH_WAIT_MS,
   DEFAULT_SERVER_URL,
@@ -14,15 +20,22 @@ import {
   MAX_POLL_ERRORS,
   PERSISTED,
   RETIRED_KEYS,
+  accountModels,
   authStatus,
   batchVideoUrl,
   buildBodyFor,
   buildLazySplitBody,
+  buildQuoteBody,
+  characterProblem,
+  characterStatus,
   clipText,
   composePrompt,
   costNote,
   createBatch,
+  creditBalance,
   describeAccount,
+  describeCharacter,
+  describeCredits,
   generate,
   generationAuth,
   getBatch,
@@ -32,12 +45,16 @@ import {
   loginRedirectProblem,
   logout,
   maskKey,
+  modelOptions,
   pollUntilDone,
+  quoteCredits,
   regenerateScene,
   remoteHost,
+  removeCharacter,
   splitLazy,
   startLogin,
   stitchBatch,
+  uploadCharacter,
   usableSettings,
   videoUrl,
 } from "./api.js";
@@ -65,6 +82,16 @@ const SINGLE_KEY = "singleJob";
 
 /** The one field that holds a secret: shown masked, with a button that removes it. */
 const KEY_ID = "higgsfieldKey";
+/** The model a generation by login asks for: `auto`, or one of the account's own list. */
+const MODEL_ID = "higgsfieldModel";
+/**
+ * The tab the launcher was last opened on — the page being read. Kept in `chrome.storage.local`
+ * as a tab id and nothing else: the full page is a tab of its own, so "the active tab" is no
+ * longer the page to grab from.
+ */
+const SOURCE_TAB_KEY = "sourceTab";
+/** Which document this is: popup.html says `data-page="launcher"`; app.html, the full page, says nothing. */
+const LAUNCHER = document.body?.dataset?.page === "launcher";
 
 const $ = (id) => document.getElementById(id);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -137,7 +164,9 @@ async function restore() {
   }
   for (const [key, value] of Object.entries(usableSettings(saved))) {
     const input = $(key);
-    if (input.type === "checkbox") {
+    if (key === MODEL_ID) {
+      showModels([], value); // the list is the account's and comes later: what was chosen is an option until then
+    } else if (input.type === "checkbox") {
       input.checked = value === "1";
     } else {
       input.value = value;
@@ -172,6 +201,7 @@ function showMain() {
   $("settingsView").hidden = true;
   $("mainView").hidden = false;
   refreshMain();
+  refreshCredits(); // the model, the clip length or the login may have changed
   if (serverUrl() !== checkedUrl) {
     checkHealth();
   }
@@ -201,6 +231,11 @@ async function credentialNow() {
     showSettings(account === undefined ? KEY_ID : "accountLogin", message(err));
     return undefined;
   }
+}
+
+/** The one place a tab is opened: the login page the server named, or a page of this extension. */
+async function openTab(url) {
+  await chrome.tabs.create({ url });
 }
 
 /** The stored credential shows as 「已儲存 ••••末四碼」 with a button that removes it. */
@@ -236,8 +271,7 @@ async function refreshAccount() {
   } catch (err) {
     if (look === accountLook) {
       accountWaitUntil = 0;
-      // A server from before the login existed has no such route: say that, not "HTTP 404".
-      show(out, err?.status === 404 ? "這個 server 還不支援帳號登入（請更新 server）" : `讀不到登入狀態：${message(err)}`, true);
+      show(out, accountProblem(err), true); // not "HTTP 404"
       $("accountLogin").hidden = false;
       $("accountLogout").hidden = true;
     }
@@ -252,9 +286,125 @@ async function refreshAccount() {
   $("accountLogout").hidden = !status.authenticated;
   if (status.authenticated) {
     accountWaitUntil = 0;
-  } else if (waiting) {
-    accountTimer = setTimeout(refreshAccount, AUTH_POLL_MS);
+    await refreshTools(look);
+  } else {
+    forgetTools();
+    if (waiting) {
+      accountTimer = setTimeout(refreshAccount, AUTH_POLL_MS);
+    }
   }
+}
+
+// ---- The tools of the login: its models, its character reference image -----------------------------
+
+/** Fill the model dropdown: `auto`, then `models`; `chosen` stays chosen, listed or not. */
+function showModels(models, chosen = $(MODEL_ID).value || ACCOUNT_MODEL_AUTO) {
+  const select = $(MODEL_ID);
+  const options = modelOptions(models, chosen).map(({ value, label }) => {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = label;
+    return option;
+  });
+  select.replaceChildren(...options);
+  select.value = chosen;
+}
+
+/** What the server holds of a character reference image, on screen; without one the switch is off and cannot be turned on. */
+function showCharacter(status) {
+  const present = status?.present === true;
+  show($("characterStatus"), describeCharacter(status));
+  $("characterRemove").hidden = !present;
+  const use = $("useCharacter");
+  use.disabled = !present;
+  if (!present && use.checked) {
+    use.checked = false;
+    saveField("useCharacter");
+  }
+}
+
+/** Logged in (`look` is the account look that found it so): load the account's models, and what it holds of a character image. */
+async function refreshTools(look) {
+  const base = serverUrl();
+  const note = $(`${MODEL_ID}Note`);
+  $("characterFile").disabled = false;
+  try {
+    const models = await accountModels(base);
+    if (look !== accountLook) {
+      return;
+    }
+    const chosen = $(MODEL_ID).value || ACCOUNT_MODEL_AUTO;
+    showModels(models);
+    const listed = chosen === ACCOUNT_MODEL_AUTO || models.some((model) => model.id === chosen);
+    show(note, listed ? `已載入 ${models.length} 個影片模型。` : `已載入 ${models.length} 個影片模型；目前選的 ${chosen} 不在清單裡，生成時會被拒絕：請重新選擇。`, !listed);
+  } catch (err) {
+    if (look !== accountLook) {
+      return;
+    }
+    show(note, err?.status === 404 ? "這個 server 還不支援選擇模型（請更新 server）" : `讀不到模型清單：${message(err)}`, true);
+  }
+  try {
+    const status = await characterStatus(base);
+    if (look === accountLook) {
+      showCharacter(status);
+    }
+  } catch (err) {
+    if (look === accountLook) {
+      show($("characterStatus"), err?.status === 404 ? "這個 server 還不支援角色參考圖（請更新 server）" : `讀不到角色參考圖的狀態：${message(err)}`, true);
+    }
+  }
+}
+
+/** Not logged in: the server holds no model list and no character image for anyone. */
+function forgetTools() {
+  show($(`${MODEL_ID}Note`), "登入後，開啟設定時會載入這個帳號可以用的影片模型。");
+  $("characterFile").disabled = true;
+  showCharacter({ present: false });
+}
+
+/** A file was picked: check it here, hand it to the server, and turn the switch on when Higgsfield has it. */
+async function uploadCharacterFile() {
+  const input = $("characterFile");
+  const out = $("characterStatus");
+  const file = input.files?.[0];
+  if (!file) {
+    return;
+  }
+  const problem = characterProblem(file);
+  if (problem !== "") {
+    input.value = "";
+    show(out, problem, true);
+    return;
+  }
+  input.disabled = true;
+  show(out, "上傳中…");
+  try {
+    showCharacter(await uploadCharacter(serverUrl(), file));
+    $("useCharacter").checked = true;
+    saveField("useCharacter");
+  } catch (err) {
+    show(out, `上傳失敗：${message(err)}`, true);
+  } finally {
+    input.disabled = false;
+    input.value = "";
+  }
+}
+
+async function removeCharacterFile() {
+  const button = $("characterRemove");
+  button.disabled = true;
+  try {
+    showCharacter(await removeCharacter(serverUrl()));
+  } catch (err) {
+    show($("characterStatus"), `移除失敗：${message(err)}`, true);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+/** What only a generation by login is told: the model chosen, and whether the character image goes along. */
+function accountFields() {
+  return { accountModel: $(MODEL_ID).value, characterImage: $("useCharacter").checked };
 }
 
 /** 用 Higgsfield 登入: ask the server for the authorization page and open it in a new tab; the server finishes the login. */
@@ -272,7 +422,7 @@ async function loginAccount() {
       show(out, problem, true);
       return;
     }
-    await chrome.tabs.create({ url });
+    await openTab(url);
     accountWaitUntil = Date.now() + AUTH_WAIT_MS;
     show(out, "等待登入完成…（請在新分頁完成 Higgsfield 的授權）");
     accountTimer = setTimeout(refreshAccount, AUTH_POLL_MS);
@@ -318,6 +468,22 @@ function updateServerNote() {
   $("serverHost").textContent = host === "" ? "" : `Server：${host} — 文字、prompt 和你的 Higgsfield 憑證會送到這台主機`;
 }
 
+/** Ask the server at `base` whether it is there: `""` when it is a ViVid server, else what is wrong. */
+async function healthProblem(base) {
+  try {
+    const info = await health(base);
+    return info.ok === true ? "" : "server 有回應，但不是 ViVid server";
+  } catch (err) {
+    // Not this machine: Chrome may be what is in the way, and only a click can ask it.
+    return `連線失敗：${message(err)}${hostPattern(base) === "" ? "" : "（區網主機：請在設定按「檢查連線」，並允許 ViVid 存取這台主機）"}`;
+  }
+}
+
+/** What to say when the account cannot be asked about: a server from before the login existed has no such route. */
+function accountProblem(err) {
+  return err?.status === 404 ? "這個 server 還不支援帳號登入（請更新 server）" : `讀不到登入狀態：${message(err)}`;
+}
+
 /** The server URL the last health check was for. */
 let checkedUrl;
 
@@ -329,22 +495,8 @@ async function checkHealth() {
   checkedUrl = base;
   button.disabled = true;
   show(out, "檢查中…");
-  let ok = "";
-  let problem = "";
-  try {
-    const info = await health(base);
-    if (info.ok === true) {
-      ok = "連線正常";
-    } else {
-      problem = "server 有回應，但不是 ViVid server";
-    }
-  } catch (err) {
-    problem = `連線失敗：${message(err)}`;
-    if (hostPattern(base) !== "") {
-      // Not this machine: Chrome may be what is in the way, and only a click can ask it.
-      problem += "（區網主機：請在設定按「檢查連線」，並允許 ViVid 存取這台主機）";
-    }
-  }
+  const problem = await healthProblem(base);
+  const ok = "連線正常";
   if (checkedUrl !== base) {
     return; // a newer check, for another URL, is under way
   }
@@ -373,13 +525,30 @@ async function allowServerHost() {
 
 // ---- ① 抓出文本 ------------------------------------------------------------------------------
 
-/** Run `grabPageText(limit)` in the active tab. Resolves to the text; throws when there is none. */
+const NO_SOURCE_TAB = "找不到要抓取的頁面：請切到那個頁面，按一下工具列的 ViVid 圖示，再回到這裡抓取";
+
+/**
+ * Run `grabPageText(limit)` in the page being read. Resolves to the text; throws when there is none.
+ * This page is a tab of its own, so the page to grab from is the one the launcher was last opened
+ * on (`SOURCE_TAB_KEY`): opening it there is what lets Chrome hand that tab to the extension, until
+ * the tab moves on to another page or is closed.
+ */
 async function grabFromTab(limit) {
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab || tab.id === undefined) {
-    throw new Error("找不到目前的分頁");
+  let tabId;
+  try {
+    ({ [SOURCE_TAB_KEY]: tabId } = await chrome.storage.local.get([SOURCE_TAB_KEY]));
+  } catch {
+    tabId = undefined;
   }
-  const results = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: grabPageText, args: [limit] });
+  if (typeof tabId !== "number") {
+    throw new Error(NO_SOURCE_TAB);
+  }
+  let results;
+  try {
+    results = await chrome.scripting.executeScript({ target: { tabId }, func: grabPageText, args: [limit] });
+  } catch (err) {
+    throw new Error(`${NO_SOURCE_TAB}（${message(err)}）`);
+  }
   const grabbed = results?.[0]?.result;
   if (typeof grabbed !== "string" || grabbed === "") {
     throw new Error("這個頁面沒有抓到文字");
@@ -495,6 +664,7 @@ async function startSingle() {
     prompt: composePrompt(clipText($("mainText").value.trim(), SINGLE_CHARS), $("notes").value),
     duration: $("duration").value,
     resolution: $("resolution").value,
+    ...accountFields(),
   });
   const base = serverUrl();
   $("result").replaceChildren();
@@ -648,6 +818,54 @@ function updatePlanHeader() {
   $("planHeader").textContent = chapter.planned ? `${chapter.scenes.length} 段・${HIGGSFIELD_COST_NOTE}` : "";
 }
 
+/** Bumped by every look at the credits, so an answer that comes back late does not overwrite a newer one. */
+let creditsLook = 0;
+
+/**
+ * 「預計 X credits／剩餘 Y」 under the header, for a plan that waits to be started and will be
+ * generated by login: the server is asked whether it holds one, then for a quote and for the
+ * balance — in Higgsfield's credits, as it reports them. Asking generates nothing. By
+ * credential there is nothing to ask (the API reports no price) and the line stays empty. A
+ * balance below the quote is said, and stops nothing.
+ */
+async function refreshCredits() {
+  const look = (creditsLook += 1);
+  const out = $("creditsNote");
+  if (!chapter.planned || chapter.scenes.length === 0 || chapter.batchId !== "") {
+    show(out, "");
+    return;
+  }
+  const base = serverUrl();
+  let account;
+  try {
+    account = await authStatus(base);
+  } catch {
+    account = undefined; // a server that cannot be asked holds no login to quote for
+  }
+  if (look !== creditsLook) {
+    return;
+  }
+  if (account?.authenticated !== true) {
+    show(out, "");
+    return;
+  }
+  show(out, "讀取 credits…");
+  let line;
+  let failed = false;
+  try {
+    syncPrompts();
+    const body = buildQuoteBody(chapter.scenes, { duration: $("duration").value, ...accountFields() });
+    const [quote, balance] = await Promise.all([quoteCredits(base, body), creditBalance(base).catch(() => undefined)]);
+    line = describeCredits(quote.credits, balance);
+  } catch (err) {
+    failed = true;
+    line = `讀不到 credits 預計用量：${message(err)}`;
+  }
+  if (look === creditsLook) {
+    show(out, line, failed);
+  }
+}
+
 /**
  * Refresh what changes without touching the textareas: each scene's status line and button,
  * the header, and the section's buttons.
@@ -727,6 +945,7 @@ function renderPlan() {
   });
   $("plan").replaceChildren(...rows);
   updateChapter();
+  refreshCredits();
 }
 
 function removeScene(scene) {
@@ -827,6 +1046,7 @@ async function startBatch() {
       prompt: scene.prompt,
       duration: $("duration").value,
       resolution: $("resolution").value,
+      ...accountFields(),
     }),
   );
   const base = serverUrl();
@@ -837,6 +1057,8 @@ async function startBatch() {
     // A batch by login has no credential in it: the field is not there at all.
     ...(auth.login ? {} : { apiKey: built[0].apiKey }),
     model: built[0].request.model,
+    // What only the login is told — its model, the character image — and only when it is not the default.
+    ...(built[0].account ? { account: built[0].account } : {}),
     scenes: built.map(({ request }) => ({
       prompt: request.prompt,
       durationSec: request.durationSec,
@@ -1034,52 +1256,95 @@ function refreshMain() {
   updateChapter();
 }
 
-for (const key of PERSISTED) {
-  const input = $(key);
-  // A long text is not written to storage on every keystroke.
-  const save = input.tagName === "TEXTAREA" ? () => saveSoon(key, () => saveField(key)) : () => saveField(key);
-  input.addEventListener("input", save);
-  input.addEventListener("change", save);
-}
-// Closing the popup must not lose the last few keystrokes.
-window.addEventListener("pagehide", () => {
-  for (const name of [...pendingSaves.keys()]) {
-    flushSave(name);
+/** app.html: wire the two cards and the settings, bring back what was saved, pick up what was running. */
+async function startApp() {
+  for (const key of PERSISTED) {
+    const input = $(key);
+    // A long text is not written to storage on every keystroke.
+    const save = input.tagName === "TEXTAREA" ? () => saveSoon(key, () => saveField(key)) : () => saveField(key);
+    input.addEventListener("input", save);
+    input.addEventListener("change", save);
   }
-});
+  // Closing the page must not lose the last few keystrokes.
+  window.addEventListener("pagehide", () => {
+    for (const name of [...pendingSaves.keys()]) {
+      flushSave(name);
+    }
+  });
 
-$("openSettings").addEventListener("click", () => ($("settingsView").hidden ? showSettings() : showMain()));
-$("closeSettings").addEventListener("click", showMain);
-$("serverDownSettings").addEventListener("click", () => showSettings("serverUrl"));
-$("checkHealth").addEventListener("click", async () => {
-  await allowServerHost(); // asked first, inside the click; the check then says what came of it
-  await checkHealth();
-});
-$("serverUrl").addEventListener("input", updateServerNote);
-$("serverUrl").addEventListener("change", checkHealth);
-$("serverUrl").addEventListener("change", refreshAccount);
-$("accountLogin").addEventListener("click", loginAccount);
-$("accountLogout").addEventListener("click", logoutAccount);
-$(KEY_ID).addEventListener("input", updateKeys);
-$(`${KEY_ID}Clear`).addEventListener("click", clearKey);
+  $("openSettings").addEventListener("click", () => ($("settingsView").hidden ? showSettings() : showMain()));
+  $("closeSettings").addEventListener("click", showMain);
+  $("serverDownSettings").addEventListener("click", () => showSettings("serverUrl"));
+  $("checkHealth").addEventListener("click", async () => {
+    await allowServerHost(); // asked first, inside the click; the check then says what came of it
+    await checkHealth();
+  });
+  $("serverUrl").addEventListener("input", updateServerNote);
+  $("serverUrl").addEventListener("change", checkHealth);
+  $("serverUrl").addEventListener("change", refreshAccount);
+  $("accountLogin").addEventListener("click", loginAccount);
+  $("accountLogout").addEventListener("click", logoutAccount);
+  $("characterFile").addEventListener("change", uploadCharacterFile);
+  $("characterRemove").addEventListener("click", removeCharacterFile);
+  $(KEY_ID).addEventListener("input", updateKeys);
+  $(`${KEY_ID}Clear`).addEventListener("click", clearKey);
 
-$("mainText").addEventListener("input", textChanged);
-$("grabFull").addEventListener("click", () => grab($("grabFull"), FULL_GRAB_CHARS));
-$("grab").addEventListener("click", () => grab($("grab"), SINGLE_CHARS));
+  $("mainText").addEventListener("input", textChanged);
+  $("grabFull").addEventListener("click", () => grab($("grabFull"), FULL_GRAB_CHARS));
+  $("grab").addEventListener("click", () => grab($("grab"), SINGLE_CHARS));
 
-$("quickSingle").addEventListener("change", updateMode);
-$("makeVideo").addEventListener("click", () => (isSingle() ? singleOp(startSingle) : chapterOp(makePlan)));
-$("startBatch").addEventListener("click", () => batchOp(startBatch));
+  $("quickSingle").addEventListener("change", updateMode);
+  $("makeVideo").addEventListener("click", () => (isSingle() ? singleOp(startSingle) : chapterOp(makePlan)));
+  $("startBatch").addEventListener("click", () => batchOp(startBatch));
 
-const saved = await restore();
-// What a removed feature left in storage goes with it: the settings of the providers and the
-// LLM the popup no longer offers, their keys included.
-chrome.storage.local.remove(RETIRED_KEYS).catch(() => {});
-restoreChapter(saved[CHAPTER_KEY]);
-renderPlan();
-refreshMain();
-checkHealth();
-resumeSingle(saved[SINGLE_KEY]);
-if (chapter.batchId !== "") {
-  batchOp(resumeBatch);
+  const saved = await restore();
+  // What a removed feature left in storage goes with it: the settings of the providers and the
+  // LLM the popup no longer offers, their keys included.
+  chrome.storage.local.remove(RETIRED_KEYS).catch(() => {});
+  restoreChapter(saved[CHAPTER_KEY]);
+  renderPlan();
+  refreshMain();
+  checkHealth();
+  resumeSingle(saved[SINGLE_KEY]);
+  if (chapter.batchId !== "") {
+    batchOp(resumeBatch);
+  }
+  // `app.html#settings` — the launcher's ⚙, and Chrome's own options entry — opens on the settings.
+  if (globalThis.location?.hash === "#settings") {
+    showSettings();
+  }
 }
+
+/**
+ * popup.html: the launcher. It says whether the server answers and whether it holds a login,
+ * and opens the full page — on the two cards, or (⚙) on the settings. It also notes which tab
+ * it was opened on: that is the page the full page grabs text from.
+ */
+async function startLauncher() {
+  $("openApp").addEventListener("click", () => openTab(chrome.runtime.getURL("app.html")));
+  $("openSettings").addEventListener("click", () => openTab(chrome.runtime.getURL("app.html#settings")));
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (typeof tab?.id === "number") {
+      storeSet(SOURCE_TAB_KEY, tab.id);
+    }
+  } catch {
+    // No tab to note: the full page says what to do when it is asked to grab.
+  }
+  let base = DEFAULT_SERVER_URL;
+  try {
+    const saved = await chrome.storage.local.get(["serverUrl"]);
+    base = usableSettings(saved).serverUrl?.trim() || DEFAULT_SERVER_URL;
+  } catch {
+    // Nothing saved yet, or storage is unavailable: the default server.
+  }
+  const problem = await healthProblem(base);
+  show($("launcherHealth"), problem === "" ? "連線正常" : `連不上 server（${base}）— ${problem}`, problem !== "");
+  try {
+    show($("launcherAccount"), `Higgsfield 帳號：${describeAccount(await authStatus(base))}`);
+  } catch (err) {
+    show($("launcherAccount"), accountProblem(err), true);
+  }
+}
+
+await (LAUNCHER ? startLauncher() : startApp());
