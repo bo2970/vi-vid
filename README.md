@@ -34,6 +34,11 @@ The Higgsfield adapter (`HiggsfieldProvider`, id `higgsfield`) drives one endpoi
 Higgsfield API: Wan 3.0 text-to-video (`alibaba/wan-3.0/text-to-video`). The key is one string,
 `KEY_ID:KEY_SECRET`; it reports no cost. See "Higgsfield API (Wan 3.0, BYOK)" below.
 
+The Higgsfield MCP adapter (`HiggsfieldMcpProvider`, id `higgsfield-mcp`) generates with a
+**logged-in Higgsfield account** instead of an API key: it calls two tools of Higgsfield's MCP
+server, `generate_video` and `jobs_wait`, with the account's bearer token. No key, no cost
+reported (the tool quotes credits, not USD). See "Generating with the login" below.
+
 **In the product UI there is one provider: Higgsfield** (brief 018, 2026-12-29). The popup has
 no provider choice, no model field and no key field for any other vendor. The fal, Pika and
 ComfyUI adapters, the server routes that go with them (`provider: "fal" | "pika" | "comfy"` on
@@ -56,6 +61,13 @@ The local generation API. Zero dependencies; TypeScript runs directly on Node.
   wrong with it. `request.model` is `alibaba/wan-3.0/text-to-video`, `durationSec` 2–30,
   `resolution` `480p` / `720p` / `1080p`. A job never has a `costUsd`. See "Higgsfield API"
   below.
+- `provider: "higgsfield"` **without an `apiKey`** (brief 019): generated with the Higgsfield
+  account logged in on this server, when there is one — through Higgsfield's MCP server, with
+  no key anywhere. The job answers `provider: "higgsfield-mcp"`; `request.model` and
+  `resolution` are not used (Higgsfield picks the model: `auto`). Only for a caller on this
+  machine; an `apiKey` that is sent always wins. Without a login it is the `400` it always
+  was (`apiKey must be a non-empty string`). `higgsfield-mcp` is not a provider a request can
+  name, and `/health` does not list it. See "Generating with the login" below.
 - `provider: "comfy"` is local generation: `apiKey` is not needed (one that is sent is neither
   used nor kept), `request.model` is `wan2.2-ti2v-5b`, and jobs run one at a time — a job
   that has to wait is `queued`. Too little free memory is a `failed` job that says so; a
@@ -96,7 +108,8 @@ The full-chapter pipeline — split the text into scenes, generate one clip per 
   submit fails is `failed` and the rest carry on. `model` defaults to the provider's first
   model (pika: `pika/pika-h3-flex/text-to-video`, fal: `fal-ai/kling-video/v3/pro/text-to-video`,
   comfy: `wan2.2-ti2v-5b`, higgsfield: `alibaba/wan-3.0/text-to-video`). With `comfy` the scenes are generated strictly one after another,
-  in order, and `apiKey` is left out.
+  in order, and `apiKey` is left out. With `higgsfield` and no `apiKey`, the batch is generated
+  with the logged-in account (as `/generate` above) — and so is every scene regenerated in it later.
 - `GET /batches/{id}` → `{id, status, scenes: [{id, status, videoUrl?, error?, costUsd?}], stitched}`.
   Polls the unfinished scenes; `status` is `running`, `done`, or `failed` (no scene succeeded).
   A scene id is also a job id: `GET /jobs/{sceneId}/video` serves that scene's clip.
@@ -123,7 +136,8 @@ empty, and the request then carries no `Authorization` header at all. Any other 
 requires `apiKey` (sent as `Authorization: Bearer <apiKey>`) — `400` without it. "This
 machine" goes by the host as written: an Ollama elsewhere on the LAN is not it.
 
-Higgsfield account login (brief 017 — see "Higgsfield account login" below). These five answer
+Higgsfield account login (brief 017 — see "Higgsfield account login" below; since brief 019 the
+login also generates, see the `higgsfield` bullet above). These five answer
 this machine only (a loopback caller that names the server by a loopback host — anything else
 gets `403`), on top of the `Origin` rule above. All but the callback also refuse a request a
 browser marks `Sec-Fetch-Site: cross-site` that names no `Origin` — an image tag or a link on
@@ -198,7 +212,13 @@ that share one text, with everything else behind the gear:
 **Higgsfield only (brief 018).** The popup has one path. There is no provider select, no model
 field, no pika/fal key, no local-model or text-LLM setting and no "全本機模式" button; every
 `/generate` and `/batches` request it sends names `provider: "higgsfield"` and
-`alibaba/wan-3.0/text-to-video`, and it never asks `/split` or `/models`. The other providers
+`alibaba/wan-3.0/text-to-video`, and it never asks `/split` or `/models`.
+**Logged in, no key needed (brief 019):** right before each generation the popup asks the
+server whether it holds a Higgsfield login (`GET /auth/status`). If it does, the request goes
+out with no `apiKey` field at all and the server generates with the account — a credential
+that is still saved is not sent (to use it, log out). If it does not, the saved credential is
+sent as before. With neither, nothing is sent: the settings open on
+`請先登入 Higgsfield，或輸入 API key（keyId:secret）`. The other providers
 are still in the code (see "Providers") but cannot be reached from the popup. An install that
 was left on another provider, on local generation or on the LLM split opens like a fresh one:
 those saved settings are not read, and the popup deletes them from `chrome.storage.local` the
@@ -219,10 +239,10 @@ Setting it up:
      view only shows a red bar when it fails);
    - **Higgsfield 帳號** — the status (`尚未登入` / `已登入`), **用 Higgsfield 登入** and **登出**.
      Logging in opens Higgsfield's authorization page in a new tab; the login is held by the
-     server, not by the browser. Not used for generating yet — see "Higgsfield account login"
-     below;
-   - **Higgsfield API 憑證（keyId:secret）** — the fallback, and until the login can generate
-     the way clips are made: the key id and the key secret joined by a colon, in one field,
+     server, not by the browser. While it is held, "製作影片" generates with it and no
+     credential is needed — see "Generating with the login" below;
+   - **Higgsfield API 憑證（keyId:secret，沒有登入時使用）** — the fallback: used only when
+     the server holds no login. The key id and the key secret joined by a colon, in one field,
      kept under its own storage key (`higgsfieldKey`). A stored credential shows as
      `已儲存 ••••` plus its last four characters, with "清除". It is the only key the popup has;
    - a note on how scenes are cut and what happens to 18+ text (it goes to Higgsfield as
@@ -396,11 +416,10 @@ the notes at the top of those sections).
 
 ## Higgsfield account login (OAuth, brief 017)
 
-Log in with a Higgsfield account instead of pasting an API credential. This first step is the
-login itself and a look at what the account can do: **generation does not use it yet** — that
-is brief 019 (brief 018 became the Higgsfield-only popup), and it needs the real tool list
-this step makes readable. Until then the API credential (`keyId:secret`, above) is how clips
-are made — which is why the popup keeps that field right under the account block.
+Log in with a Higgsfield account instead of pasting an API credential. This section is the
+login itself and a look at what the account can do; since brief 019 the login is also what
+generates — see "Generating with the login" right below. The API credential (`keyId:secret`,
+above) stays as the fallback, which is why the popup keeps that field under the account block.
 
 > **Not run against the real service.** No login was made while building this: the OAuth flow
 > and the MCP client are tested against stand-ins on loopback only. The first real login is
@@ -447,7 +466,9 @@ the URL answers 404 until `docs/` has an empty `.nojekyll` file (or a `_config.y
 - A token inside its last minute is refreshed (with the refresh token) before it is used. A
   refresh Higgsfield refuses ends the login; one that merely could not be sent does not.
 - The account routes answer this machine only. A server opened to a LAN (`HOST=0.0.0.0`) still
-  serves generation to the LAN, but not `/auth/*`, `/oauth/callback` or `/mcp/tools`.
+  serves generation by API key to the LAN, but not `/auth/*`, `/oauth/callback` or
+  `/mcp/tools` — and not generation by login: a keyless `higgsfield` request from another
+  machine is refused like any request without a key.
   On this machine they are as open as the rest of the server: **any** browser extension and
   any page served from `127.0.0.1` / `localhost` may call them — not only ViVid's popup.
 - The endpoints are not hard-coded: when a login starts, the server reads
@@ -468,7 +489,8 @@ the URL answers 404 until `docs/` has an empty `.nojekyll` file (or a `_config.y
   endpoint refused (its `error` and `error_description` are shown).
 - `/mcp/tools` answers `401` with `the MCP server did not accept the login … (HTTP 401: Bearer
   error=…, scope=…)` → the login works but the token is not what the MCP server wants; the
-  challenge names the scope or audience it expected. That line is what brief 019 needs.
+  challenge names the scope or audience it expected. Generation by login fails the same way,
+  with the same challenge in its error.
 
 For developers: `apps/server/src/oauth.ts` (`createOAuthClient` — discovery, PKCE, state,
 exchange, refresh, revocation, redaction) and `apps/server/src/mcp.ts` (`listMcpTools` —
@@ -476,6 +498,84 @@ exchange, refresh, revocation, redaction) and `apps/server/src/mcp.ts` (`listMcp
 JSON answer or an event stream, the session id and protocol revision echoed, the session ended
 afterwards). `createServer({ oauth, mcp })` points both at other endpoints — the tests use
 that, and nothing else does.
+
+## Generating with the login (MCP, brief 019)
+
+**Logged in → 製作影片 → the clips are made with your Higgsfield account. No API key.**
+
+> **Not run against the real service.** The adapter is built from the tool list the owner's
+> logged-in server returned on 2026-12-29 (`GET /mcp/tools`: 308 tools) and tested against a
+> stand-in MCP server on loopback only: no `tools/call` was ever sent to Higgsfield, no credit
+> was spent. The first real clip is the first real test — the brief 019 run report lists what
+> is unverified (what `generate_video` really answers, how long a `result_url` lasts, what a
+> clip costs in credits).
+
+**Using it**
+
+1. Log in (the section above). The gear shows `已登入`.
+2. Leave **Higgsfield API 憑證** empty — or not: while the server holds a login, a saved
+   credential is neither needed nor sent.
+3. "製作影片" (整章 or 快速單支), as ever. Nothing asks for a key.
+
+**What happens**
+
+- Right before each generation the popup asks `GET /auth/status`. Logged in → the request has
+  no `apiKey`. The server then sends each clip to Higgsfield's MCP server
+  (`https://mcp.higgsfield.ai/mcp`) as one `tools/call`:
+
+      generate_video  { "params": { "model": "auto", "prompt": "…", "duration": 5, "aspect_ratio": "16:9" } }
+
+  The job is `results[0].id`. Progress is `jobs_wait` for that one job with
+  `timeout_seconds: 0` (it reports and returns; the `wait_args` the tool hands out are used
+  when it gives them). `completed` → the clip at `result_url`; `failed`, `nsfw`,
+  `ip_detected` and `canceled` → a failed scene with its reason; the queue and pipeline
+  states (`pending`, `waiting`, `queued`; `dna`, `script`, `visuals`, `vision`, `flow`,
+  `ip_detect`) → `queued` / `running`.
+- **The model is Higgsfield's choice** (`auto`): the Wan 3.0 model the popup names is the
+  API's, and is not passed on. **解析度 does not apply** — the tool has no such field. 每段秒數
+  is sent as a whole number of seconds. The 2–30 s limit the popup enforces is Wan 3.0's; what
+  `auto` accepts is Higgsfield's to say, and a duration it refuses comes back as that scene's error.
+- **Cost**: the tool answers in Higgsfield credits, not USD. ViVid shows no figure —
+  `費用以 Higgsfield 帳單為準`, as with the API key.
+- **Which one is used**: an `apiKey` in the request → the API (`provider: "higgsfield"` in the
+  answer). No `apiKey` and a login → the account (`provider: "higgsfield-mcp"`). The popup
+  never sends a key while the server says it is logged in, so a key saved long ago cannot
+  quietly take a generation over; logging out is how you switch to it.
+- **The token** goes to the MCP endpoint only, as `Authorization: Bearer …`, read from the
+  login just before each call (so a refreshed token is used at once). It is not sent to the
+  CDN the clip is downloaded from, not followed through a redirect, not kept with the job, not
+  logged, and cut out of any error text. The clip is fetched over `https:` only, redirects
+  included (three at most) — the same rule as the API-key adapter.
+- **This machine only.** Like the account routes, generation by login is for a caller on the
+  machine the server runs on (`127.0.0.1` / `localhost`): a server opened to a LAN does not
+  lend the account to the LAN. From another machine, use the API credential.
+
+**When it fails**
+
+- The settings open on `請先登入 Higgsfield，或輸入 API key（keyId:secret）` → the server holds
+  no login (never logged in, logged out, or restarted — the login lives in its memory) and
+  no credential is saved. Log in, or paste one.
+- `錯誤：請先登入 Higgsfield，或輸入 API key（keyId:secret）` under a batch that was already
+  generating → the login ended while it ran. Log in again and reopen the popup: the batch is
+  still on the server and carries on from where it was. (A server restart loses the batch too.)
+- `higgsfield-mcp: the MCP server did not accept the login … (HTTP 401: …)` → the token is not
+  what the MCP server wants; the text after `HTTP 401:` is its own explanation. Log out and
+  in again; if it persists, that line is what to report.
+- `higgsfield-mcp: tools/call generate_video got no answer (…) — it may or may not have been
+  accepted …` → the request left and no answer came back (on a machine with a per-process
+  firewall: a prompt for `node` is waiting). The call is **not** repeated, because the tool
+  has no idempotency key and a second call would be a second, separately billed generation.
+  Check the Higgsfield account before generating that scene again.
+- A scene fails with Higgsfield's own words (not enough credits, a prompt it does not take) →
+  `generate_video` refused it; nothing was started for that scene.
+- A scene you delete or regenerate while it is running is **not** cancelled at Higgsfield.
+
+For developers: `packages/providers/src/higgsfield-mcp.ts` — `HiggsfieldMcpProvider({ url,
+accessToken })`, both required (no default endpoint, no environment fallback); `accessToken`
+may be a function, asked before every call. One MCP session per token, reused; a session the
+server has forgotten (`404`) is opened again once. The server builds one instance when the
+built-in `higgsfield` adapter is on and hands it `oauth.accessToken()`; `createServer({ mcp:
+{ url } })` points it elsewhere — the tests use that, and nothing else does.
 
 ## Zero keys: everything on one DGX Spark
 

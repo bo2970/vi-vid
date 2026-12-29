@@ -3,6 +3,69 @@
 Product and design calls for ViVid, newest first. The owner makes these calls; agents record
 them here so briefs can cite them.
 
+## 2026-12-30 — Logged in means no API key: generation goes through the account's MCP session
+
+The owner's problem (brief 019), verbatim: 「我登入了為什麼強制輸入 API token」. Brief 017 built
+the login and brief 018 the Higgsfield-only popup, but clips were still made with
+`keyId:secret`. Decided by the owner and frozen in the brief:
+
+- **A second Higgsfield adapter, `higgsfield-mcp`** (`packages/providers/src/higgsfield-mcp.ts`),
+  implements the unchanged `VideoProvider` contract through MCP `tools/call` — two tools only,
+  `generate_video` and `jobs_wait`; no `show_generations`, no widgets. The API-key adapter
+  `higgsfield` stays, as the fallback. `types.ts` was not touched.
+- **Which one a request gets is decided by the server**: a `higgsfield` request with a
+  `keyId:secret` → the API-key adapter; without one, while the in-memory OAuth session is
+  authenticated → `higgsfield-mcp`, with a bearer token read (and refreshed when due) just
+  before each call. The token is never logged, never persisted and never part of a job.
+- **The mapping**: `submit()` → `generate_video` with `params: { model: "auto", prompt,
+  duration, aspect_ratio: "16:9" }` (no resolution: the tool has none); job id =
+  `results[0].id`; `poll()` → `jobs_wait` for that one job, `timeout_seconds: 0`, with the
+  tool's `wait_args` when it gives them and `{ jobs: [{ index: 0, job_id }] }` when it does
+  not; `completed` → `succeeded` + `videoUrl = result_url`; `failed` / `nsfw` / `ip_detected`
+  / `canceled` → `failed` + `error`, never a throw; the queue and pipeline states → `queued`
+  / `running`; `lookup_failed` is a transport error. `fetch()` downloads `result_url` over
+  https without the bearer, under the API-key adapter's URL and redirect rule.
+- **The popup** asks `/auth/status` right before every generation. Logged in → no credential
+  is required and none is sent, even when one is still saved: **a stale saved key does not
+  override an active login** — logging out is how the key takes over. Not logged in → the
+  saved credential, as before. Neither → nothing is sent, and the settings say
+  「請先登入 Higgsfield，或輸入 API key（keyId:secret）」, which replaces 「還沒有 Higgsfield
+  憑證…」. The API-key field stays, labelled as the fallback.
+- **Cost** stays 「費用以 Higgsfield 帳單為準」: the MCP tools quote credits, not USD, and no
+  price is made of them.
+- **No live MCP generation was made while building this** — no owner token on the build
+  machine, no key, no spend. The tests run against a mocked MCP server on loopback.
+
+Calls the coding agent made where the brief was silent — each is one small change to undo, and
+the run report says where:
+
+- *Generation by login is for this machine only*, by the same rule as the account routes (a
+  loopback caller naming a loopback host): once a keyless request can spend the owner's
+  credits, a server opened to a LAN must not lend the account out. From another machine a
+  keyless request is refused as before, and the API credential is the way.
+- *`higgsfield-mcp` is not a provider a request can name*, and `/health` does not list it
+  (the brief freezes `/health`). The job's answer does carry `provider: "higgsfield-mcp"`, so
+  what generated a clip is visible.
+- *The adapter passes `VideoRequest.model` through* as `params.model` (the contract's "provider
+  specific model id"); it is the server that always asks for `auto` on this path — the popup
+  names the API's Wan 3.0 model, which the MCP tool does not know.
+- *`generate_video` is never sent twice.* It has no idempotency key, so a call that got no
+  answer is reported as "may or may not have been accepted" instead of being repeated. A
+  refusal by the tool itself (`isError`, or an `error` with no result) is a failed scene with
+  Higgsfield's reason, not a 5xx.
+- *A status the adapter has no name for* counts as `running` while `jobs_wait` itself says
+  `all_terminal: false`, and is an error otherwise — a new pipeline stage on Higgsfield's side
+  should not break a batch that is still generating.
+- *A job that has ended is not asked about again* (`poll()` returns it as it is): nothing
+  about it can change, there is no cost to settle, and a later `lookup_failed` must not turn
+  a finished clip into an error.
+- **Not done, and why**: the server's answer to a keyless `higgsfield` request *without* a
+  login is still `400 apiKey must be a non-empty string`, not the brief's Chinese sentence —
+  `apps/server/test/higgsfield.test.ts` pins that text and is outside what brief 019 may
+  touch. The popup never sends such a request (it shows the sentence itself), and the server
+  does say the sentence where no pin exists: when a login ends under a generation that was
+  using it. The run report has the three-line change that would move the server's 400 too.
+
 ## 2026-12-29 — The popup is Higgsfield-only; the other providers stay in the code, hidden from the product UI
 
 The owner's decision (brief 018), verbatim: 「有錯誤 而且感覺有點亂 / 先把 pika, fal 先砍掉 /
@@ -52,7 +115,8 @@ its model before a local batch, on a machine with no Ollama.
 
 The owner's decision (brief 017): 「OAuth 為主＋懶人模式」 — the account login is the main way in;
 this entry is its plumbing. It takes back "MCP account login is deferred" from the entry of
-the same day below. Generation through the account is not built yet (brief 018).
+the same day below. Generation through the account came with brief 019 (the 2026-12-30 entry
+above).
 
 - **The client is a URL, not a registration.** `client_id` =
   `https://bo2970.github.io/vi-vid/.well-known/higgsfield-client.json` — a Client ID Metadata
