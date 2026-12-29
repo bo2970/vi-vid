@@ -230,7 +230,12 @@ behaviour as tightly as it pinned the old.
    browser: the settings turn it off on their next look, but a generation started before
    that gets the `沒有角色參考圖` error.
 6. Brief 022: the LLM presets — not started, as instructed.
-7. The README "Pieces" section still says the extension and server are "planned" (older than
+7. Closing the open security point (owner's call, out of this brief's scope): the account
+   routes accept any `chrome-extension://` origin. Two ways to narrow it — give the manifest
+   a fixed `key` so the extension id is stable and have the server accept that one origin
+   only, or a per-install pairing secret. An automated security check on the final commit
+   flagged the same line (`accountCaller`, `server.ts:537`).
+8. The README "Pieces" section still says the extension and server are "planned" (older than
    this brief; left alone).
 
 ## DEAD ENDS
