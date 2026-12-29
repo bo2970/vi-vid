@@ -115,6 +115,26 @@ empty, and the request then carries no `Authorization` header at all. Any other 
 requires `apiKey` (sent as `Authorization: Bearer <apiKey>`) — `400` without it. "This
 machine" goes by the host as written: an Ollama elsewhere on the LAN is not it.
 
+Higgsfield account login (brief 017 — see "Higgsfield account login" below). These five answer
+this machine only (a loopback caller that names the server by a loopback host — anything else
+gets `403`), on top of the `Origin` rule above:
+
+- `GET /auth/start` → `{url, state}`: the authorization page to open in a browser tab, and the
+  single-use `state` of this login (kept 10 minutes; at most ten wait at once). `502` when
+  Higgsfield's OAuth metadata cannot be read or used.
+- `GET /oauth/callback?code=…&state=…` — where Higgsfield sends the browser back. Checks the
+  state (once), trades the code for tokens, answers with a small page: `登入成功，可關閉此分頁`,
+  or `登入失敗` and why (`400` for a state that is unknown, used or too old, and for a login
+  Higgsfield refused; `502` when the token exchange fails).
+- `GET /auth/status` → `{authenticated, expiresAt?}` — `expiresAt` (ISO 8601) is when the token
+  in use ends; inside its last minute it is refreshed first.
+- `POST /auth/logout` → `{ok: true, revoked}`: the tokens are revoked at Higgsfield and
+  forgotten here — forgotten even when the revoking fails (`revoked: false`).
+- `GET /mcp/tools` → `{initialize, tools}`: the answer of Higgsfield's MCP server to
+  `initialize`, and every tool of `tools/list`, exactly as sent. `401` without a login (or when
+  the MCP server does not take the token — the message carries its `WWW-Authenticate`
+  challenge), `502` for anything else. Nothing is called: no generation, no spend.
+
 Local models and memory (brief 014 — see "Zero keys" below):
 
 - `GET /models` → `{configured, modelsDir?, families: [{id, label, repos, totalBytes, installed,
@@ -180,6 +200,10 @@ Setting it up:
      last four characters, with "清除". With `Higgsfield（Wan 3.0）` selected this field is
      replaced by **Higgsfield API 憑證（keyId:secret）** — the key id and the key secret joined
      by a colon, in one field, kept under its own storage key (`higgsfieldKey`);
+   - **Higgsfield 帳號** — the status (`尚未登入` / `已登入`), **用 Higgsfield 登入** and **登出**.
+     Logging in opens Higgsfield's authorization page in a new tab; the login is held by the
+     server, not by the browser. Not used for generating yet — see "Higgsfield account login"
+     below;
    - **本機影片模型** (shown with the local provider): paste a Hugging Face model link, press
      "下載", watch `下載中：3.2 GB / 18.1 GB（17%）・38 MB/s・剩餘約 7 分鐘（估計）`, "取消" to
      stop. Below it: which models are installed;
@@ -364,6 +388,86 @@ test page (`GET /`) does not list it.
 
 The local track below (ComfyUI, the local LLM, the Spark installer) is still in the tree and
 still works as described, but it is no longer the product direction.
+
+## Higgsfield account login (OAuth, brief 017)
+
+Log in with a Higgsfield account instead of pasting an API credential. This first step is the
+login itself and a look at what the account can do: **generation does not use it yet** — that
+is brief 018, and it needs the real tool list this step makes readable. Until then the API
+credential (`keyId:secret`, above) is how clips are made.
+
+> **Not run against the real service.** No login was made while building this: the OAuth flow
+> and the MCP client are tested against stand-ins on loopback only. The first real login is
+> the first real test — see the brief 017 run report for what is unverified and what to do
+> when a step fails.
+
+**Before the first login: the client document has to be reachable.** ViVid identifies itself
+to Higgsfield by a URL (a Client ID Metadata Document) instead of a registered client id:
+
+    https://bo2970.github.io/vi-vid/.well-known/higgsfield-client.json
+
+It is the file `docs/.well-known/higgsfield-client.json`, served by GitHub Pages from `/docs`
+on `main`. Check it once — `curl -s` of that URL must print the JSON. **GitHub Pages' default
+build (Jekyll) leaves out directories whose name starts with a dot**, so as the repo stands
+the URL answers 404 until `docs/` has an empty `.nojekyll` file (or a `_config.yml` with
+`include: [".well-known"]`). The URL is the client's identity: never move or rename the file.
+
+**Logging in**
+
+1. Start the server on this machine, on its default address: `http://127.0.0.1:8787`. The
+   login comes back to exactly `http://127.0.0.1:8787/oauth/callback`, so another port, or a
+   server on another machine, cannot finish one — the popup says so instead of opening a tab.
+2. In the popup: gear → **Higgsfield 帳號** → **用 Higgsfield 登入**. A new tab opens on
+   Higgsfield's authorization page (the popup closes, as popups do; the login carries on).
+3. Approve. The tab lands on `登入成功，可關閉此分頁`.
+4. Open the gear again: the status reads `已登入（目前的 token 約 N 分鐘後到期）`. **登出** revokes
+   the login at Higgsfield and forgets it.
+5. See what the account offers:
+
+       curl -s http://127.0.0.1:8787/mcp/tools
+
+   → `{"initialize": {…}, "tools": [{"name": …, "inputSchema": …}, …]}`, exactly as Higgsfield's
+   MCP server (`https://mcp.higgsfield.ai/mcp`) sent it. This lists; it never calls a tool.
+
+**Where the login lives**
+
+- The tokens are in the server's memory and nowhere else: not on disk, not in the browser
+  (`/auth/status` has no field for one), not in a log line (the request log has paths only —
+  the code and the state of the redirect are in the query, which is not logged), not in an
+  error message (whatever Higgsfield's answers quote back is cut out).
+  **Restarting the server ends the login**: log in again.
+- No client secret exists. ViVid is a public client: authorization code + PKCE (`S256`), a
+  single-use `state` good for 10 minutes, `client_id` = the document URL above.
+- A token inside its last minute is refreshed (with the refresh token) before it is used. A
+  refresh Higgsfield refuses ends the login; one that merely could not be sent does not.
+- The account routes answer this machine only. A server opened to a LAN (`HOST=0.0.0.0`) still
+  serves generation to the LAN, but not `/auth/*`, `/oauth/callback` or `/mcp/tools`.
+- The endpoints are not hard-coded: when a login starts, the server reads
+  `https://higgsfield.ai/_clerk/.well-known/oauth-authorization-server` and uses the
+  `authorization_endpoint`, `token_endpoint` and `revocation_endpoint` it finds (`https` only,
+  `S256` required). Scopes asked for: `openid email offline_access`, less any the document does
+  not list. `resource` = `https://mcp.higgsfield.ai/mcp`.
+
+**When it fails**
+
+- The authorization page says the client is unknown or invalid → the client document is not
+  reachable (see above), or Higgsfield does not accept it: its content is frozen in
+  `docs/.well-known/higgsfield-client.json`.
+- `無法開始登入：could not reach Higgsfield's OAuth metadata (no answer within 30 s — …)` → on
+  a machine with a per-process firewall, a prompt for `node` is waiting. Answer it, try again.
+- The tab ends on `登入失敗` → the line below it says why: the state was used or is older than
+  10 minutes (start again from the popup), Higgsfield refused (`access_denied`), or the token
+  endpoint refused (its `error` and `error_description` are shown).
+- `/mcp/tools` answers `401` with `the MCP server did not accept the login … (HTTP 401: Bearer
+  error=…, scope=…)` → the login works but the token is not what the MCP server wants; the
+  challenge names the scope or audience it expected. That line is what brief 018 needs.
+
+For developers: `apps/server/src/oauth.ts` (`createOAuthClient` — discovery, PKCE, state,
+exchange, refresh, revocation, redaction) and `apps/server/src/mcp.ts` (`listMcpTools` —
+`initialize`, `notifications/initialized`, `tools/list` with paging, over streamable HTTP: a
+JSON answer or an event stream, the session id and protocol revision echoed, the session ended
+afterwards). `createServer({ oauth, mcp })` points both at other endpoints — the tests use
+that, and nothing else does.
 
 ## Zero keys: everything on one DGX Spark
 

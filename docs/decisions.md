@@ -3,6 +3,53 @@
 Product and design calls for ViVid, newest first. The owner makes these calls; agents record
 them here so briefs can cite them.
 
+## 2026-12-29 — Higgsfield account login: OAuth 2.1 + PKCE as a CIMD public client, tokens in the server's memory
+
+The owner's decision (brief 017): 「OAuth 為主＋懶人模式」 — the account login is the main way in;
+this entry is its plumbing. It takes back "MCP account login is deferred" from the entry of
+the same day below. Generation through the account is not built yet (brief 018).
+
+- **The client is a URL, not a registration.** `client_id` =
+  `https://bo2970.github.io/vi-vid/.well-known/higgsfield-client.json` — a Client ID Metadata
+  Document, served by GitHub Pages from `docs/.well-known/` on `main`. Frozen content:
+  `client_name` `ViVid`, `client_uri` the repo URL, one redirect URI
+  `http://127.0.0.1:8787/oauth/callback`, grants `authorization_code` + `refresh_token`,
+  `token_endpoint_auth_method: none`. **The URL never changes**: a different URL is a different
+  client, and every login made under the old one is orphaned.
+- **A public client: no secret anywhere.** Authorization code + PKCE (`S256`), a single-use
+  `state` kept 10 minutes, loopback redirect. Nothing in the repo, the extension or the server
+  is a credential of ViVid's own.
+- **The server holds the login; the browser never sees a token.** `/auth/start`,
+  `/oauth/callback`, `/auth/status` (`{authenticated, expiresAt?}`), `/auth/logout`. Tokens are
+  in memory only — never on disk, in a log, in an error, in a URL or in a response. **A server
+  restart means logging in again**; that is the accepted cost of not storing them.
+- **One machine.** The redirect URI is fixed, so the login works only with the server on
+  `127.0.0.1:8787` next to the browser. The account routes also refuse any caller that is not
+  on the loopback interface, or that reached the server under a non-loopback host name: a
+  server opened to a LAN lends out generation (as before), never the account. Added by the
+  builder, not asked for by the brief — recorded here so it can be overruled.
+- **Endpoints are discovered, not hard-coded.** Read from
+  `https://higgsfield.ai/_clerk/.well-known/oauth-authorization-server` when a login starts;
+  `https` only, `S256` required. Scopes `openid email offline_access` (less any the document
+  does not list), `resource` `https://mcp.higgsfield.ai/mcp`. The scope set is the builder's
+  reading of the brief, **not verified** against what the MCP server demands.
+- **Zero dependencies still.** OAuth and MCP are a few hundred lines on `fetch` and
+  `node:crypto`; no SDK.
+- **The API credential stays.** `keyId:secret` is the fallback and, until brief 018, the only
+  way a clip is made. The default provider is still `pika`.
+- **MCP: look, don't touch.** `GET /mcp/tools` runs `initialize` + `tools/list` against
+  `https://mcp.higgsfield.ai/mcp` and returns both answers as sent. No `tools/call`: nothing is
+  generated or spent by it. What it prints after the owner's first real login is the input of
+  brief 018.
+- **Not verified**: no real login was made. Whether Higgsfield accepts this client document,
+  this redirect, these scopes and this `resource` is known only after the owner's manual gate
+  (brief 017 report).
+- **Open, for the owner:** (1) GitHub Pages builds `/docs` with Jekyll, which skips
+  `.well-known`: the document is not served until `docs/.nojekyll` (or a `_config.yml`
+  `include`) exists. (2) Pages for this private repo is public: everything under `docs/` —
+  briefs, decisions, research — is readable by anyone at `https://bo2970.github.io/vi-vid/…`.
+  Both are in the brief 017 report.
+
 ## 2026-12-29 — Lazy mode: the default scene plan needs no LLM and no key
 
 The owner's decision (brief 016), verbatim: 「OAuth 為主＋懶人模式。分鏡服務盡量也調用 higgsfield，
