@@ -302,6 +302,8 @@ For developers: `packages/providers/src/higgsfield.ts` — `submit()` makes one 
 generation and sends it as `Idempotency-Key` (kept in `job.raw` with `status_url` and
 `cancel_url`); `poll()` is one GET of `status_url`; `queued` → `queued`, `in_progress` →
 `running`, `completed` → `succeeded`, `failed` / `nsfw` / `canceled` → `failed` with a reason.
+The finished clip is downloaded over `https:` only (a `completed` status naming anything else
+is a `failed` job).
 `createServer({ higgsfield: {} })` turns the provider on; `main.ts` always does. The server's
 test page (`GET /`) does not list it.
 
