@@ -132,22 +132,22 @@
       <button id="accountLogin" type="button">用 Higgsfield 登入</button>
       <button id="accountLogout" type="button" hidden>登出</button>
     </div>
-    <div id="accountNote" class="note">登入會在新分頁開啟 Higgsfield 的授權頁；完成後回到這裡，狀態會變成「已登入」。登入資料（token）只放在 Server URL 那台 server 的記憶體裡：不會進到瀏覽器，也不會寫進磁碟，server 重新啟動後要重新登入。只支援和瀏覽器同一台機器上的 server（http://127.0.0.1:8787）。目前登入還不會用來生成影片：生成仍然使用下面的 Higgsfield API 憑證（keyId:secret）。</div>
+    <div id="accountNote" class="note">登入會在新分頁開啟 Higgsfield 的授權頁；完成後回到這裡，狀態會變成「已登入」。已登入時，按「製作影片」就直接用這個帳號生成，不需要 API 憑證：模型由 Higgsfield 自動選擇（解析度設定不適用），費用以 Higgsfield 帳單為準。登入資料（token）只放在 Server URL 那台 server 的記憶體裡：不會進到瀏覽器，也不會寫進磁碟，server 重新啟動後要重新登入。只支援和瀏覽器同一台機器上的 server（http://127.0.0.1:8787）。</div>
   </div>
 
   <div id="higgsfieldKeyField">
-    <label for="higgsfieldKey">Higgsfield API 憑證（keyId:secret）</label>
+    <label for="higgsfieldKey">Higgsfield API 憑證（keyId:secret，沒有登入時使用）</label>
     <input id="higgsfieldKey" type="password" autocomplete="off" spellcheck="false" placeholder="KEY_ID:KEY_SECRET">
     <div class="row saved">
       <span id="higgsfieldKeySaved" class="note grow"></span>
       <button id="higgsfieldKeyClear" type="button" hidden>清除</button>
     </div>
-    <div id="higgsfieldNote" class="note">Higgsfield（Wan 3.0 文字轉影片）：把 key id 和 key secret 用冒號接成一個字串貼上（keyId:secret）。憑證只由 Server URL 那台 server 送給 Higgsfield，瀏覽器不會直接呼叫 Higgsfield。每段 2–30 秒，解析度 480p／720p／1080p。費用以 Higgsfield 帳單為準。</div>
+    <div id="higgsfieldNote" class="note">備用：已登入 Higgsfield 帳號時不需要填，填了也不會使用（要改用憑證，請先登出）。Higgsfield（Wan 3.0 文字轉影片）：把 key id 和 key secret 用冒號接成一個字串貼上（keyId:secret）。憑證只由 Server URL 那台 server 送給 Higgsfield，瀏覽器不會直接呼叫 Higgsfield。每段 2–30 秒，解析度 480p／720p／1080p。費用以 Higgsfield 帳單為準。</div>
   </div>
 
   <div class="label">分鏡與 18+ 內容</div>
   <div id="lazyNote" class="note">分鏡不呼叫任何文字 LLM，也不需要 key。server 依段落和句子把文字切成每段約 240 字的分鏡（一次最多 20 段，超過的文字不會排進去），原文直接當作 prompt，後面加上固定的鏡頭描述；保留原文的語言，不改寫。18+ 的原文也會原樣送給 Higgsfield：對方的內容審核可能拒絕那一段（被拒絕的片段不計費），ViVid 不會替你改寫。</div>
-  <div class="note">Higgsfield 憑證以明文存在這個瀏覽器（chrome.storage.local），而且每次生成都會送到上面的 Server URL。畫面上遮住只是不讓旁人看到，不是加密。</div>
+  <div class="note">Higgsfield 憑證以明文存在這個瀏覽器（chrome.storage.local），而且沒有登入時每次生成都會送到上面的 Server URL。畫面上遮住只是不讓旁人看到，不是加密。</div>
 
   <details id="settingsAdvanced">
     <summary>進階（秒數與解析度）</summary>

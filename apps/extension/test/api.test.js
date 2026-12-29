@@ -1112,13 +1112,20 @@ test("the settings: one secret field — the Higgsfield credential — no model 
   assert.equal(POPUP_HTML.split('type="password"').length - 1, 1);
   assert.match(POPUP_HTML, /<input id="higgsfieldKey" type="password"/);
   assert.deepEqual([...POPUP_HTML.matchAll(/<input id="([^"]+)"/g)].map(([, id]) => id), ["quickSingle", "serverUrl", "higgsfieldKey", "duration"]);
-  // It is the only key ever demanded: in the two places a request is built, and nowhere else.
+  // It is the only key there is. Since brief 019 it is read for a generation in exactly one place —
+  // where the server's login and the credential are weighed — and both places a request is built ask there first.
   assert.match(POPUP_JS, /const KEY_ID = "higgsfieldKey";/);
-  assert.equal(POPUP_JS.split("requireKey(KEY_ID, NEED_HIGGSFIELD_KEY)").length - 1, 2);
-  assert.equal(POPUP_JS.split("requireKey(").length - 1, 3, "the definition and those two calls");
-  // And the only one a request is built from.
-  assert.equal(POPUP_JS.split("buildGenerateBody($(KEY_ID).value, {").length - 1, 2);
-  assert.equal(POPUP_JS.split("buildGenerateBody(").length - 1, 2);
+  assert.equal(POPUP_JS.split("generationAuth(account, $(KEY_ID).value)").length - 1, 1);
+  assert.equal(POPUP_JS.split("generationAuth(").length - 1, 1);
+  assert.equal(POPUP_JS.split("const auth = await credentialNow();").length - 1, 2);
+  assert.equal(POPUP_JS.split("credentialNow(").length - 1, 3, "the definition and those two calls");
+  assert.equal(POPUP_JS.split("$(KEY_ID).value").length - 1, 3, "shown masked, weighed for a generation, emptied by 清除 — and read nowhere else");
+  // A request is built from what that answered, in those two places: never from the field directly.
+  assert.equal(POPUP_JS.split("buildBodyFor(auth, {").length - 1, 2);
+  assert.equal(POPUP_JS.split("buildBodyFor(").length - 1, 2);
+  assert.equal(/buildGenerateBody|buildLoginGenerateBody/.test(POPUP_JS), false, "the popup does not pick the builder itself");
+  // The demand of before — a credential, logged in or not — is gone, with its words.
+  assert.equal(/requireKey|NEED_HIGGSFIELD_KEY|還沒有 Higgsfield 憑證/.test(POPUP_JS + POPUP_HTML + API_JS_SOURCE), false);
 
   // No model loader: nothing to paste a link into, nothing to download, no route for it.
   assert.equal(/listModels|downloadModel|cancelModelDownload|describeModels|describeDownload|\/models/.test(POPUP_JS), false);
@@ -1185,6 +1192,8 @@ async function openPopup(name, stored, respond, extraGlobals = {}) {
   }
   const storage = { ...stored };
   const requests = [];
+  /** What the server answered, `[status, body]`, in step with `requests`. */
+  const answers = [];
   const tabs = [];
   const globals = {
     ...extraGlobals,
@@ -1217,6 +1226,7 @@ async function openPopup(name, stored, respond, extraGlobals = {}) {
       const request = { method: init.method ?? "GET", path: new URL(url).pathname, body: init.body === undefined ? undefined : JSON.parse(init.body) };
       requests.push(request);
       const [status, body] = respond(request);
+      answers.push([status, body]);
       return reply(status, body);
     },
   };
@@ -1247,7 +1257,7 @@ async function openPopup(name, stored, respond, extraGlobals = {}) {
     }
   };
   await settle();
-  return { $: (id) => elements.get(id), storage, requests, tabs, settle, close: restoreGlobals };
+  return { $: (id) => elements.get(id), storage, requests, answers, tabs, settle, close: restoreGlobals };
 }
 
 /**
@@ -1289,17 +1299,32 @@ function failingServer(reason = "stopped by the test") {
 /**
  * What a popup asked for that the Higgsfield-only flow must never ask: the routes of the text
  * LLM and of the local models, a request that names another provider, and a `/generate` or
- * `/batches` without a credential (the keyless local path).
+ * `/batches` that goes out with the wrong thing — without a credential when the server had not
+ * just said it holds a login (the keyless local path of before brief 018), or with a credential
+ * when it had (brief 019: a saved key does not go out in the login's place).
  */
 function strayRequests(popup) {
+  /** Whether the last `/auth/status` the popup asked before request `index` answered 已登入. */
+  const loggedInAt = (index) => {
+    for (let at = index - 1; at >= 0; at -= 1) {
+      if (popup.requests[at].path === "/auth/status") {
+        const [status, body] = popup.answers[at];
+        return status === 200 && body?.authenticated === true;
+      }
+    }
+    return false;
+  };
   return popup.requests
-    .filter(({ path, body }) => {
+    .filter(({ path, body }, index) => {
       const generating = path === "/generate" || path === "/batches";
+      const keyed = typeof body?.apiKey === "string" && body.apiKey !== "";
       return (
         /^\/(split|models)(\/|$)/.test(path) ||
         (body !== undefined && Object.hasOwn(body, "provider") && body.provider !== "higgsfield") ||
         (generating && body?.provider !== "higgsfield") ||
-        (generating && !(typeof body?.apiKey === "string" && body.apiKey !== "")) ||
+        (generating && !keyed && !loggedInAt(index)) ||
+        (generating && !keyed && Object.hasOwn(body, "apiKey")) ||
+        (generating && keyed && loggedInAt(index)) ||
         /pika|comfy|wan2\.2|11434|openrouter|"llm"|"mature"/i.test(JSON.stringify(body ?? {}))
       );
     })
@@ -1390,11 +1415,11 @@ test("popup, an install left on 全本機模式 (comfy, the local LLM, 智慧): 
   assert.equal(/本機|\$0|估計|分鐘/.test($("planHeader").textContent), false);
   assert.equal(popup.requests.some((request) => request.path === "/split"), false);
 
-  // 開始生成 without a credential: nothing goes out keyless — the settings open on the Higgsfield field.
+  // 開始生成 with neither a login nor a credential: nothing goes out keyless — the settings open, saying what is needed.
   await $("startBatch").fire("click");
   await popup.settle();
   assert.equal($("settingsView").hidden, false);
-  assert.match($("settingsNotice").textContent, /^還沒有 Higgsfield 憑證/);
+  assert.equal($("settingsNotice").textContent, "請先登入 Higgsfield，或輸入 API key（keyId:secret）");
   assert.equal(popup.requests.some((request) => request.path === "/batches"), false);
 
   $("higgsfieldKey").value = HF_CREDENTIAL;
@@ -1425,14 +1450,14 @@ test("popup, an install with a pika key and an OpenRouter key: neither is read, 
   assert.equal($("higgsfieldKey").value, "", "the pika key was not moved into the Higgsfield field");
   assert.equal($("higgsfieldKeySaved").textContent, "尚未設定");
 
-  // A single clip: the Higgsfield credential is asked for — a pika key in storage was not a way around it.
+  // A single clip: a login or the Higgsfield credential is asked for — a pika key in storage was not a way around it.
   $("quickSingle").checked = true;
   await $("quickSingle").fire("change");
   $("mainText").value = "a cat walks in";
   await $("makeVideo").fire("click");
   await popup.settle();
   assert.equal($("settingsView").hidden, false);
-  assert.match($("settingsNotice").textContent, /^還沒有 Higgsfield 憑證/);
+  assert.equal($("settingsNotice").textContent, "請先登入 Higgsfield，或輸入 API key（keyId:secret）");
   assert.equal(popup.requests.some((request) => request.path === "/generate"), false);
 
   // With one, the clip is Higgsfield's, at the length that was kept.
@@ -1515,6 +1540,8 @@ test("higgsfield is a cloud provider with one model and a credential field of it
   // No price is estimated and none is made up: the popup says where the bill is.
   assert.equal(HIGGSFIELD_COST_NOTE, "費用以 Higgsfield 帳單為準");
   assert.equal(costNote("higgsfield"), "費用以 Higgsfield 帳單為準");
+  // A clip generated with the account login (the server calls it higgsfield-mcp) is on the same bill.
+  assert.equal(costNote("higgsfield-mcp"), "費用以 Higgsfield 帳單為準");
   for (const provider of ["pika", "fal", "comfy", "", undefined]) {
     assert.equal(costNote(provider), "", String(provider));
   }
@@ -1638,6 +1665,10 @@ test("the settings are Higgsfield's: one credential field, the limits and whose 
   for (const part of ["Wan 3.0", "keyId:secret", "2–30 秒", "480p／720p／1080p", "費用以 Higgsfield 帳單為準", "瀏覽器不會直接呼叫 Higgsfield"]) {
     assert.ok(note.includes(part), part);
   }
+  // Brief 019: and that it is the fallback — not needed, and not used, while the account is logged in.
+  for (const part of ["備用", "已登入 Higgsfield 帳號時不需要填", "填了也不會使用", "請先登出"]) {
+    assert.ok(note.includes(part), part);
+  }
   // Resolution stays a choice of the three; the clip length starts at the adapter's default, inside its limits.
   const resolutions = [...POPUP_HTML.slice(POPUP_HTML.indexOf('<select id="resolution">')).split("</select>")[0].matchAll(/<option value="([^"]*)"/g)];
   assert.deepEqual(resolutions.map(([, value]) => value), [...HIGGSFIELD_LIMITS.resolutions]);
@@ -1649,8 +1680,8 @@ test("the settings are Higgsfield's: one credential field, the limits and whose 
   );
   assert.ok(POPUP_HTML.includes('<input id="duration" type="number" min="2" max="30" step="1" value="5">'));
 
-  // The wiring: the credential is asked for in both paths, and the note stands where a price would.
-  assert.equal(POPUP_JS.split("requireKey(KEY_ID, NEED_HIGGSFIELD_KEY)").length - 1, 2, "asked for in both paths: single clip and batch");
+  // The wiring: the login or the credential is asked for in both paths, and the note stands where a price would.
+  assert.equal(POPUP_JS.split("const auth = await credentialNow();").length - 1, 2, "asked for in both paths: single clip and batch");
   assert.match(POPUP_JS, /\$\("estimate"\)\.textContent = HIGGSFIELD_COST_NOTE;/);
   // The secret is only ever sent to the ViVid server: neither the popup nor the manifest knows Higgsfield's host.
   for (const source of [POPUP_JS, API_JS_SOURCE, POPUP_HTML, JSON.stringify(MANIFEST)]) {
@@ -1680,7 +1711,7 @@ test("popup, Higgsfield from the first open: the credential field is there, and 
   await popup.settle();
   assert.equal(popup.requests.some((request) => request.path === "/models"), false, "the local model list is not even asked for");
 
-  // 快速單支 without a credential: the settings open on that field, and nothing is sent.
+  // 快速單支 with neither a login nor a credential: the settings open saying what is needed, and nothing is sent.
   await $("closeSettings").fire("click");
   $("quickSingle").checked = true;
   await $("quickSingle").fire("change");
@@ -1689,7 +1720,7 @@ test("popup, Higgsfield from the first open: the credential field is there, and 
   await $("makeVideo").fire("click");
   await popup.settle();
   assert.equal($("settingsView").hidden, false);
-  assert.match($("settingsNotice").textContent, /還沒有 Higgsfield 憑證：請把 keyId:secret 貼在這裡/);
+  assert.equal($("settingsNotice").textContent, "請先登入 Higgsfield，或輸入 API key（keyId:secret）");
   assert.equal(popup.requests.some((request) => request.path === "/generate"), false);
 
   // Paste it: kept under its own storage key, shown masked.
@@ -1756,7 +1787,8 @@ test("popup, Higgsfield from the first open: the credential field is there, and 
   const before = popup.requests.length;
   await $("startBatch").fire("click");
   await popup.settle();
-  assert.equal(popup.requests.length, before);
+  // The server was asked whether it holds a login (this one has no such route) — and nothing else.
+  assert.deepEqual(popup.requests.slice(before).map((request) => `${request.method} ${request.path}`), ["GET /auth/status"]);
   assert.match($("chapterStatus").textContent, /^錯誤：Higgsfield 憑證格式不對：應為 keyId:secret/);
   assert.equal($("chapterStatus").textContent.includes("SECRET"), false);
 
@@ -1847,9 +1879,10 @@ test("popup, a saved comfy provider is ignored: with a Higgsfield credential sto
     assert.equal(sent.includes(KEY), false, `${request.method} ${request.path}`);
     assert.equal(/comfy|wan2\.2/.test(sent), false, `${request.method} ${request.path}`);
   }
+  // Before each generation the server is asked, once, whether it holds a login (brief 019); a plan asks nothing of the kind.
   assert.deepEqual(
     popup.requests.map((request) => `${request.method} ${request.path}`),
-    ["GET /health", "POST /generate", "POST /split-lazy", "POST /batches"],
+    ["GET /health", "GET /auth/status", "POST /generate", "POST /split-lazy", "GET /auth/status", "POST /batches"],
   );
 });
 
@@ -2235,12 +2268,15 @@ test("the settings have a Higgsfield 帳號 block — 狀態, 用 Higgsfield 登
   assert.match(block[1], /<button id="accountLogout" type="button" hidden>登出<\/button>/);
   // Nothing is typed here: no field, least of all one for a secret.
   assert.equal(/<input|<textarea|<select|type="password"/.test(block[1]), false);
-  // The note: where the login is kept, that a restart ends it, and that generation still uses the credential below.
+  // The note: where the login is kept, that a restart ends it — and, since brief 019, that the login is what
+  // generates: no credential needed, the model Higgsfield's to choose, the bill Higgsfield's.
   const note = block[1].match(/<div id="accountNote" class="note">([^<]*)<\/div>/)?.[1] ?? "";
-  for (const part of ["新分頁", "記憶體", "不會進到瀏覽器", "不會寫進磁碟", "重新啟動後要重新登入", "http://127.0.0.1:8787", "還不會用來生成影片", "下面的 Higgsfield API 憑證", "keyId:secret"]) {
+  for (const part of ["新分頁", "記憶體", "不會進到瀏覽器", "不會寫進磁碟", "重新啟動後要重新登入", "http://127.0.0.1:8787", "已登入時，按「製作影片」就直接用這個帳號生成", "不需要 API 憑證", "模型由 Higgsfield 自動選擇", "解析度設定不適用", "費用以 Higgsfield 帳單為準"]) {
     assert.ok(note.includes(part), part);
   }
   assert.equal(/影片 API key/.test(note), false, "there is no other key to point at");
+  // What brief 017 had to say here is no longer true, and no longer said — anywhere in the popup.
+  assert.equal(/還不會用來生成影片|生成仍然使用/.test(POPUP_HTML + POPUP_JS), false);
 
   // The fallback: the API credential field, one password input, in a block of its own — after
   // the account (the login comes first), before the notes and the 進階 fold, and never hidden.
@@ -2435,7 +2471,7 @@ test("popup, Higgsfield 帳號: a login that cannot finish opens no tab — wron
   assert.equal(old.$("healthResult").textContent, "連線正常");
 });
 
-test("popup, Higgsfield 帳號: closing the settings stops the polling; Higgsfield not confirming a logout is said; a login changes nothing about generating", async (t) => {
+test("popup, Higgsfield 帳號: closing the settings stops the polling; Higgsfield not confirming a logout is said; a login is what generates — no credential asked for, none sent", async (t) => {
   const timers = handTimers();
   const account = { authenticated: false, revoked: false, expiresAt: new Date(Date.now() + 30 * 60 * 1000 + 5000).toISOString() };
   const generated = [];
@@ -2445,7 +2481,7 @@ test("popup, Higgsfield 帳號: closing the settings stops the polling; Higgsfie
     accountServer(account, (request) => {
       if (request.method === "POST" && request.path === "/generate") {
         generated.push(request.body);
-        return [201, { id: "job-a", provider: "higgsfield", status: "failed", error: "stop here" }];
+        return [201, { id: "job-a", provider: Object.hasOwn(request.body, "apiKey") ? "higgsfield" : "higgsfield-mcp", status: "failed", error: "stop here" }];
       }
       return undefined;
     }),
@@ -2470,30 +2506,33 @@ test("popup, Higgsfield 帳號: closing the settings stops the polling; Higgsfie
   assert.equal(paths(popup, "/auth/status").length, asked + 1);
   assert.equal($("accountStatus").textContent, "已登入（目前的 token 約 30 分鐘後到期）");
 
-  // Logged in, no API credential: generating still asks for the credential — the login is not used for it yet,
-  // so the fallback is the way to generate, logged in or not.
-  assert.equal($("higgsfieldKeyField").hidden, false, "the API credential field is there, as before");
+  // Logged in, no API credential (brief 019): 製作影片 generates with the account. The settings do not open,
+  // nothing red is shown, and the request has no apiKey field at all.
+  assert.equal($("higgsfieldKeyField").hidden, false, "the API credential field is there, as the fallback");
   await $("closeSettings").fire("click");
   $("quickSingle").checked = true;
   await $("quickSingle").fire("change");
   $("mainText").value = "a cat walks in";
   await $("makeVideo").fire("click");
   await popup.settle();
-  assert.equal($("settingsView").hidden, false, "the settings opened on the credential field");
-  assert.match($("settingsNotice").textContent, /^還沒有 Higgsfield 憑證/);
-  assert.deepEqual(generated, []);
-  // With the credential typed in, it is what /generate gets — exactly as without a login.
+  assert.equal($("settingsView").hidden, true, "nothing is asked for");
+  assert.equal($("settingsNotice").textContent, "");
+  assert.deepEqual(generated, [{ provider: "higgsfield", request: { model: WAN, prompt: "a cat walks in", durationSec: 5, resolution: "480p" } }]);
+  assert.equal($("status").textContent, "failed：stop here", "the job's own outcome is what is shown");
+  // A credential typed in while logged in is kept — and stays home: the login is still what generates.
+  await $("openSettings").fire("click");
   $("higgsfieldKey").value = "hf-key-id:hf-test-SECRET";
   await $("higgsfieldKey").fire("input");
+  assert.equal(popup.storage.higgsfieldKey, "hf-key-id:hf-test-SECRET");
   await $("closeSettings").fire("click");
   await $("makeVideo").fire("click");
   await popup.settle();
-  assert.equal(generated.length, 1);
-  assert.equal(generated[0].provider, "higgsfield");
-  assert.equal(generated[0].apiKey, "hf-key-id:hf-test-SECRET");
-  for (const request of popup.requests.filter((candidate) => candidate.path.startsWith("/auth"))) {
-    assert.equal(JSON.stringify(request).includes("hf-test-SECRET"), false, "the API credential is not sent to the account routes");
+  assert.equal(generated.length, 2);
+  assert.deepEqual(generated[1], generated[0]);
+  for (const request of popup.requests) {
+    assert.equal(JSON.stringify(request).includes("hf-test-SECRET"), false, `${request.method} ${request.path}: the credential went nowhere while logged in`);
   }
+  assert.deepEqual(strayRequests(popup), []);
 
   // 登出 when Higgsfield does not confirm the revocation: forgotten here, and the user is told what is left to do.
   await $("openSettings").fire("click");
@@ -2503,6 +2542,17 @@ test("popup, Higgsfield 帳號: closing the settings stops the polling; Higgsfie
   assert.match($("accountStatus").textContent, /^已登出：這台 server 已經清除登入資料，但 Higgsfield 沒有確認撤銷/);
   assert.equal($("accountLogin").hidden, false);
   assert.equal($("accountLogout").hidden, true);
+
+  // Logged out — the one way the saved credential takes over: now it is what /generate gets.
+  await $("closeSettings").fire("click");
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  assert.equal(generated.length, 3);
+  assert.deepEqual(generated[2], { provider: "higgsfield", apiKey: "hf-key-id:hf-test-SECRET", request: generated[0].request });
+  for (const request of popup.requests.filter((candidate) => candidate.path.startsWith("/auth"))) {
+    assert.equal(JSON.stringify(request).includes("hf-test-SECRET"), false, "the API credential is not sent to the account routes");
+  }
+  assert.deepEqual(strayRequests(popup), []);
 });
 
 // ---- Higgsfield-only popup (brief 018): the other providers stay in the tree, not in the flow ----------
@@ -2561,8 +2611,8 @@ test("brief 018: popup.js imports nothing of the hidden providers — and api.js
     assert.ok(Object.hasOwn(API, name), `popup.js imports ${name}, which api.js does not export`);
     assert.ok(POPUP_JS.split(new RegExp(`\\b${name}\\b`)).length - 1 >= 2, `${name} is imported and never used`);
   }
-  // What it needs for the one path: the plan, the request, the credential's rules, the account.
-  for (const name of ["buildLazySplitBody", "splitLazy", "buildGenerateBody", "generate", "createBatch", "getBatch", "stitchBatch", "regenerateScene", "usableSettings", "startLogin", "authStatus", "logout", "HIGGSFIELD_COST_NOTE"]) {
+  // What it needs for the one path: the plan, the request — by login or by credential (brief 019) — and the account.
+  for (const name of ["buildLazySplitBody", "splitLazy", "generationAuth", "buildBodyFor", "generate", "createBatch", "getBatch", "stitchBatch", "regenerateScene", "usableSettings", "startLogin", "authStatus", "logout", "HIGGSFIELD_COST_NOTE"]) {
     assert.ok(imported.includes(name), name);
   }
   // The routes it can reach are the ones of that path: no /split, no /models, by any spelling.
@@ -2650,6 +2700,266 @@ test("brief 018, popup: a plan and a batch saved by a local run are picked up as
     { provider: "higgsfield", apiKey: HF_CREDENTIAL, model: WAN, scenes: scenes.map(({ prompt }) => ({ prompt, durationSec: 5, resolution: "480p" })) },
   ]);
   assert.equal(popup.requests.some((request) => request.method === "DELETE"), false);
+  assert.deepEqual(strayRequests(popup), []);
+});
+
+// ---- Generating with the Higgsfield login (brief 019): no credential when the server holds one ----------
+
+import { HIGGSFIELD_LOGIN, NEED_LOGIN_OR_KEY, buildBodyFor, buildLoginGenerateBody, generationAuth } from "../api.js";
+import { NEED_LOGIN_OR_KEY as SERVER_NEED_LOGIN_OR_KEY } from "../../server/src/server.ts";
+import { HiggsfieldMcpProvider } from "../../../packages/providers/src/higgsfield-mcp.ts";
+
+test("generationAuth: a login the server holds is what generates — a saved credential does not override it; without one the credential; with neither, the exact words", () => {
+  const key = (apiKey) => ({ login: false, apiKey });
+  // Logged in: the answer has no credential in it, whatever the field holds.
+  for (const apiKey of ["", "   ", undefined, HF_CREDENTIAL, "not even well-formed"]) {
+    assert.deepEqual(generationAuth({ authenticated: true }, apiKey), { login: true }, String(apiKey));
+    assert.deepEqual(generationAuth({ authenticated: true, expiresAt: "2026-12-30T11:00:00.000Z" }, apiKey), { login: true });
+  }
+  // Not logged in — or a server that could not be asked: the credential, trimmed.
+  for (const status of [{ authenticated: false }, undefined, null, {}, { authenticated: "true" }, { authenticated: 1 }]) {
+    assert.deepEqual(generationAuth(status, ` ${HF_CREDENTIAL} `), key(HF_CREDENTIAL), JSON.stringify(status));
+    // Neither: nothing to generate with, said in the words of the brief.
+    for (const apiKey of ["", "  ", undefined, null]) {
+      assert.throws(
+        () => generationAuth(status, apiKey),
+        (err) => err.message === "請先登入 Higgsfield，或輸入 API key（keyId:secret）" && err.needsCredential === true,
+        JSON.stringify([status, apiKey]),
+      );
+    }
+  }
+  assert.equal(NEED_LOGIN_OR_KEY, "請先登入 Higgsfield，或輸入 API key（keyId:secret）");
+  assert.equal(NEED_LOGIN_OR_KEY, SERVER_NEED_LOGIN_OR_KEY, "the popup and the server say it in the same words");
+  // The job the server answers with is named after the adapter that made it; the popup knows that name, and never asks for it.
+  assert.equal(HIGGSFIELD_LOGIN, "higgsfield-mcp");
+  assert.equal(HIGGSFIELD_LOGIN, new HiggsfieldMcpProvider({ url: "http://127.0.0.1:1/mcp", accessToken: "not-a-token" }).id);
+  assert.equal(API_JS_SOURCE.split("HIGGSFIELD_LOGIN").length - 1, 2, "declared, and read by costNote: no request is built with it");
+});
+
+test("buildLoginGenerateBody: the same provider and the same validated request as by credential — and no apiKey field at all", () => {
+  const byLogin = buildLoginGenerateBody(FIELDS);
+  assert.deepEqual(byLogin, { provider: "higgsfield", request: { model: WAN, prompt: "a cat walks in", durationSec: 5, resolution: "480p" } });
+  assert.equal(Object.hasOwn(byLogin, "apiKey"), false);
+  assert.equal(buildLoginGenerateBody.length, 1, "it takes the fields only: there is no argument a credential could come in by");
+  const { apiKey, ...byKey } = buildGenerateBody(HF_CREDENTIAL, FIELDS);
+  assert.equal(apiKey, HF_CREDENTIAL);
+  assert.deepEqual(byLogin, byKey);
+  // Whatever the fields say, the provider and the model are the popup's one; an apiKey among the fields is not one.
+  assert.deepEqual(buildLoginGenerateBody({ ...FIELDS, provider: "comfy", model: "wan2.2-ti2v-5b", apiKey: HF_CREDENTIAL }), byLogin);
+  assert.deepEqual(buildLoginGenerateBody({ prompt: "rain", duration: "", resolution: " " }), { provider: "higgsfield", request: { model: WAN, prompt: "rain" } });
+  // The same checks stop the same things, before anything is sent.
+  assert.throws(() => buildLoginGenerateBody({ ...FIELDS, prompt: " " }), /請輸入本文或補充說明/);
+  assert.throws(() => buildLoginGenerateBody(undefined), /請輸入本文或補充說明/);
+  assert.throws(() => buildLoginGenerateBody({ ...FIELDS, duration: "0" }), /duration must be a positive number/);
+  assert.throws(() => buildLoginGenerateBody({ ...FIELDS, duration: "45" }), /每段秒數必須在 2 到 30 秒之間/);
+  assert.throws(() => buildLoginGenerateBody({ ...FIELDS, resolution: "4k" }), /解析度只有 480p、720p、1080p/);
+
+  // buildBodyFor picks by what generationAuth answered — and by nothing else.
+  assert.deepEqual(buildBodyFor({ login: true }, FIELDS), byLogin);
+  assert.deepEqual(buildBodyFor({ login: true, apiKey: HF_CREDENTIAL }, FIELDS), byLogin, "a login never carries a key along");
+  assert.deepEqual(buildBodyFor({ login: false, apiKey: HF_CREDENTIAL }, FIELDS), { ...byLogin, apiKey: HF_CREDENTIAL, provider: "higgsfield" });
+  // Without a login there is no keyless body: the credential's own checks apply.
+  assert.throws(() => buildBodyFor({ login: false, apiKey: "" }, FIELDS), /API key is required/);
+  assert.throws(() => buildBodyFor({ login: "yes" }, FIELDS), /API key is required/);
+  assert.throws(() => buildBodyFor(undefined, FIELDS), /API key is required/);
+  assert.throws(() => buildBodyFor({ login: false, apiKey: KEY }, FIELDS), (err) => /Higgsfield 憑證格式不對/.test(err.message) && !err.message.includes(KEY));
+});
+
+/** A ViVid server with an account, where a single clip finishes on its first poll and a batch's scenes end at once. */
+function generatingServer(account, generated) {
+  return accountServer(account, ({ method, path, body }) => {
+    const provider = body !== undefined && Object.hasOwn(body, "apiKey") ? "higgsfield" : "higgsfield-mcp";
+    if (method === "POST" && path === "/generate") {
+      generated.push(body);
+      return [201, { id: "job-l", provider, status: "queued" }];
+    }
+    if (method === "GET" && path === "/jobs/job-l") {
+      return [200, { id: "job-l", provider: "higgsfield-mcp", status: "succeeded", videoUrl: "https://cdn.example.test/clip.mp4" }];
+    }
+    if (method === "POST" && path === "/batches") {
+      generated.push(body);
+      return [201, { id: "batch-l", scenes: body.scenes.map((_, i) => ({ id: `s${i + 1}`, status: "failed", error: "rejected by Higgsfield's content moderation (nsfw)" })) }];
+    }
+    return undefined;
+  });
+}
+
+test("popup, logged in and no credential anywhere: 製作影片 generates a clip and a chapter with the account — no settings, no red notice, no apiKey", async (t) => {
+  const timers = handTimers();
+  const account = { authenticated: true, expiresAt: new Date(Date.now() + 40 * 60 * 1000).toISOString() };
+  const generated = [];
+  const popup = await openPopup("login-generates", {}, generatingServer(account, generated), { ...timers.globals, setInterval: () => 0, clearInterval() {} });
+  t.after(popup.close);
+  const { $ } = popup;
+  assert.deepEqual(popup.requests.map((request) => `${request.method} ${request.path}`), ["GET /health"], "opening the popup asks nothing about the account");
+  assert.equal($("higgsfieldKey").value, "");
+
+  // 快速單支. The click is not awaited: the popup now waits, on a timer, for its first poll.
+  $("quickSingle").checked = true;
+  await $("quickSingle").fire("change");
+  $("mainText").value = "a cat walks in";
+  const clicked = $("makeVideo").fire("click");
+  await popup.settle();
+  // The server was asked, just before, whether it holds a login — and the clip went out without a credential.
+  assert.deepEqual(popup.requests.slice(1), [
+    { method: "GET", path: "/auth/status", body: undefined },
+    { method: "POST", path: "/generate", body: { provider: "higgsfield", request: { model: WAN, prompt: "a cat walks in", durationSec: 5, resolution: "480p" } } },
+  ]);
+  assert.equal(Object.hasOwn(generated[0], "apiKey"), false);
+  assert.equal($("settingsView").hidden, true, "the settings did not open");
+  assert.equal($("settingsNotice").textContent, "", "and nothing red was said");
+  assert.equal($("settingsNotice").hidden, true);
+
+  // The first poll: done. Whose bill it is stands where a price would — and no cost is waited for.
+  await timers.fire();
+  await clicked;
+  await popup.settle();
+  assert.match($("status").textContent, /^完成（\d+s）$/);
+  assert.equal($("cost").textContent, "費用以 Higgsfield 帳單為準");
+  assert.equal($("result").children.length, 2, "the player and the download link");
+  assert.equal(timers.pending.size, 0, "a clip generated by login is not polled again for a cost it will never report");
+  assert.equal(popup.requests.filter((request) => request.path === "/jobs/job-l").length, 1);
+
+  // 整章: the plan as ever; 開始生成 asks about the login again, and the batch has no apiKey field.
+  $("quickSingle").checked = false;
+  await $("quickSingle").fire("change");
+  const text = chapterOf(2);
+  $("mainText").value = text;
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  assert.equal($("planHeader").textContent, "2 段・費用以 Higgsfield 帳單為準");
+  const before = popup.requests.length;
+  await $("startBatch").fire("click");
+  await popup.settle();
+  assert.deepEqual(popup.requests.slice(before), [
+    { method: "GET", path: "/auth/status", body: undefined },
+    {
+      method: "POST",
+      path: "/batches",
+      body: { provider: "higgsfield", model: WAN, scenes: lazyScenes(text).map(({ prompt }) => ({ prompt, durationSec: 5, resolution: "480p" })) },
+    },
+  ]);
+  assert.equal(Object.hasOwn(generated[1], "apiKey"), false);
+  assert.equal($("settingsView").hidden, true);
+  assert.equal($("settingsNotice").textContent, "");
+  // What became of the scenes is Higgsfield's answer, shown as it is — not a demand for a key.
+  assert.equal($("chapterStatus").textContent, "沒有任何一段成功，無法合併");
+  assert.equal(/憑證|API key|登入/.test($("chapterStatus").textContent + $("status").textContent), false);
+
+  // Nothing that generates carried a credential, nothing of one — or of the login — was stored.
+  assert.deepEqual(strayRequests(popup), []);
+  for (const request of popup.requests) {
+    assert.equal(/apiKey|keyId|secret/i.test(JSON.stringify(request.body ?? {})), false, `${request.method} ${request.path}`);
+  }
+  assert.equal(Object.keys(popup.storage).some((key) => /key|account|auth|token|login/i.test(key)), false, Object.keys(popup.storage).join(","));
+});
+
+test("popup, a credential saved from before and a login: the login generates and the key stays home — until the login is gone; the server is asked every time", async (t) => {
+  const account = { authenticated: true };
+  const generated = [];
+  const stored = { higgsfieldKey: HF_CREDENTIAL, quickSingle: "1", mainText: "a cat walks in" };
+  // Every job fails at once here, so nothing waits on a timer.
+  const server = accountServer(account, ({ method, path, body }) => {
+    if (method === "POST" && path === "/generate") {
+      generated.push(body);
+      return [201, { id: "job-s", provider: Object.hasOwn(body, "apiKey") ? "higgsfield" : "higgsfield-mcp", status: "failed", error: "stop here" }];
+    }
+    return undefined;
+  });
+  const popup = await openPopup("login-over-saved-key", stored, server, handTimers().globals);
+  t.after(popup.close);
+  const { $ } = popup;
+  const request = { model: WAN, prompt: "a cat walks in", durationSec: 5, resolution: "480p" };
+  const make = async () => {
+    await $("makeVideo").fire("click");
+    await popup.settle();
+    return generated.at(-1);
+  };
+
+  // The saved credential is there to see, as the fallback it is.
+  assert.equal($("higgsfieldKey").value, HF_CREDENTIAL);
+  assert.equal($("higgsfieldKeySaved").textContent, "已儲存 ••••9f3c");
+
+  // Logged in: the stale key does not override the login. It is not in the request, nor in any other.
+  assert.deepEqual(await make(), { provider: "higgsfield", request });
+  for (const sent of popup.requests) {
+    assert.equal(JSON.stringify(sent).includes("hf-test"), false, `${sent.method} ${sent.path}`);
+  }
+  assert.equal($("settingsView").hidden, true);
+
+  // The login ends on the server, and nobody tells the popup (a restart, an expiry): asked again, it is not there — the credential generates.
+  account.authenticated = false;
+  assert.deepEqual(await make(), { provider: "higgsfield", apiKey: HF_CREDENTIAL, request });
+  // And back: the very next clip is the account's again.
+  account.authenticated = true;
+  assert.deepEqual(await make(), { provider: "higgsfield", request });
+  // One look at the account per generation, each right before it — nothing is remembered between two clips.
+  assert.deepEqual(
+    popup.requests.slice(1).map((sent) => `${sent.method} ${sent.path}`),
+    ["GET /auth/status", "POST /generate", "GET /auth/status", "POST /generate", "GET /auth/status", "POST /generate"],
+  );
+  assert.deepEqual(strayRequests(popup), []);
+
+  // 登出 — the user clearing the login — is the one way the saved credential takes over for good.
+  await $("openSettings").fire("click");
+  await popup.settle();
+  await $("accountLogout").fire("click");
+  await popup.settle();
+  await $("closeSettings").fire("click");
+  assert.deepEqual(await make(), { provider: "higgsfield", apiKey: HF_CREDENTIAL, request });
+
+  // Neither left: 清除 removes the credential, and the next click sends nothing — the settings open on the login, with the exact words.
+  await $("openSettings").fire("click");
+  await $("higgsfieldKeyClear").fire("click");
+  await $("closeSettings").fire("click");
+  const focused = [];
+  $("accountLogin").focus = () => focused.push("accountLogin");
+  $("higgsfieldKey").focus = () => focused.push("higgsfieldKey");
+  const sent = generated.length;
+  await make();
+  assert.equal(generated.length, sent, "nothing was generated");
+  assert.equal($("settingsView").hidden, false);
+  assert.equal($("settingsNotice").textContent, "請先登入 Higgsfield，或輸入 API key（keyId:secret）");
+  assert.equal($("settingsNotice").hidden, false);
+  assert.deepEqual(focused, ["accountLogin"], "the server can take a login: that is the first thing offered");
+  assert.equal($("status").textContent.startsWith("錯誤"), false, "said once, in the settings — not as a failed clip as well");
+  assert.deepEqual(strayRequests(popup), []);
+});
+
+test("popup, a server that cannot be asked about a login (an older one, another machine): the credential decides, as before — and without one the credential field is where the settings open", async (t) => {
+  const generated = [];
+  // `/auth/status` is a 403 here, as the server answers a caller that is not on its own machine.
+  const server = serverWith(({ method, path, body }) => {
+    if (path === "/auth/status") {
+      return [403, { error: "the Higgsfield account login is only served on this machine" }];
+    }
+    if (method === "POST" && path === "/generate") {
+      generated.push(body);
+      return [201, { id: "job-r", provider: "higgsfield", status: "failed", error: "stop here" }];
+    }
+    return undefined;
+  });
+  const popup = await openPopup("login-unknown", { quickSingle: "1", mainText: "a cat walks in" }, server, handTimers().globals);
+  t.after(popup.close);
+  const { $ } = popup;
+  const focused = [];
+  $("accountLogin").focus = () => focused.push("accountLogin");
+  $("higgsfieldKey").focus = () => focused.push("higgsfieldKey");
+
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  assert.deepEqual(generated, [], "not knowing is not a login: nothing goes out keyless");
+  assert.equal($("settingsView").hidden, false);
+  assert.equal($("settingsNotice").textContent, "請先登入 Higgsfield，或輸入 API key（keyId:secret）");
+  assert.deepEqual(focused, ["higgsfieldKey"]);
+
+  $("higgsfieldKey").value = HF_CREDENTIAL;
+  await $("higgsfieldKey").fire("input");
+  await $("closeSettings").fire("click");
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  assert.deepEqual(generated, [{ provider: "higgsfield", apiKey: HF_CREDENTIAL, request: { model: WAN, prompt: "a cat walks in", durationSec: 5, resolution: "480p" } }]);
+  assert.equal($("settingsView").hidden, true, "with the credential there, the settings stay closed: nothing more is asked for");
   assert.deepEqual(strayRequests(popup), []);
 });
 

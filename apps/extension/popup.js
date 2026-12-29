@@ -3,6 +3,7 @@
 // One flow, two cards sharing one text: ① 抓出文本 → ② 製作影片. One provider, Higgsfield: the
 // account, the API credential and the two knobs of a clip live in the settings view, which is
 // this same document with the main view hidden — so nothing typed or running is lost by opening it.
+// A generation uses the account login when the server holds one, and the credential otherwise.
 import {
   AUTH_POLL_MS,
   AUTH_WAIT_MS,
@@ -15,7 +16,7 @@ import {
   RETIRED_KEYS,
   authStatus,
   batchVideoUrl,
-  buildGenerateBody,
+  buildBodyFor,
   buildLazySplitBody,
   clipText,
   composePrompt,
@@ -23,6 +24,7 @@ import {
   createBatch,
   describeAccount,
   generate,
+  generationAuth,
   getBatch,
   getJob,
   health,
@@ -61,7 +63,6 @@ const SAVE_DELAY_MS = 300;
 const CHAPTER_KEY = "chapterDraft";
 const SINGLE_KEY = "singleJob";
 
-const NEED_HIGGSFIELD_KEY = "還沒有 Higgsfield 憑證：請把 keyId:secret 貼在這裡，按「完成」後再試一次。";
 /** The one field that holds a secret: shown masked, with a button that removes it. */
 const KEY_ID = "higgsfieldKey";
 
@@ -176,13 +177,30 @@ function showMain() {
   }
 }
 
-/** `true` when the key field `id` is filled in; otherwise the settings open on it, saying why. */
-function requireKey(id, notice) {
-  if ($(id).value.trim() !== "") {
-    return true;
+/**
+ * What the next generation goes out with (`generationAuth`): the server is asked, now, whether
+ * it holds a Higgsfield login — if it does, that is used and no credential is needed, or sent.
+ * Otherwise the credential of the settings. With neither, the settings open saying so, and the
+ * answer is `undefined`: nothing is to be sent.
+ */
+async function credentialNow() {
+  let account;
+  try {
+    account = await authStatus(serverUrl());
+  } catch {
+    // A server from before the login, or one on another machine: no login to be had there — the credential decides.
+    account = undefined;
   }
-  showSettings(id, notice);
-  return false;
+  try {
+    return generationAuth(account, $(KEY_ID).value);
+  } catch (err) {
+    if (err?.needsCredential !== true) {
+      throw err;
+    }
+    // Where a login can be made, the button for it; otherwise the credential field.
+    showSettings(account === undefined ? KEY_ID : "accountLogin", message(err));
+    return undefined;
+  }
 }
 
 /** The stored credential shows as 「已儲存 ••••末四碼」 with a button that removes it. */
@@ -469,10 +487,11 @@ function showCost(job) {
 }
 
 async function startSingle() {
-  if (!requireKey(KEY_ID, NEED_HIGGSFIELD_KEY)) {
+  const auth = await credentialNow();
+  if (!auth) {
     return;
   }
-  const body = buildGenerateBody($(KEY_ID).value, {
+  const body = buildBodyFor(auth, {
     prompt: composePrompt(clipText($("mainText").value.trim(), SINGLE_CHARS), $("notes").value),
     duration: $("duration").value,
     resolution: $("resolution").value,
@@ -798,12 +817,13 @@ async function startBatch() {
     $("planDetails").open = true;
     throw new Error(`第 ${empty + 1} 段的 prompt 是空的`);
   }
-  // The credential, the duration and the resolution come from the settings, validated like a single clip's.
-  if (!requireKey(KEY_ID, NEED_HIGGSFIELD_KEY)) {
+  // The login or the credential, the duration and the resolution: validated like a single clip's.
+  const auth = await credentialNow();
+  if (!auth) {
     return;
   }
   const built = chapter.scenes.map((scene) =>
-    buildGenerateBody($(KEY_ID).value, {
+    buildBodyFor(auth, {
       prompt: scene.prompt,
       duration: $("duration").value,
       resolution: $("resolution").value,
@@ -814,7 +834,8 @@ async function startBatch() {
   show($("chapterStatus"), "送出中…");
   const batch = await createBatch(base, {
     provider: built[0].provider,
-    apiKey: built[0].apiKey,
+    // A batch by login has no credential in it: the field is not there at all.
+    ...(auth.login ? {} : { apiKey: built[0].apiKey }),
     model: built[0].request.model,
     scenes: built.map(({ request }) => ({
       prompt: request.prompt,

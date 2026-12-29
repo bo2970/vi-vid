@@ -3,7 +3,8 @@
  * `chrome.*`, no dependencies — the popup wires it up and the tests drive it with a fake fetch.
  *
  * Since brief 018 the popup is Higgsfield-only: it builds requests for that one provider
- * (`buildGenerateBody`) and plans scenes through `/split-lazy` alone. The rules and route
+ * (`buildGenerateBody`, or `buildLoginGenerateBody` when the server holds a Higgsfield login —
+ * brief 019) and plans scenes through `/split-lazy` alone. The rules and route
  * clients of what it no longer offers — pika, fal, local generation (ComfyUI), the text LLM,
  * models by Hugging Face link — are kept in this file, like their adapters and server routes,
  * but `popup.js` imports none of them (a test holds it to that).
@@ -41,6 +42,12 @@ export function isLocal(provider) {
 // ---- Higgsfield API (Wan 3.0): a credential of its own, billed by Higgsfield ---------------------
 
 export const HIGGSFIELD = "higgsfield";
+/**
+ * What the server calls a job it generated with the account login instead of a credential
+ * (through Higgsfield's MCP server). Never a provider the popup asks for: it always sends
+ * `higgsfield`, and the server answers with this when the login was what it used.
+ */
+export const HIGGSFIELD_LOGIN = "higgsfield-mcp";
 /** The one model of the Higgsfield API: every request of the popup names it. */
 export const HIGGSFIELD_MODEL = MODELS.higgsfield[0];
 /**
@@ -53,8 +60,10 @@ export const HIGGSFIELD_LIMITS = {
   defaultDurationSec: 5,
   resolutions: ["480p", "720p", "1080p"],
 };
-/** The API reports no cost per clip, and the popup invents none. */
+/** Neither the API nor the account login reports a cost in USD per clip, and the popup invents none. */
 export const HIGGSFIELD_COST_NOTE = "費用以 Higgsfield 帳單為準";
+/** What a generation says when there is nothing to generate with: no login on the server, no credential in the settings. */
+export const NEED_LOGIN_OR_KEY = "請先登入 Higgsfield，或輸入 API key（keyId:secret）";
 
 /**
  * The settings field (and storage key) that holds a provider's credential: Higgsfield has its
@@ -69,7 +78,7 @@ export function keyFieldFor(provider) {
 
 /** What the popup shows in the place of a price for a provider that reports none, or `""`. */
 export function costNote(provider) {
-  return provider === HIGGSFIELD ? HIGGSFIELD_COST_NOTE : "";
+  return provider === HIGGSFIELD || provider === HIGGSFIELD_LOGIN ? HIGGSFIELD_COST_NOTE : "";
 }
 
 /**
@@ -279,26 +288,39 @@ export function composePrompt(mainText, notes) {
 }
 
 /**
- * Map the popup's form fields onto the body of `POST /generate`, validating as it goes. The
- * provider is always Higgsfield and the model always `HIGGSFIELD_MODEL`: neither is an argument,
- * so nothing typed or stored can send a request anywhere else. `apiKey` is the Higgsfield
- * credential, `keyId:secret`, and is always part of the body — there is no keyless path.
- * `fields` is `{ prompt, duration, resolution }` (strings as typed, or a number for the
- * duration); anything else in it is ignored. An empty duration or resolution is left out so the
- * adapter's default applies; a duration outside 2–30 s or a resolution Wan 3.0 does not have
- * stops here, before anything is sent.
- * Throws an `Error` with a user-facing message when something is missing or malformed; the
- * message never quotes the key.
+ * What a generation goes out with: the Higgsfield login the server holds, or the credential of
+ * the settings. `status` is what `authStatus` resolved to just now (`undefined` when the server
+ * could not be asked — an older one, or one on another machine); `apiKey` is the credential
+ * field as typed.
+ *
+ * - Logged in: `{ login: true }`. The credential is not part of the answer, so a key that is
+ *   still saved from before cannot go out in the login's place — to use it, log out.
+ * - Not logged in, a credential typed: `{ login: false, apiKey }`.
+ * - Neither: throws an `Error` saying `NEED_LOGIN_OR_KEY`, whose `needsCredential` is `true`,
+ *   so the popup can open the settings instead of sending anything.
  */
-export function buildGenerateBody(apiKey, fields) {
-  const input = fields ?? {};
+export function generationAuth(status, apiKey) {
+  if (status?.authenticated === true) {
+    return { login: true };
+  }
   const key = text(apiKey).trim();
   if (key === "") {
-    throw new Error("API key is required");
+    const failure = new Error(NEED_LOGIN_OR_KEY);
+    failure.needsCredential = true;
+    throw failure;
   }
-  if (!isHiggsfieldKey(key)) {
-    throw new Error("Higgsfield 憑證格式不對：應為 keyId:secret（key id、冒號、key secret，中間沒有空白）");
-  }
+  return { login: false, apiKey: key };
+}
+
+/**
+ * The `request` of a generation, from the popup's form fields, validating as it goes. The model
+ * is always `HIGGSFIELD_MODEL`. `fields` is `{ prompt, duration, resolution }` (strings as
+ * typed, or a number for the duration); anything else in it is ignored. An empty duration or
+ * resolution is left out so the adapter's default applies; a duration outside 2–30 s or a
+ * resolution Wan 3.0 does not have stops here, before anything is sent.
+ */
+function buildRequest(fields) {
+  const input = fields ?? {};
   const prompt = text(input.prompt).trim();
   if (prompt === "") {
     throw new Error("請輸入本文或補充說明");
@@ -323,7 +345,44 @@ export function buildGenerateBody(apiKey, fields) {
     }
     request.resolution = resolution;
   }
-  return { provider: HIGGSFIELD, apiKey: key, request };
+  return request;
+}
+
+/**
+ * Map the popup's form fields onto the body of `POST /generate` for a generation by credential,
+ * validating as it goes. The provider is always Higgsfield and the model always
+ * `HIGGSFIELD_MODEL`: neither is an argument, so nothing typed or stored can send a request
+ * anywhere else. `apiKey` is the Higgsfield credential, `keyId:secret`, and is always part of
+ * the body — this function has no keyless path (a generation by login is built by
+ * `buildLoginGenerateBody`). `fields` is read as `buildRequest` reads it.
+ * Throws an `Error` with a user-facing message when something is missing or malformed; the
+ * message never quotes the key.
+ */
+export function buildGenerateBody(apiKey, fields) {
+  const key = text(apiKey).trim();
+  if (key === "") {
+    throw new Error("API key is required");
+  }
+  if (!isHiggsfieldKey(key)) {
+    throw new Error("Higgsfield 憑證格式不對：應為 keyId:secret（key id、冒號、key secret，中間沒有空白）");
+  }
+  return { provider: HIGGSFIELD, apiKey: key, request: buildRequest(fields) };
+}
+
+/**
+ * The body of `POST /generate` for a generation by the Higgsfield login the server holds:
+ * `{ provider, request }` — the same provider and the same validated request as
+ * `buildGenerateBody`, and no `apiKey` field at all. Takes no credential, so none can be in it.
+ * The server generates through the account (it picks the model itself, and has no resolution
+ * to set); without a login there, it refuses the request.
+ */
+export function buildLoginGenerateBody(fields) {
+  return { provider: HIGGSFIELD, request: buildRequest(fields) };
+}
+
+/** The body for `auth` (what `generationAuth` answered): by login, or by the credential it holds. */
+export function buildBodyFor(auth, fields) {
+  return auth?.login === true ? buildLoginGenerateBody(fields) : buildGenerateBody(auth?.apiKey, fields);
 }
 
 /** `POST {baseUrl}/generate`. Resolves to the new job, `{ id, provider, status, ... }`. */
@@ -453,8 +512,8 @@ async function postPlan(url, body, fetchImpl) {
 }
 
 /**
- * `POST {baseUrl}/batches` with `{ provider, apiKey, model?, scenes: [{ prompt, durationSec?,
- * resolution? }] }`. Resolves to the new batch, `{ id, scenes: [{ id, status, error? }] }` —
+ * `POST {baseUrl}/batches` with `{ provider, apiKey?, model?, scenes: [{ prompt, durationSec?,
+ * resolution? }] }` — no `apiKey` for a batch by login. Resolves to the new batch, `{ id, scenes: [{ id, status, error? }] }` —
  * the scenes in the order they were sent.
  */
 export async function createBatch(baseUrl, body, fetchImpl = fetch) {
