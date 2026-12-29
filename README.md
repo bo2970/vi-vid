@@ -64,7 +64,10 @@ The local generation API. Zero dependencies; TypeScript runs directly on Node.
 - `provider: "higgsfield"` **without an `apiKey`** (brief 019): generated with the Higgsfield
   account logged in on this server, when there is one — through Higgsfield's MCP server, with
   no key anywhere. The job answers `provider: "higgsfield-mcp"`; `request.model` and
-  `resolution` are not used (Higgsfield picks the model: `auto`). Only for a caller on this
+  `resolution` are not used. The model is `auto` (Higgsfield picks) unless the body carries
+  `account: {model?, image?}` (brief 020, also on `/batches`): `model` must be an id of the
+  account's own list (`GET /mcp/models`) — any other is a `400` — and `image: true` adds the
+  character reference image the server holds (`POST /character`). Only for a caller on this
   machine — the extension, the server's own page, or a program — and only `prompt`,
   `durationSec` and `aspectRatio` are taken from the request. An `apiKey` that is sent always
   wins. Without a login it is the `400` it always was (`apiKey must be a non-empty string`). `higgsfield-mcp` is not a provider a request can
@@ -111,6 +114,10 @@ The full-chapter pipeline — split the text into scenes, generate one clip per 
   comfy: `wan2.2-ti2v-5b`, higgsfield: `alibaba/wan-3.0/text-to-video`). With `comfy` the scenes are generated strictly one after another,
   in order, and `apiKey` is left out. With `higgsfield` and no `apiKey`, the batch is generated
   with the logged-in account (as `/generate` above) — and so is every scene regenerated in it later.
+  By login the scenes go out together (brief 020): `generate_video_batch`, at most 12 clips to
+  a call, so 20 scenes are two calls; every scene still gets a job of its own, and a clip the
+  tool gave no job for is a `failed` scene that says so. An MCP server that has no such tool
+  gets the scenes one by one, as before.
 - `GET /batches/{id}` → `{id, status, scenes: [{id, status, videoUrl?, error?, costUsd?}], stitched}`.
   Polls the unfinished scenes; `status` is `running`, `done`, or `failed` (no scene succeeded).
   A scene id is also a job id: `GET /jobs/{sceneId}/video` serves that scene's clip.
@@ -161,6 +168,20 @@ another site:
   the MCP server does not take the token — the message carries its `WWW-Authenticate`
   challenge), `502` for anything else. Nothing is called: no generation, no spend.
 
+The tools of the logged-in account (brief 020 — see "The full page and the account's tools"
+below). Served like generation by login: to the extension, the server's own page or a program
+on this machine; `403` to anyone else, `401 {"error": "請先登入 Higgsfield"}` without a login,
+`502` with Higgsfield's reason when a tool refuses:
+
+- `GET /mcp/models` → `{default: "auto", models: [{id, purpose}]}`: the account's video models
+  (`models_explore`), read once per login and again after 5 minutes at most.
+- `POST /quote` `{scenes, account?}` → `{credits, scenes}`: what generating these scenes would
+  cost, in Higgsfield credits (`estimate_video_cost`). Submits nothing.
+- `GET /credits` → `{credits}`: what the account has left (`balance`).
+- `POST /character` — the body is the image itself, `Content-Type: image/*`, at most 10 MB
+  (`415` / `413` otherwise) → `201 {present: true, type, bytes}`. `GET /character` → the same
+  view (`{present: false}` when there is none); `DELETE /character` forgets it.
+
 Local models and memory (brief 014 — see "Zero keys" below):
 
 - `GET /models` → `{configured, modelsDir?, families: [{id, label, repos, totalBytes, installed,
@@ -191,10 +212,17 @@ ffmpeg skip themselves when it is missing.
 
 ## `apps/extension`
 
-A Chrome MV3 extension (plain `.js`, no build step). The popup is one flow of two steps
-that share one text, with everything else behind the gear:
+A Chrome MV3 extension (plain `.js`, no build step). Since brief 020 the toolbar popup
+(`popup.html`) is a **launcher**: it says whether the server answers and whether it holds a
+Higgsfield login, and has two buttons — 「開啟完整介面」 and ⚙. Both open **the full page**
+(`app.html`, a tab of its own; ⚙ opens it on the settings, `app.html#settings`, which is also
+the extension's options page). A generation runs in that tab, so closing the popup does not
+interrupt it. Where the text below says "the popup", it now means that page: one flow of two
+steps that share one text, with everything else behind the gear:
 
-1. **抓出文本** — "抓取全章" puts the page's text into the box (the selection if there is one,
+1. **抓出文本** — the page that is grabbed is the one you were on when you last clicked the
+   ViVid toolbar icon (the full page is a tab itself, so it cannot mean "the current tab").
+   "抓取全章" puts the page's text into the box (the selection if there is one,
    else the article, else the best text container, else the page body — cut at 50 000
    characters); "抓取頁面文字" takes the first 2000 only. Paragraph breaks are kept. Or paste
    / edit the text yourself.
@@ -532,12 +560,14 @@ that, and nothing else does.
   `ip_detected` and `canceled` → a failed scene with its reason; the queue and pipeline
   states (`pending`, `waiting`, `queued`; `dna`, `script`, `visuals`, `vision`, `flow`,
   `ip_detect`) → `queued` / `running`.
-- **The model is Higgsfield's choice** (`auto`): the Wan 3.0 model the popup names is the
+- **The model is Higgsfield's choice** (`auto`) unless you pick one of the account's models in
+  the settings (brief 020, next section): the Wan 3.0 model the popup names is the
   API's, and is not passed on. **解析度 does not apply** — the tool has no such field. 每段秒數
   is sent as a whole number of seconds. The 2–30 s limit the popup enforces is Wan 3.0's; what
   `auto` accepts is Higgsfield's to say, and a duration it refuses comes back as that scene's error.
-- **Cost**: the tool answers in Higgsfield credits, not USD. ViVid shows no figure —
-  `費用以 Higgsfield 帳單為準`, as with the API key.
+- **Cost**: the tool answers in Higgsfield credits, not USD. ViVid makes no price of it —
+  `費用以 Higgsfield 帳單為準`, as with the API key; since brief 020 the confirm step adds what
+  Higgsfield itself quotes, in credits (next section).
 - **Which one is used**: an `apiKey` in the request → the API (`provider: "higgsfield"` in the
   answer). No `apiKey` and a login → the account (`provider: "higgsfield-mcp"`). The popup
   never sends a key while the server says it is logged in, so a key saved long ago cannot
@@ -557,7 +587,8 @@ that, and nothing else does.
   and any program on this machine (`curl`), can generate with the login while it is held —
   the server cannot tell ViVid's popup from another extension. Log out when that matters.
 - **Only the four fields.** With the login, `POST /generate` takes the prompt, `durationSec`
-  and `aspectRatio` from the request and nothing else: the model is always `auto`, and
+  and `aspectRatio` from the request and nothing else: the model is `auto` or an id the server
+  has checked against the account's list (`account.model`, brief 020), and
   `providerOptions` is not passed on (with an API key it still is — that request is on the
   caller's own bill). `imageUrl` is a `400`: text-to-video only.
 
@@ -587,6 +618,87 @@ may be a function, asked before every call. One MCP session per token, reused; a
 server has forgotten (`404`) is opened again once. The server builds one instance when the
 built-in `higgsfield` adapter is on and hands it `oauth.accessToken()`; `createServer({ mcp:
 { url } })` points it elsewhere — the tests use that, and nothing else does.
+
+## The full page and the account's tools (brief 020)
+
+**Logged in → pick a model, see the credits before you start, send a chapter as one batch,
+and give every clip the same character image.**
+
+> **Not run against the real service — and the six new tools are spoken by guess.** No
+> `tools/call` was sent to Higgsfield and no credit was spent. Worse than brief 019: the
+> argument and answer shapes of `generate_video_batch`, `models_explore`,
+> `estimate_video_cost`, `balance`, `media_upload` and `media_confirm` are recorded nowhere in
+> this repo (brief 019 recorded `generate_video` and `jobs_wait` only). What is sent is one
+> table, `TOOL_ARGUMENTS` in `packages/providers/src/higgsfield-mcp.ts`; answers are read
+> leniently. **Before the first real use, compare that table with `GET /mcp/tools`** (each
+> tool's `inputSchema`) and correct it. A wrong shape is refused by Higgsfield before anything
+> is generated, and its reason is what you will see. The run report lists every assumption.
+
+**Using it**
+
+1. Click the ViVid icon on the page you are reading, then 「開啟完整介面」.
+2. ⚙ → log in (brief 017). Under the account, two things appear:
+   - **模型** — `auto`, or one of the account's video models with what it is for.
+   - **角色參考圖** — choose one image (`image/*`, at most 10 MB). 「生成時使用角色參考圖」
+     switches it on for every clip; 「移除」 forgets it.
+3. "製作影片" → the confirm step shows `預計 X credits／剩餘 Y` under
+   `N 段・費用以 Higgsfield 帳單為準`. Then "開始生成", as ever.
+
+**What happens**
+
+- **Model.** The list is the account's own (`models_explore` `{action: "list", type:
+  "video"}`), kept by the server for 5 minutes per login. The id you picked travels as
+  `account.model`; the server passes it to `generate_video` only if it is on that list — an
+  unknown id is a `400` (`未知的 Higgsfield 模型 …`) and nothing is generated. A saved model
+  the account no longer lists stays selected, marked `（不在目前的清單裡）`, with a line under
+  it saying generation will be refused until you pick again. 解析度 still does not apply.
+- **Batch.** A scene plan generated by login is submitted with `generate_video_batch`, 12
+  clips to a call at most (20 scenes: 12 + 8). Each scene is matched to its job by the `index`
+  the tool gives, and from then on is polled, regenerated and stitched exactly as before.
+  **No scene is dropped**: a clip the answer has no job for becomes a failed scene whose error
+  says it may or may not have been started. A call that is refused fails its 12 scenes with
+  Higgsfield's reason (the next group is still tried). Only when the MCP server says the tool
+  does not exist are the scenes sent one by one with `generate_video`. 快速單支, 重生 and the
+  API key are single-clip, as before.
+- **Credits.** `POST /quote` asks `estimate_video_cost` once per distinct clip length and
+  multiplies; `GET /credits` asks `balance`. Both are Higgsfield's numbers, in credits — no
+  USD is derived. A quote submits no job. When the balance is below the quote the line says
+  so and 開始生成 stays enabled: ViVid never buys credits and never blocks you. If the quote
+  cannot be read the line says why (`讀不到 credits 預計用量：…`); if only the balance cannot,
+  the quote is shown alone. Generation is unaffected either way.
+- **Character image.** The page sends the file to the server (`POST /character`); the server
+  calls `media_upload`, PUTs the bytes to the upload URL it returns (without the token), calls
+  `media_confirm`, and keeps the **media id** — in memory, for this login only. The image is
+  never written to disk here, and the browser is told only that there is one, its type and
+  size. With the switch on, every clip carries `params.medias: [{"value": "<media id>",
+  "role": "image"}]`; a URL is never sent, and a request cannot name an image of its own.
+  Logging out, a new login, or a server restart forgets it — upload it again.
+- **Who may ask.** The four routes follow the rule of generation by login: this machine, a
+  loopback `Host`, and — from a browser — the extension or the server's own page. The same
+  open point as brief 019 remains: any installed extension that may reach `127.0.0.1` can use
+  them while a login is held.
+
+**When it fails**
+
+- `找不到要抓取的頁面：請切到那個頁面，按一下工具列的 ViVid 圖示，再回到這裡抓取` → the full
+  page does not know which tab to read, or that tab has moved on. Do as it says.
+- `讀不到模型清單：…` under the model select → `models_explore` could not be read (or answered
+  in a shape the adapter does not know). `auto` still works.
+- `未知的 Higgsfield 模型 "…"` → the saved model is not on the account's list any more. Pick
+  again in the settings.
+- `沒有角色參考圖：請先在設定上傳一張，或取消「生成時使用角色參考圖」` → the switch is on but
+  the server holds no image (it restarted, or the login changed).
+- A scene fails with `generate_video_batch gave no job for this clip (4 of 12) — it may or
+  may not have been started …` → check the Higgsfield account before pressing 重生.
+- Every scene of a group fails with the same Higgsfield sentence → the batch call was
+  refused (credits, or an argument shape this build guessed wrong — see the warning above).
+- A regenerated scene has no character image after you logged out and in again → by design:
+  the media id belonged to the earlier login.
+
+For developers: `HiggsfieldMcpProvider` gained `submitBatch(requests)`, `listModels()`,
+`estimateCredits(request)`, `balance()` and `uploadImage(bytes, contentType)` — none of them
+part of the `VideoProvider` contract (`types.ts` is unchanged). `createServer({
+modelListTtlMs })` sets how long the model list is trusted (tests use `0`).
 
 ## Zero keys: everything on one DGX Spark
 

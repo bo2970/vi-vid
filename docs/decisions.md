@@ -3,6 +3,55 @@
 Product and design calls for ViVid, newest first. The owner makes these calls; agents record
 them here so briefs can cite them.
 
+## 2026-12-30 — The popup is a launcher; the full page holds the flow and the login's tools (brief 020)
+
+Owner decision, verbatim: 「一次做完吧」 — the full-page shell and the Higgsfield tool controls
+in one milestone. Frozen in the brief:
+
+- **Popup = launcher.** `popup.html` shows the connection and the login, 「開啟完整介面」 and ⚙.
+  The two cards and the settings live in `app.html`, a tab of its own (also the options page:
+  `options_ui` → `app.html#settings`, `open_in_tab`). Both load the same `popup.js`; nothing
+  is duplicated. A generation is polled by the tab, so the popup closing does not end it.
+- **Model**: a select filled from `models_explore` (`{action: "list", type: "video"}`),
+  default `auto`. The server checks the id against the list it read for this login (kept 5
+  minutes) and refuses any other — brief 019's rule stands: nothing of the caller's reaches
+  the tool unchecked, and `providerOptions` is still not passed on.
+- **Batch**: by login, `/batches` uses `generate_video_batch`, 12 clips to a call at most;
+  jobs are matched to scenes by `index`; no scene may be dropped silently. Other providers and
+  the API key keep the serial path.
+- **Credits, not USD**: `POST /quote` → `estimate_video_cost`, `GET /credits` → `balance`;
+  shown as 「預計 X credits／剩餘 Y」 next to 「費用以 Higgsfield 帳單為準」. A quote submits
+  nothing. A balance below the quote warns and does not block; nothing is ever purchased.
+- **Character reference image**: one image (`image/*`, ≤ 10 MB) → `media_upload`, PUT,
+  `media_confirm` → a media id held in the server's memory for the login. Generations send
+  `params.medias: [{value: media_id, role: "image"}]` — never a URL. No bytes on disk; gone on
+  logout.
+- **Deferred to brief 022**: the LLM-dependent presets (`/character-sheet`, `/video-montage`,
+  `/short-drama`).
+
+Calls the coding agent made where the brief was silent or could not be followed to the letter
+(for the owner to confirm or overturn — details in the brief 020 run report):
+
+- **Tool shapes are guesses.** The brief points to brief 019 for the tool list, but 019
+  recorded only `generate_video` and `jobs_wait`. The six new tools are spoken from one table
+  (`TOOL_ARGUMENTS`) and read leniently; they must be checked against `GET /mcp/tools` before
+  the first live use.
+- **Fallback only when the batch tool does not exist.** A brief 019 server test (not this
+  brief's to edit) pins a 5-scene login batch as five `generate_video` calls against an MCP
+  stand-in with no batch tool. So: "the MCP server says there is no such tool" → the scenes go
+  one by one; a refusal or a bad argument does **not** fall back — it fails those scenes with
+  the reason, since retrying clip by clip could bill twice.
+- **Which page is grabbed.** The full page is a tab, so "the active tab" is itself. The
+  launcher records the tab it was opened on (`sourceTab` in `chrome.storage.local`) and the
+  full page grabs from that one.
+- **Route names**: `GET /mcp/models`, `POST /quote`, `GET /credits`, `GET|POST|DELETE
+  /character`; the choice travels in the body as `account: {model?, image?}`, sent only when
+  it is not the default — a default request is byte-for-byte what brief 019 sent.
+- **A regenerated scene keeps its batch's model and image — but not across logins**: after a
+  logout the media id is not sent for the next login.
+- **The quote assumes a clip's cost does not depend on its words**: one estimate per distinct
+  clip length, multiplied.
+
 ## 2026-12-30 — Logged in means no API key: generation goes through the account's MCP session
 
 The owner's problem (brief 019), verbatim: 「我登入了為什麼強制輸入 API token」. Brief 017 built
