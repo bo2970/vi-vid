@@ -1,0 +1,9 @@
+{
+  "client_id": "https://bo2970.github.io/vi-vid/.well-known/higgsfield-client.json",
+  "client_name": "ViVid",
+  "client_uri": "https://github.com/bo2970/vi-vid",
+  "redirect_uris": ["http://127.0.0.1:8787/oauth/callback"],
+  "grant_types": ["authorization_code", "refresh_token"],
+  "response_types": ["code"],
+  "token_endpoint_auth_method": "none"
+}
