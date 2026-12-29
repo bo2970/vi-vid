@@ -8,6 +8,8 @@ import {
   CLOUD_LLM_MODEL,
   DEFAULT_PROVIDER,
   DEFAULT_SERVER_URL,
+  HIGGSFIELD,
+  HIGGSFIELD_LIMITS,
   LOCAL_LLM_BASE_URL,
   LOCAL_LLM_MODEL,
   LOCAL_PROVIDERS,
@@ -22,6 +24,7 @@ import {
   cancelModelDownload,
   clipText,
   composePrompt,
+  costNote,
   createBatch,
   deleteScene,
   describeDownload,
@@ -38,6 +41,7 @@ import {
   hostPattern,
   isLocal,
   isLoopbackUrl,
+  keyFieldFor,
   listModels,
   llmDefaults,
   maskKey,
@@ -74,6 +78,9 @@ const CHAPTER_KEY = "chapterDraft";
 const SINGLE_KEY = "singleJob";
 
 const NEED_VIDEO_KEY = "還沒有影片 API key：請貼在這裡，按「完成」後再試一次。";
+const NEED_HIGGSFIELD_KEY = "還沒有 Higgsfield 憑證：請把 keyId:secret 貼在這裡，按「完成」後再試一次。";
+/** The fields that hold a secret: shown masked, each with a button that removes it. */
+const KEY_IDS = ["apiKey", "llmApiKey", "higgsfieldKey"];
 const NEED_LLM_KEY =
   "這個文字 LLM 不在這台機器上，需要 API key：請貼在這裡，按「完成」後再試一次。（改用本機 LLM 就不需要：按 Base URL 下面的「本機（Ollama）」。）";
 /** Under a local plan's estimate: where the numbers come from, and what the wait is like. */
@@ -183,7 +190,8 @@ async function restore() {
 
 /** Fill the model suggestions for the selected provider and switch to its default model. */
 function useProvider() {
-  const models = MODELS[$("provider").value] ?? [];
+  const provider = $("provider").value;
+  const models = MODELS[provider] ?? [];
   const list = $("models");
   list.textContent = "";
   for (const model of models) {
@@ -192,15 +200,28 @@ function useProvider() {
     list.appendChild(option);
   }
   $("model").value = models[0] ?? "";
-  $("providerName").textContent = $("provider").value;
+  $("providerName").textContent = provider;
   // A local provider has no video key to ask for, and one fixed frame.
-  const local = isLocal($("provider").value);
+  const local = isLocal(provider);
   $("videoKeyField").hidden = local;
   $("localNote").hidden = !local;
   $("resolution").disabled = local;
-  $("duration").max = local ? "5" : "";
+  // Higgsfield has a credential of its own (keyId:secret): its field takes the place of the shared video key.
+  const higgsfield = provider === HIGGSFIELD;
+  $("sharedKeyField").hidden = higgsfield;
+  $("higgsfieldKeyField").hidden = !higgsfield;
+  $("duration").min = higgsfield ? String(HIGGSFIELD_LIMITS.minDurationSec) : "1";
+  $("duration").max = local ? "5" : higgsfield ? String(HIGGSFIELD_LIMITS.maxDurationSec) : "";
   // Its models are files on the server's machine: the block that loads them by Hugging Face link.
   $("localModels").hidden = !local;
+  // What 全本機模式 said about itself is not true of a cloud API.
+  $("localStackStatus").hidden = higgsfield;
+}
+
+/** The credential of the selected video provider, as typed: `""` for a local one, which has none. */
+function videoKey(provider) {
+  const id = keyFieldFor(provider);
+  return id === "" ? "" : $(id).value;
 }
 
 /** Open the settings view; with `focusId`, on that field, and with `notice` saying why. */
@@ -243,7 +264,7 @@ function requireKey(id, notice) {
 
 /** A stored key shows as 「已儲存 ••••末四碼」 with a button that removes it. A local LLM has no key field at all. */
 function updateKeys() {
-  for (const id of ["apiKey", "llmApiKey"]) {
+  for (const id of KEY_IDS) {
     const masked = maskKey($(id).value);
     $(`${id}Saved`).textContent = masked === "" ? "尚未設定" : `已儲存 ${masked}`;
     $(`${id}Clear`).hidden = masked === "";
@@ -253,6 +274,10 @@ function updateKeys() {
   const localLlm = isLoopbackUrl(llmDefaults({ llmApiKey: $("llmApiKey").value, llmBaseUrl: $("llmBaseUrl").value }).baseUrl);
   $("llmKeyField").hidden = localLlm;
   $("llmLocalNote").hidden = !localLlm;
+  if ($("provider").value === HIGGSFIELD) {
+    // The scene prompts go to Higgsfield: "the text does not leave this machine" would not be the whole story.
+    $("llmLocalNote").hidden = true;
+  }
 }
 
 /** Fill the text-LLM fields with a preset and keep them. */
@@ -472,7 +497,7 @@ function updateMode() {
       : "本機・$0・預估時間依秒數而定";
   } else if (single) {
     const cost = estimateCost([0], provider, $("duration").value, $("resolution").value);
-    $("estimate").textContent = cost === undefined ? "費用依模型而定" : `預估 ≈$${cost.toFixed(2)}（一支短片）`;
+    $("estimate").textContent = cost === undefined ? costNote(provider) || "費用依模型而定" : `預估 ≈$${cost.toFixed(2)}（一支短片）`;
   } else if (isLocal(provider)) {
     $("estimate").textContent = chapter.planned ? "" : "產生分鏡只會呼叫文字 LLM；影片要等你確認預估時間、按下「開始生成」才開始。";
   } else {
@@ -534,17 +559,21 @@ function showCost(job) {
     $("cost").textContent = "花費：本機・$0";
     return;
   }
+  if (costNote(job.provider) !== "") {
+    $("cost").textContent = costNote(job.provider); // no figure is reported, and none is made up
+    return;
+  }
   $("cost").textContent = typeof job.costUsd === "number" ? `花費：$${job.costUsd}（USD）` : "花費：供應商未回報";
 }
 
 async function startSingle() {
   const provider = $("provider").value;
-  if (!isLocal(provider) && !requireKey("apiKey", NEED_VIDEO_KEY)) {
+  if (provider === HIGGSFIELD ? !requireKey("higgsfieldKey", NEED_HIGGSFIELD_KEY) : !isLocal(provider) && !requireKey("apiKey", NEED_VIDEO_KEY)) {
     return;
   }
   // A local clip takes minutes, not seconds: the wait follows its estimate.
   const waitMs = waitBudgetMs(estimateTime([0], provider, $("duration").value), SINGLE_TIMEOUT_MS);
-  const body = buildGenerateBody(provider, $("apiKey").value, {
+  const body = buildGenerateBody(provider, videoKey(provider), {
     model: $("model").value,
     prompt: composePrompt(clipText($("mainText").value.trim(), SINGLE_CHARS), $("notes").value),
     duration: $("duration").value,
@@ -574,6 +603,8 @@ async function watchSingle(base, submitted, started, waitMs = SINGLE_TIMEOUT_MS)
       job = await pollUntilDone(base, job.id, fetch, {
         intervalMs: POLL_MS,
         timeoutMs: waitMs,
+        // A provider that reports no cost is not waited on for one.
+        maxCostPolls: costNote(job.provider) === "" ? undefined : 0,
         onUpdate(update) {
           if (update.status === "succeeded") {
             // Play as soon as the clip is ready; the cost may settle a few polls later.
@@ -720,7 +751,7 @@ function updatePlanHeader() {
     return;
   }
   const cost = estimateCost(chapter.scenes, provider, $("duration").value, $("resolution").value);
-  const estimate = cost === undefined ? "費用依模型而定" : `預估 ≈$${cost.toFixed(2)}`;
+  const estimate = cost === undefined ? costNote(provider) || "費用依模型而定" : `預估 ≈$${cost.toFixed(2)}`;
   $("planHeader").textContent = `${chapter.scenes.length} 段・${estimate}`;
 }
 
@@ -899,7 +930,7 @@ async function makePlan() {
   $("planDetails").open = false;
   saveChapter();
   renderPlan();
-  const what = isLocal($("provider").value) ? "預估時間" : "預估費用";
+  const what = isLocal($("provider").value) ? "預估時間" : costNote($("provider").value) !== "" ? "費用說明" : "預估費用";
   show($("chapterStatus"), `分鏡好了：確認段數和${what}後按「開始生成」。要改內容可以展開「分鏡」。`);
 }
 
@@ -916,11 +947,11 @@ async function startBatch() {
   }
   // Provider, key, model, duration and resolution come from the settings, validated like a single clip's.
   const provider = $("provider").value;
-  if (!isLocal(provider) && !requireKey("apiKey", NEED_VIDEO_KEY)) {
+  if (provider === HIGGSFIELD ? !requireKey("higgsfieldKey", NEED_HIGGSFIELD_KEY) : !isLocal(provider) && !requireKey("apiKey", NEED_VIDEO_KEY)) {
     return;
   }
   const built = chapter.scenes.map((scene) =>
-    buildGenerateBody(provider, $("apiKey").value, {
+    buildGenerateBody(provider, videoKey(provider), {
       model: $("model").value,
       prompt: scene.prompt,
       duration: $("duration").value,
@@ -1170,7 +1201,7 @@ $("checkHealth").addEventListener("click", async () => {
 $("serverUrl").addEventListener("input", updateServerNote);
 $("serverUrl").addEventListener("change", checkHealth);
 $("serverUrl").addEventListener("change", refreshModels);
-for (const id of ["apiKey", "llmApiKey"]) {
+for (const id of KEY_IDS) {
   $(id).addEventListener("input", updateKeys);
   $(`${id}Clear`).addEventListener("click", () => clearKey(id));
 }
@@ -1184,6 +1215,12 @@ $("hfCancel").addEventListener("click", stopModelDownload);
 $("provider").addEventListener("change", () => {
   useProvider();
   saveField("model"); // the provider's default model replaced whatever was saved
+  if ($("provider").value === HIGGSFIELD) {
+    // Wan 3.0 on Higgsfield starts at 5 s a clip; any length from 2 to 30 s can be typed over it.
+    $("duration").value = String(HIGGSFIELD_LIMITS.defaultDurationSec);
+    saveField("duration");
+  }
+  updateKeys(); // the local-LLM note follows the provider as well
   refreshModels();
 });
 // The estimates follow the provider, the duration and the resolution.

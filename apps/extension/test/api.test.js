@@ -527,6 +527,7 @@ test("the persisted fields are the six legacy keys, the settings and the draft �
     "model",
     "duration",
     "resolution",
+    "higgsfieldKey", // brief 015: the Higgsfield credential, a setting of its own
     "mainText",
     "notes",
     "quickSingle",
@@ -619,7 +620,7 @@ test("comfy is a local provider with one model; the cloud path stays the default
     assert.equal(isLocal(provider), false, String(provider));
   }
   assert.deepEqual(MODELS.comfy, [COMFY_MODEL]);
-  assert.deepEqual(Object.keys(MODELS), ["fal", "pika", "comfy"]);
+  assert.deepEqual(Object.keys(MODELS), ["fal", "pika", "comfy", "higgsfield"]); // + higgsfield (brief 015)
   assert.equal(DEFAULT_PROVIDER, "pika");
 });
 
@@ -1079,8 +1080,12 @@ test("the settings: no key field for a local LLM, none for local video, a link b
   assert.match(POPUP_HTML, /不內建、不推薦、也不會下載任何無審查模型/);
   assert.match(POPUP_HTML, /法律與道德責任由使用者自負/);
 
-  // Exactly two password fields in the whole popup — the two cloud keys — and still two cards.
-  assert.equal(POPUP_HTML.split('type="password"').length - 1, 2);
+  // Exactly three password fields in the whole popup — the two cloud keys and, since brief 015,
+  // the Higgsfield credential — and still two cards.
+  assert.equal(POPUP_HTML.split('type="password"').length - 1, 3);
+  for (const id of ["apiKey", "llmApiKey", "higgsfieldKey"]) {
+    assert.match(POPUP_HTML, new RegExp(`<input id="${id}" type="password"`));
+  }
   assert.equal(POPUP_HTML.split("<section").length - 1, 2);
   assert.equal(POPUP_HTML.split('class="card"').length - 1, 2);
   // Nothing new is asked of Chrome: the popup talks to the server, and the server to Hugging Face.
@@ -1414,4 +1419,434 @@ test("an emptied Base URL means the same thing now and on the next open — neve
   await keyless.$("makeVideo").fire("click");
   await keyless.settle();
   assert.deepEqual(keyless.requests.find((request) => request.path === "/split")?.body.llm, { baseUrl: LOCAL_LLM_BASE_URL, model: "m" });
+});
+
+// ---- Higgsfield API provider: BYOK, Wan 3.0 text-to-video (brief 015) -------------------------------
+
+import {
+  HIGGSFIELD,
+  HIGGSFIELD_COST_NOTE,
+  HIGGSFIELD_LIMITS as POPUP_HIGGSFIELD_LIMITS,
+  costNote,
+  isHiggsfieldKey,
+  keyFieldFor,
+} from "../api.js";
+// The adapter's own numbers and rule, to keep the popup's copies honest.
+import {
+  HIGGSFIELD_DEFAULTS,
+  HIGGSFIELD_LIMITS,
+  HIGGSFIELD_MODEL,
+  parseHiggsfieldCredential,
+} from "../../../packages/providers/src/higgsfield.ts";
+
+// Not real: made up for these tests.
+const HF_CREDENTIAL = "hf-test-key-id-0001:hf-test-SECRET-not-a-real-one-9f3c";
+const HF_FIELDS = { model: "alibaba/wan-3.0/text-to-video", prompt: "a cat walks in", duration: "5", resolution: "480p" };
+const API_JS_SOURCE = readFileSync(new URL("../api.js", import.meta.url), "utf8");
+
+test("higgsfield is a cloud provider with one model and a credential field of its own; the default provider is still pika", () => {
+  assert.equal(HIGGSFIELD, "higgsfield");
+  assert.deepEqual(MODELS.higgsfield, [HIGGSFIELD_MODEL]);
+  assert.deepEqual(MODELS.higgsfield, ["alibaba/wan-3.0/text-to-video"]);
+  assert.equal(DEFAULT_PROVIDER, "pika");
+  assert.equal(isLocal("higgsfield"), false);
+  assert.deepEqual(LOCAL_PROVIDERS, ["comfy"]);
+
+  // Its credential is a setting of its own; the six legacy keys keep their names and their order.
+  assert.equal(keyFieldFor("higgsfield"), "higgsfieldKey");
+  assert.equal(keyFieldFor("pika"), "apiKey");
+  assert.equal(keyFieldFor("fal"), "apiKey");
+  assert.equal(keyFieldFor("comfy"), "");
+  assert.ok(SETTINGS_FIELDS.includes("higgsfieldKey"));
+  assert.ok(PERSISTED.includes("higgsfieldKey"));
+  assert.deepEqual(PERSISTED.slice(0, 6), LEGACY_FIELDS);
+
+  // The limits are the adapter's; the popup starts a clip at the adapter's default length.
+  assert.equal(POPUP_HIGGSFIELD_LIMITS.minDurationSec, HIGGSFIELD_LIMITS.minDurationSec);
+  assert.equal(POPUP_HIGGSFIELD_LIMITS.maxDurationSec, HIGGSFIELD_LIMITS.maxDurationSec);
+  assert.deepEqual(POPUP_HIGGSFIELD_LIMITS.resolutions, [...HIGGSFIELD_LIMITS.resolutions]);
+  assert.equal(POPUP_HIGGSFIELD_LIMITS.defaultDurationSec, HIGGSFIELD_DEFAULTS.durationSec);
+  assert.deepEqual([POPUP_HIGGSFIELD_LIMITS.minDurationSec, POPUP_HIGGSFIELD_LIMITS.maxDurationSec, POPUP_HIGGSFIELD_LIMITS.defaultDurationSec], [2, 30, 5]);
+
+  // No price is estimated and none is made up: the popup says where the bill is.
+  assert.equal(HIGGSFIELD_COST_NOTE, "費用以 Higgsfield 帳單為準");
+  assert.equal(costNote("higgsfield"), "費用以 Higgsfield 帳單為準");
+  for (const provider of ["pika", "fal", "comfy", "", undefined]) {
+    assert.equal(costNote(provider), "", String(provider));
+  }
+  for (const resolution of ["480p", "720p", "1080p"]) {
+    assert.equal(estimateCost(scenesOf(3), "higgsfield", 5, resolution), undefined);
+  }
+  assert.equal(estimateTime(scenesOf(3), "higgsfield", 5), undefined);
+});
+
+test("isHiggsfieldKey: the popup and the adapter agree on what a keyId:secret is", () => {
+  const samples = [
+    HF_CREDENTIAL,
+    `  ${HF_CREDENTIAL}  `,
+    "id:secret",
+    "id:sec:ret",
+    "a:b",
+    "",
+    "   ",
+    "no-colon-at-all",
+    ":secret-without-an-id",
+    "id-without-a-secret:",
+    ":",
+    "id: secret",
+    "i d:secret",
+    "id:sec ret",
+    "id:secret\r\nX-Injected: 1",
+    "id:金鑰",
+    "識別:secret",
+    undefined,
+    null,
+  ];
+  for (const sample of samples) {
+    let adapterAccepts = true;
+    try {
+      parseHiggsfieldCredential(sample);
+    } catch {
+      adapterAccepts = false;
+    }
+    assert.equal(isHiggsfieldKey(sample), adapterAccepts, JSON.stringify(sample));
+  }
+  assert.equal(isHiggsfieldKey(HF_CREDENTIAL), true);
+  assert.equal(isHiggsfieldKey("no-colon-at-all"), false);
+});
+
+test("buildGenerateBody for higgsfield: the credential goes out as apiKey; a malformed one, and anything outside Wan 3.0's limits, stops here", () => {
+  assert.deepEqual(buildGenerateBody("higgsfield", `  ${HF_CREDENTIAL} `, HF_FIELDS), {
+    provider: "higgsfield",
+    apiKey: HF_CREDENTIAL,
+    request: { model: "alibaba/wan-3.0/text-to-video", prompt: "a cat walks in", durationSec: 5, resolution: "480p" },
+  });
+  // Every resolution of the select, and both ends of the duration.
+  for (const resolution of ["480p", "720p", "1080p"]) {
+    assert.equal(buildGenerateBody("higgsfield", HF_CREDENTIAL, { ...HF_FIELDS, resolution }).request.resolution, resolution);
+  }
+  assert.equal(buildGenerateBody("higgsfield", HF_CREDENTIAL, { ...HF_FIELDS, duration: "2" }).request.durationSec, 2);
+  assert.equal(buildGenerateBody("higgsfield", HF_CREDENTIAL, { ...HF_FIELDS, duration: 30 }).request.durationSec, 30);
+  // An emptied duration or resolution is left out: the adapter's defaults apply (5 s, 480p).
+  assert.deepEqual(buildGenerateBody("higgsfield", HF_CREDENTIAL, { ...HF_FIELDS, duration: "", resolution: "" }).request, {
+    model: "alibaba/wan-3.0/text-to-video",
+    prompt: "a cat walks in",
+  });
+
+  assert.throws(() => buildGenerateBody("higgsfield", "", HF_FIELDS), /API key is required/);
+  for (const malformed of ["hf-test-SECRET-not-a-real-one-9f3c", ":hf-test-SECRET-not-a-real-one-9f3c", "hf-test-key-id-0001:", "hf-test-key-id-0001: hf-test-SECRET-x", KEY]) {
+    assert.throws(
+      () => buildGenerateBody("higgsfield", malformed, HF_FIELDS),
+      (err) => {
+        assert.match(err.message, /^Higgsfield 憑證格式不對：應為 keyId:secret/);
+        // The message says what is wrong without repeating what was typed.
+        assert.equal(err.message.includes("SECRET"), false);
+        assert.equal(err.message.includes(malformed), false);
+        return true;
+      },
+      malformed,
+    );
+  }
+  for (const duration of ["1", "1.9", "30.5", "31", "600"]) {
+    assert.throws(() => buildGenerateBody("higgsfield", HF_CREDENTIAL, { ...HF_FIELDS, duration }), /每段秒數必須在 2 到 30 秒之間/, duration);
+  }
+  assert.throws(() => buildGenerateBody("higgsfield", HF_CREDENTIAL, { ...HF_FIELDS, duration: "0" }), /duration must be a positive number/);
+  assert.throws(() => buildGenerateBody("higgsfield", HF_CREDENTIAL, { ...HF_FIELDS, resolution: "4k" }), /解析度只有 480p、720p、1080p/);
+  assert.throws(() => buildGenerateBody("higgsfield", HF_CREDENTIAL, { ...HF_FIELDS, model: "pika/pika-2.5/text-to-video" }), /Higgsfield 只支援 alibaba\/wan-3\.0\/text-to-video/);
+  assert.throws(() => buildGenerateBody("higgsfield", HF_CREDENTIAL, { ...HF_FIELDS, prompt: " " }), /請輸入本文或補充說明/);
+
+  // The other providers are not held to any of this: same key rule, same fields as before.
+  assert.deepEqual(buildGenerateBody("pika", KEY, { ...FIELDS, duration: "45", resolution: "4k" }).request, {
+    model: FIELDS.model,
+    prompt: FIELDS.prompt,
+    durationSec: 45,
+    resolution: "4k",
+  });
+  // And a Higgsfield credential never rides along to the local machine.
+  const local = buildGenerateBody("comfy", HF_CREDENTIAL, { model: "wan2.2-ti2v-5b", prompt: "a cat walks in", duration: "5", resolution: "480p" });
+  assert.deepEqual(local, { provider: "comfy", request: { model: "wan2.2-ti2v-5b", prompt: "a cat walks in", durationSec: 5 } });
+  assert.equal(JSON.stringify(local).includes("SECRET"), false);
+});
+
+test("pollUntilDone: a provider that reports no cost is not waited on for one (maxCostPolls: 0)", async () => {
+  const fetchImpl = fakeFetch([job("running"), job("succeeded", { provider: "higgsfield" })]);
+  const done = await pollUntilDone(BASE, "job-1", fetchImpl, { intervalMs: 0, maxCostPolls: 0 });
+  assert.equal(done.status, "succeeded");
+  assert.equal(done.costUsd, undefined);
+  assert.equal(fetchImpl.calls.length, 2, "it stopped at the first success: no extra polls");
+});
+
+test("the settings offer Higgsfield（Wan 3.0）: one credential field, the limits and whose bill it is — and the browser never calls Higgsfield", () => {
+  // One more option in the same select; pika is still the one selected.
+  const options = [...POPUP_HTML.slice(POPUP_HTML.indexOf('<select id="provider">')).split("</select>")[0].matchAll(/<option value="([^"]*)"( selected)?>([^<]*)<\/option>/g)];
+  assert.deepEqual(
+    options.map(([, value, selected, label]) => [value, Boolean(selected), label]),
+    [["fal", false, "fal"], ["pika", true, "pika"], ["comfy", false, "本機（ComfyUI）"], ["higgsfield", false, "Higgsfield（Wan 3.0）"]],
+  );
+
+  // The credential is one password field in one block, inside the video-key block (which a local provider hides whole).
+  const videoKey = POPUP_HTML.match(/<div id="videoKeyField">([\s\S]*?)\n  <\/div>/);
+  const block = POPUP_HTML.match(/<div id="higgsfieldKeyField" hidden>([\s\S]*?)\n    <\/div>/);
+  assert.ok(videoKey && block, "the credential field is one block");
+  assert.ok(videoKey[1].includes('<div id="higgsfieldKeyField" hidden>'));
+  assert.ok(videoKey[1].includes('<div id="sharedKeyField">'));
+  for (const id of ["higgsfieldKey", "higgsfieldKeySaved", "higgsfieldKeyClear", "higgsfieldNote"]) {
+    assert.ok(block[1].includes(`id="${id}"`), id);
+    assert.equal(POPUP_HTML.split(`id="${id}"`).length - 1, 1, id);
+  }
+  assert.equal(block[1].split("<input").length - 1, 1, "a single field: keyId:secret in one string");
+  assert.match(block[1], /<label for="higgsfieldKey">[^<]*keyId:secret[^<]*<\/label>/);
+  assert.match(block[1], /<input id="higgsfieldKey" type="password" autocomplete="off"/);
+  // The note: the limits, where the credential goes, and whose bill it is.
+  const note = block[1].match(/<div id="higgsfieldNote" class="note">([^<]*)<\/div>/)?.[1] ?? "";
+  for (const part of ["Wan 3.0", "keyId:secret", "2–30 秒", "480p／720p／1080p", "費用以 Higgsfield 帳單為準", "瀏覽器不會直接呼叫 Higgsfield"]) {
+    assert.ok(note.includes(part), part);
+  }
+  // Resolution stays a choice of the three.
+  const resolutions = [...POPUP_HTML.slice(POPUP_HTML.indexOf('<select id="resolution">')).split("</select>")[0].matchAll(/<option value="([^"]*)"/g)];
+  assert.deepEqual(resolutions.map(([, value]) => value), ["480p", "720p", "1080p"]);
+
+  // The wiring: its own field instead of the shared one; the local notes hidden; the note in place of a price.
+  assert.match(POPUP_JS, /\$\("sharedKeyField"\)\.hidden = higgsfield;/);
+  assert.match(POPUP_JS, /\$\("higgsfieldKeyField"\)\.hidden = !higgsfield;/);
+  assert.equal(POPUP_JS.split('requireKey("higgsfieldKey", NEED_HIGGSFIELD_KEY)').length - 1, 2, "asked for in both paths: single clip and batch");
+  assert.match(POPUP_JS, /costNote\(provider\) \|\| "費用依模型而定"/);
+  // The secret is only ever sent to the ViVid server: neither the popup nor the manifest knows Higgsfield's host.
+  for (const source of [POPUP_JS, API_JS_SOURCE, POPUP_HTML, JSON.stringify(MANIFEST)]) {
+    assert.equal(/higgsfield\.ai/i.test(source), false);
+  }
+  assert.deepEqual(MANIFEST.host_permissions, ["http://127.0.0.1/*", "http://localhost/*"]);
+});
+
+/** A ViVid server for the popup: `localServer()`, plus `/generate` and `/batches` answered by `extra`. */
+function serverWith(extra) {
+  const base = localServer();
+  return (request) => extra(request) ?? base(request);
+}
+
+test("popup, choosing Higgsfield: the credential field appears, the local notes go, and the credential is what /generate and /batches get", async (t) => {
+  const moderated = "rejected by Higgsfield's content moderation (nsfw) — not billed";
+  const popup = await openPopup(
+    "higgsfield",
+    { apiKey: KEY }, // a pika key from before: it must stay home
+    serverWith(({ method, path, body }) => {
+      if (method === "POST" && path === "/generate") {
+        return [201, { id: "job-h", provider: "higgsfield", status: "failed", error: moderated }];
+      }
+      if (method === "POST" && path === "/batches") {
+        return [201, { id: "batch-h", scenes: body.scenes.map((_, i) => ({ id: `s${i + 1}`, status: "failed", error: moderated })) }];
+      }
+      return undefined;
+    }),
+  );
+  t.after(popup.close);
+  const { $ } = popup;
+
+  // As installed: pika, the shared key field, nothing of Higgsfield on screen.
+  assert.equal($("provider").value, "pika");
+  assert.equal($("videoKeyField").hidden, false);
+  assert.equal($("sharedKeyField").hidden, false);
+  assert.equal($("higgsfieldKeyField").hidden, true);
+  assert.equal($("llmLocalNote").hidden, false, "a fresh install has the local LLM, and says so");
+  assert.equal($("duration").value, "3");
+
+  await $("openSettings").fire("click");
+  $("provider").value = "higgsfield";
+  await $("provider").fire("input");
+  await $("provider").fire("change");
+  await popup.settle();
+
+  // One credential field, in the place of the shared key.
+  assert.equal($("videoKeyField").hidden, false);
+  assert.equal($("sharedKeyField").hidden, true);
+  assert.equal($("higgsfieldKeyField").hidden, false);
+  // Everything about local models and the local LLM is out of sight.
+  assert.equal($("localNote").hidden, true);
+  assert.equal($("localModels").hidden, true);
+  assert.equal($("llmLocalNote").hidden, true);
+  assert.equal($("localStackStatus").hidden, true);
+  assert.equal(popup.requests.some((request) => request.path === "/models"), false, "the local model list is not even asked for");
+  // The one model, 5 s by default within 2–30 s, and the resolution still a choice.
+  assert.equal($("model").value, "alibaba/wan-3.0/text-to-video");
+  assert.equal($("duration").value, "5");
+  assert.equal($("duration").min, "2");
+  assert.equal($("duration").max, "30");
+  assert.equal($("resolution").disabled, false);
+  assert.deepEqual($("resolution").options.map((option) => option.value), ["480p", "720p", "1080p"]);
+  assert.equal(popup.storage.provider, "higgsfield");
+  assert.equal(popup.storage.model, "alibaba/wan-3.0/text-to-video");
+  assert.equal(popup.storage.duration, "5");
+  assert.equal($("higgsfieldKeySaved").textContent, "尚未設定");
+
+  // 快速單支 without a credential: the settings open on that field, and nothing is sent.
+  await $("closeSettings").fire("click");
+  $("quickSingle").checked = true;
+  await $("quickSingle").fire("change");
+  assert.equal($("estimate").textContent, "費用以 Higgsfield 帳單為準");
+  $("mainText").value = "a cat walks in";
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  assert.equal($("settingsView").hidden, false);
+  assert.match($("settingsNotice").textContent, /還沒有 Higgsfield 憑證：請把 keyId:secret 貼在這裡/);
+  assert.equal(popup.requests.some((request) => request.path === "/generate"), false);
+
+  // Paste it: kept under its own storage key, shown masked.
+  $("higgsfieldKey").value = HF_CREDENTIAL;
+  await $("higgsfieldKey").fire("input");
+  assert.equal(popup.storage.higgsfieldKey, HF_CREDENTIAL);
+  assert.equal($("higgsfieldKeySaved").textContent, "已儲存 ••••9f3c");
+  assert.equal($("higgsfieldKeyClear").hidden, false);
+  assert.equal(popup.storage.apiKey, KEY, "the shared video key is not touched");
+
+  await $("closeSettings").fire("click");
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  const generated = popup.requests.filter((request) => request.path === "/generate");
+  assert.deepEqual(generated, [{
+    method: "POST",
+    path: "/generate",
+    body: {
+      provider: "higgsfield",
+      apiKey: HF_CREDENTIAL,
+      request: { model: "alibaba/wan-3.0/text-to-video", prompt: "a cat walks in", durationSec: 5, resolution: "480p" },
+    },
+  }]);
+  // A job the provider failed is shown as that, with its reason.
+  assert.equal($("status").textContent, `failed：${moderated}`);
+
+  // 整章: the confirm step shows the note in the place of a price, and the batch carries the credential.
+  $("quickSingle").checked = false;
+  await $("quickSingle").fire("change");
+  $("resolution").value = "1080p";
+  await $("resolution").fire("change");
+  $("mainText").value = SPLIT_BODY.text;
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  assert.equal($("planHeader").textContent, "2 段・費用以 Higgsfield 帳單為準");
+  assert.match($("chapterStatus").textContent, /^分鏡好了：確認段數和費用說明後按「開始生成」/);
+  assert.equal(popup.requests.some((request) => request.path === "/batches"), false, "a plan is only a plan until 開始生成");
+  await $("startBatch").fire("click");
+  await popup.settle();
+  const batches = popup.requests.filter((request) => request.path === "/batches");
+  assert.deepEqual(batches, [{
+    method: "POST",
+    path: "/batches",
+    body: {
+      provider: "higgsfield",
+      apiKey: HF_CREDENTIAL,
+      model: "alibaba/wan-3.0/text-to-video",
+      scenes: PLAN.scenes.map(({ prompt }) => ({ prompt, durationSec: 5, resolution: "1080p" })),
+    },
+  }]);
+
+  // The credential went to /generate and /batches only; the pika key went nowhere.
+  for (const request of popup.requests) {
+    const carries = JSON.stringify(request).includes("hf-test-SECRET");
+    assert.equal(carries, request.path === "/generate" || request.path === "/batches", `${request.method} ${request.path}`);
+    assert.equal(JSON.stringify(request).includes(KEY), false, `${request.method} ${request.path}`);
+  }
+
+  // A malformed credential is caught in the popup: an error on screen, nothing sent.
+  $("higgsfieldKey").value = "hf-test-SECRET-with-no-key-id";
+  await $("higgsfieldKey").fire("input");
+  const before = popup.requests.length;
+  await $("startBatch").fire("click");
+  await popup.settle();
+  assert.equal(popup.requests.length, before);
+  assert.match($("chapterStatus").textContent, /^錯誤：Higgsfield 憑證格式不對：應為 keyId:secret/);
+  assert.equal($("chapterStatus").textContent.includes("SECRET"), false);
+
+  // 清除 removes it from the field and from storage.
+  await $("higgsfieldKeyClear").fire("click");
+  assert.equal($("higgsfieldKey").value, "");
+  assert.equal(Object.hasOwn(popup.storage, "higgsfieldKey"), false);
+});
+
+test("popup, a Higgsfield install reopened: provider, credential and clip length come back, and a finished clip shows whose bill it is", async (t) => {
+  const stored = {
+    provider: "higgsfield",
+    model: "alibaba/wan-3.0/text-to-video",
+    duration: "12",
+    resolution: "720p",
+    higgsfieldKey: HF_CREDENTIAL,
+    singleJob: { id: "job-h", base: BASE, started: 0 },
+  };
+  const popup = await openPopup(
+    "higgsfield-reopened",
+    stored,
+    serverWith(({ method, path }) =>
+      method === "GET" && path === "/jobs/job-h" ? [200, { id: "job-h", provider: "higgsfield", status: "succeeded", videoUrl: "https://cdn.example.test/clip.mp4" }] : undefined,
+    ),
+  );
+  t.after(popup.close);
+  const { $ } = popup;
+
+  assert.equal($("provider").value, "higgsfield");
+  assert.equal($("higgsfieldKey").value, HF_CREDENTIAL);
+  assert.equal($("higgsfieldKeyField").hidden, false);
+  assert.equal($("sharedKeyField").hidden, true);
+  assert.equal($("llmLocalNote").hidden, true);
+  assert.equal($("localModels").hidden, true);
+  // The length the user chose is kept: 5 s is where a new choice of Higgsfield starts, not a rule.
+  assert.equal($("duration").value, "12");
+  assert.equal($("resolution").value, "720p");
+  // The last clip is back, and where a price would be the popup names the bill — no figure, no "未回報".
+  assert.equal($("status").textContent, "上次生成的短片");
+  assert.equal($("cost").textContent, "費用以 Higgsfield 帳單為準");
+  // Opening the popup asked the server about that clip and its health — and sent the credential nowhere.
+  for (const request of popup.requests) {
+    assert.equal(JSON.stringify(request).includes("hf-test"), false, `${request.method} ${request.path}`);
+  }
+});
+
+test("popup, the local path with a Higgsfield credential stored: no key of any kind is sent, for a single clip or a batch", async (t) => {
+  const stored = { provider: "comfy", model: "wan2.2-ti2v-5b", duration: "5", higgsfieldKey: HF_CREDENTIAL, apiKey: KEY, quickSingle: "1", mainText: "a cat walks in" };
+  const popup = await openPopup(
+    "higgsfield-then-local",
+    stored,
+    serverWith(({ method, path, body }) => {
+      if (method === "POST" && path === "/generate") {
+        return [201, { id: "job-l", provider: "comfy", status: "failed", error: "ComfyUI is not running" }];
+      }
+      if (method === "POST" && path === "/batches") {
+        return [201, { id: "batch-l", scenes: body.scenes.map((_, i) => ({ id: `s${i + 1}`, status: "failed", error: "ComfyUI is not running" })) }];
+      }
+      return undefined;
+    }),
+  );
+  t.after(popup.close);
+  const { $ } = popup;
+
+  // The local provider: no credential field of either kind, the local notes back.
+  assert.equal($("provider").value, "comfy");
+  assert.equal($("videoKeyField").hidden, true);
+  assert.equal($("localNote").hidden, false);
+  assert.equal($("localModels").hidden, false);
+  assert.equal($("localStackStatus").hidden, false);
+  assert.equal($("llmLocalNote").hidden, false);
+
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  assert.equal($("settingsView").hidden, true, "no key was asked for");
+  assert.deepEqual(popup.requests.filter((request) => request.path === "/generate").map((request) => request.body), [
+    { provider: "comfy", request: { model: "wan2.2-ti2v-5b", prompt: "a cat walks in", durationSec: 5 } },
+  ]);
+
+  $("quickSingle").checked = false;
+  await $("quickSingle").fire("change");
+  $("mainText").value = SPLIT_BODY.text;
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  await $("startBatch").fire("click");
+  await popup.settle();
+  assert.deepEqual(popup.requests.filter((request) => request.path === "/batches").map((request) => request.body), [
+    { provider: "comfy", model: "wan2.2-ti2v-5b", scenes: PLAN.scenes.map(({ prompt }) => ({ prompt, durationSec: 5 })) },
+  ]);
+
+  for (const request of popup.requests) {
+    const sent = JSON.stringify(request);
+    assert.equal(sent.includes("hf-test"), false, `${request.method} ${request.path}`);
+    assert.equal(sent.includes(KEY), false, `${request.method} ${request.path}`);
+    assert.equal(/apiKey/.test(sent), false, `${request.method} ${request.path}`);
+  }
 });

@@ -135,11 +135,22 @@
   <div id="localStackStatus" class="note"></div>
 
   <div id="videoKeyField">
-    <label for="apiKey">影片 API key（<span id="providerName">pika</span>）</label>
-    <input id="apiKey" type="password" autocomplete="off" spellcheck="false">
-    <div class="row saved">
-      <span id="apiKeySaved" class="note grow"></span>
-      <button id="apiKeyClear" type="button" hidden>清除</button>
+    <div id="sharedKeyField">
+      <label for="apiKey">影片 API key（<span id="providerName">pika</span>）</label>
+      <input id="apiKey" type="password" autocomplete="off" spellcheck="false">
+      <div class="row saved">
+        <span id="apiKeySaved" class="note grow"></span>
+        <button id="apiKeyClear" type="button" hidden>清除</button>
+      </div>
+    </div>
+    <div id="higgsfieldKeyField" hidden>
+      <label for="higgsfieldKey">Higgsfield API 憑證（keyId:secret）</label>
+      <input id="higgsfieldKey" type="password" autocomplete="off" spellcheck="false" placeholder="KEY_ID:KEY_SECRET">
+      <div class="row saved">
+        <span id="higgsfieldKeySaved" class="note grow"></span>
+        <button id="higgsfieldKeyClear" type="button" hidden>清除</button>
+      </div>
+      <div id="higgsfieldNote" class="note">Higgsfield（Wan 3.0 文字轉影片）：把 key id 和 key secret 用冒號接成一個字串貼上（keyId:secret）。憑證只由 Server URL 那台 server 送給 Higgsfield，瀏覽器不會直接呼叫 Higgsfield。每段 2–30 秒，解析度 480p／720p／1080p。費用以 Higgsfield 帳單為準。</div>
     </div>
   </div>
   <div id="localNote" class="bar warn" hidden>本機生成（ComfyUI・Wan2.2 TI2V-5B）：不需要影片 API key，也不計費。影片在 Server URL 那台機器上生成，一次一段，5 秒一段約 14 分鐘（估計）；文字和 prompt 會送到那台機器。畫面固定 1280×704、24 fps，每段最長 5 秒，解析度設定不適用。</div>
@@ -193,6 +204,7 @@
         <option value="fal">fal</option>
         <option value="pika" selected>pika</option>
         <option value="comfy">本機（ComfyUI）</option>
+        <option value="higgsfield">Higgsfield（Wan 3.0）</option>
       </select>
     </label>
     <label>影片 Model

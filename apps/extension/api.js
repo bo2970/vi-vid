@@ -14,6 +14,8 @@ export const MODELS = {
   ],
   // Local generation on the server's own machine (ComfyUI, Wan2.2 TI2V-5B): the one built-in workflow.
   comfy: ["wan2.2-ti2v-5b"],
+  // Higgsfield API: one endpoint, Wan 3.0 text-to-video.
+  higgsfield: ["alibaba/wan-3.0/text-to-video"],
 };
 
 export const DEFAULT_SERVER_URL = "http://127.0.0.1:8787";
@@ -28,6 +30,47 @@ export const LOCAL_PROVIDERS = ["comfy"];
 
 export function isLocal(provider) {
   return typeof provider === "string" && LOCAL_PROVIDERS.includes(provider);
+}
+
+// ---- Higgsfield API (Wan 3.0): a credential of its own, billed by Higgsfield ---------------------
+
+export const HIGGSFIELD = "higgsfield";
+/**
+ * What Wan 3.0 text-to-video takes, and the clip length the popup starts from — the same
+ * numbers as `packages/providers/src/higgsfield.ts` (a test keeps the two in step).
+ */
+export const HIGGSFIELD_LIMITS = {
+  minDurationSec: 2,
+  maxDurationSec: 30,
+  defaultDurationSec: 5,
+  resolutions: ["480p", "720p", "1080p"],
+};
+/** The API reports no cost per clip, and the popup invents none. */
+export const HIGGSFIELD_COST_NOTE = "費用以 Higgsfield 帳單為準";
+
+/**
+ * The settings field (and storage key) that holds a provider's credential: Higgsfield has its
+ * own, one string `keyId:secret`; the other cloud providers share `apiKey`; a local one has none (`""`).
+ */
+export function keyFieldFor(provider) {
+  if (isLocal(provider)) {
+    return "";
+  }
+  return provider === HIGGSFIELD ? "higgsfieldKey" : "apiKey";
+}
+
+/** What the popup shows in the place of a price for a provider that reports none, or `""`. */
+export function costNote(provider) {
+  return provider === HIGGSFIELD ? HIGGSFIELD_COST_NOTE : "";
+}
+
+/**
+ * Whether `value` has the shape of a Higgsfield credential: a key id, a colon, a key secret —
+ * visible ASCII, no spaces. The same rule as the adapter's `parseHiggsfieldCredential` (a test
+ * keeps the two in step), so a typo is caught before anything is sent.
+ */
+export function isHiggsfieldKey(value) {
+  return /^[\x21-\x39\x3b-\x7e]+:[\x21-\x7e]+$/.test(text(value).trim());
 }
 
 // ---- The text LLM: on this machine (no key) or a cloud service (BYOK) ---------------------------
@@ -114,7 +157,7 @@ const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
  */
 export const LEGACY_FIELDS = ["serverUrl", "apiKey", "llmBaseUrl", "llmModel", "llmApiKey", "llmMature"];
 /** Everything in the settings view. The provider comes before the model it picks the default of. */
-export const SETTINGS_FIELDS = [...LEGACY_FIELDS, "provider", "model", "duration", "resolution"];
+export const SETTINGS_FIELDS = [...LEGACY_FIELDS, "provider", "model", "duration", "resolution", "higgsfieldKey"];
 /** The draft in the main view: the text, 補充說明 and the 快速單支 switch. */
 export const DRAFT_FIELDS = ["mainText", "notes", "quickSingle"];
 export const PERSISTED = [...SETTINGS_FIELDS, ...DRAFT_FIELDS];
@@ -147,7 +190,10 @@ export function composePrompt(mainText, notes) {
  * the duration). An empty duration or resolution is left out so the provider's default applies.
  * A local provider takes no key and has one fixed frame: the body carries neither `apiKey`
  * (a key stored for a cloud provider is not sent along) nor `resolution`.
- * Throws an `Error` with a user-facing message when something is missing or malformed.
+ * For Higgsfield `apiKey` is its credential, `keyId:secret`, and the model, the duration (2–30 s)
+ * and the resolution are held to what Wan 3.0 takes — checked here, before anything is sent.
+ * Throws an `Error` with a user-facing message when something is missing or malformed; the
+ * message never quotes the key.
  */
 export function buildGenerateBody(provider, apiKey, fields) {
   const input = fields ?? {};
@@ -159,9 +205,16 @@ export function buildGenerateBody(provider, apiKey, fields) {
   if (!local && key === "") {
     throw new Error("API key is required");
   }
+  const higgsfield = provider === HIGGSFIELD;
+  if (higgsfield && !isHiggsfieldKey(key)) {
+    throw new Error("Higgsfield 憑證格式不對：應為 keyId:secret（key id、冒號、key secret，中間沒有空白）");
+  }
   const model = text(input.model).trim();
   if (model === "") {
     throw new Error("model is required");
+  }
+  if (higgsfield && !MODELS.higgsfield.includes(model)) {
+    throw new Error(`Higgsfield 只支援 ${MODELS.higgsfield.join("、")}`);
   }
   const prompt = text(input.prompt).trim();
   if (prompt === "") {
@@ -175,9 +228,15 @@ export function buildGenerateBody(provider, apiKey, fields) {
     if (!Number.isFinite(seconds) || seconds <= 0) {
       throw new Error("duration must be a positive number of seconds");
     }
+    if (higgsfield && (seconds < HIGGSFIELD_LIMITS.minDurationSec || seconds > HIGGSFIELD_LIMITS.maxDurationSec)) {
+      throw new Error(`Higgsfield（Wan 3.0）每段秒數必須在 ${HIGGSFIELD_LIMITS.minDurationSec} 到 ${HIGGSFIELD_LIMITS.maxDurationSec} 秒之間`);
+    }
     request.durationSec = seconds;
   }
   const resolution = text(input.resolution).trim();
+  if (higgsfield && resolution !== "" && !HIGGSFIELD_LIMITS.resolutions.includes(resolution)) {
+    throw new Error(`Higgsfield（Wan 3.0）的解析度只有 ${HIGGSFIELD_LIMITS.resolutions.join("、")}`);
+  }
   if (!local && resolution !== "") {
     request.resolution = resolution;
   }
@@ -206,12 +265,14 @@ export async function generate(baseUrl, body, fetchImpl = fetch) {
  * - Rejects when the job is still not terminal after `timeoutMs` (default 10 min).
  * - After success the job is polled up to 10 more times while it has no `costUsd`: some
  *   providers settle the cost a little after the clip is ready. Those extra polls never turn
- *   a success into an error.
+ *   a success into an error. `options.maxCostPolls` changes the 10 — `0` for a provider that
+ *   never reports a cost.
  */
 export async function pollUntilDone(baseUrl, id, fetchImpl = fetch, options = {}) {
   const intervalMs = options.intervalMs ?? DEFAULT_INTERVAL_MS;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const onUpdate = options.onUpdate;
+  const maxCostPolls = options.maxCostPolls ?? MAX_COST_POLLS;
   const url = `${serverBase(baseUrl)}/jobs/${encodeURIComponent(id)}`;
   const started = Date.now();
   let errors = 0;
@@ -220,7 +281,7 @@ export async function pollUntilDone(baseUrl, id, fetchImpl = fetch, options = {}
 
   for (;;) {
     if (succeeded) {
-      if (typeof succeeded.costUsd === "number" || costPolls >= MAX_COST_POLLS) {
+      if (typeof succeeded.costUsd === "number" || costPolls >= maxCostPolls) {
         return succeeded;
       }
       costPolls += 1;
@@ -361,7 +422,8 @@ const PIKA_USD_PER_SECOND = { "480p": 0.01, other: 0.02 };
  * A rough price in USD for generating `scenes` (the plan's scene list; only its length
  * counts) at `durationSec` seconds each. pika: $0.01 per second at 480p, $0.02 at any other
  * resolution. Returns `undefined` when there is nothing to go by: fal's price depends on the
- * model, and an empty or malformed duration leaves the length to the provider.
+ * model, Higgsfield's is whatever its bill says (`costNote`), and an empty or malformed
+ * duration leaves the length to the provider.
  */
 export function estimateCost(scenes, provider, durationSec, resolution) {
   if (provider !== "pika" || !Array.isArray(scenes)) {
