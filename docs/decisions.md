@@ -43,6 +43,15 @@ the run report says where:
   loopback caller naming a loopback host): once a keyless request can spend the owner's
   credits, a server opened to a LAN must not lend the account out. From another machine a
   keyless request is refused as before, and the API credential is the way.
+- *Among browser callers, only the extension and the server's own page* are lent the account;
+  a page served from another local port is not (it can still use the server with a key, as
+  before). **Still open, and the owner's call:** the server cannot tell ViVid's popup from any
+  other installed extension, nor from a program on the machine — while a login is held, either
+  can spend the account's credits with one keyless request. Closing that needs a pairing
+  secret between popup and server (or a pinned extension id): a product change, not made here.
+- *A generation by login takes only the mapping's fields from `POST /generate`* — prompt,
+  `durationSec`, `aspectRatio`; the model is always `auto` and `providerOptions` is not passed
+  on. The escape hatch stays with requests that bring their own key.
 - *`higgsfield-mcp` is not a provider a request can name*, and `/health` does not list it
   (the brief freezes `/health`). The job's answer does carry `provider: "higgsfield-mcp"`, so
   what generated a clip is visible.

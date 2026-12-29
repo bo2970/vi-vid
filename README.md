@@ -65,8 +65,9 @@ The local generation API. Zero dependencies; TypeScript runs directly on Node.
   account logged in on this server, when there is one — through Higgsfield's MCP server, with
   no key anywhere. The job answers `provider: "higgsfield-mcp"`; `request.model` and
   `resolution` are not used (Higgsfield picks the model: `auto`). Only for a caller on this
-  machine; an `apiKey` that is sent always wins. Without a login it is the `400` it always
-  was (`apiKey must be a non-empty string`). `higgsfield-mcp` is not a provider a request can
+  machine — the extension, the server's own page, or a program — and only `prompt`,
+  `durationSec` and `aspectRatio` are taken from the request. An `apiKey` that is sent always
+  wins. Without a login it is the `400` it always was (`apiKey must be a non-empty string`). `higgsfield-mcp` is not a provider a request can
   name, and `/health` does not list it. See "Generating with the login" below.
 - `provider: "comfy"` is local generation: `apiKey` is not needed (one that is sent is neither
   used nor kept), `request.model` is `wan2.2-ti2v-5b`, and jobs run one at a time — a job
@@ -549,6 +550,16 @@ that, and nothing else does.
 - **This machine only.** Like the account routes, generation by login is for a caller on the
   machine the server runs on (`127.0.0.1` / `localhost`): a server opened to a LAN does not
   lend the account to the LAN. From another machine, use the API credential.
+- **Who on this machine.** A keyless request spends the account's credits, so a browser caller
+  is held to more than the rest of the server asks: a browser extension, or a page of the
+  server itself (the test page at `/`). A page served from another local port gets the usual
+  `400` and needs a key. **Not closed:** *any* installed extension that may reach `127.0.0.1`,
+  and any program on this machine (`curl`), can generate with the login while it is held —
+  the server cannot tell ViVid's popup from another extension. Log out when that matters.
+- **Only the four fields.** With the login, `POST /generate` takes the prompt, `durationSec`
+  and `aspectRatio` from the request and nothing else: the model is always `auto`, and
+  `providerOptions` is not passed on (with an API key it still is — that request is on the
+  caller's own bill). `imageUrl` is a `400`: text-to-video only.
 
 **When it fails**
 
