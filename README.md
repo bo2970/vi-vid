@@ -34,6 +34,14 @@ The Higgsfield adapter (`HiggsfieldProvider`, id `higgsfield`) drives one endpoi
 Higgsfield API: Wan 3.0 text-to-video (`alibaba/wan-3.0/text-to-video`). The key is one string,
 `KEY_ID:KEY_SECRET`; it reports no cost. See "Higgsfield API (Wan 3.0, BYOK)" below.
 
+**In the product UI there is one provider: Higgsfield** (brief 018, 2026-12-29). The popup has
+no provider choice, no model field and no key field for any other vendor. The fal, Pika and
+ComfyUI adapters, the server routes that go with them (`provider: "fal" | "pika" | "comfy"` on
+`/generate` and `/batches`, `/split`, `/models`) and all their tests are **retained in the
+code and hidden from the product UI** — the swappable-provider architecture is intact, and
+they remain reachable through the server's HTTP API and its test page (`GET /`). Bringing one
+back to the popup is a UI change, not a rebuild.
+
 ## `apps/server`
 
 The local generation API. Zero dependencies; TypeScript runs directly on Node.
@@ -82,7 +90,7 @@ The full-chapter pipeline — split the text into scenes, generate one clip per 
   5-second clip of Chinese prose; 40–2000 allowed) and each chunk is one scene. `maxScenes` is
   any positive integer, but a plan never has more than **24** scenes; text after the last
   scene is in no scene. `style` is always `""`. `400` for empty or blank text, text that is
-  nothing but markup, or numbers out of range. See "Lazy mode" below.
+  nothing but markup, or numbers out of range. See "Scene plans" below.
 - `POST /batches` `{provider, apiKey, scenes: [{prompt, durationSec?, resolution?}], model?}` →
   `201 {id, scenes: [{id, status, error?}]}`. 1–20 scenes, submitted in order; a scene whose
   submit fails is `failed` and the rest carry on. `model` defaults to the provider's first
@@ -175,18 +183,30 @@ that share one text, with everything else behind the gear:
    else the article, else the best text container, else the page body — cut at 50 000
    characters); "抓取頁面文字" takes the first 2000 only. Paragraph breaks are kept. Or paste
    / edit the text yourself.
-2. **製作影片** — the whole chapter by default: "製作影片" makes a scene plan — in 懶人 mode
-   (the default of a fresh install) the server cuts the text itself (`POST /split-lazy`, no LLM,
-   no key); in 智慧 mode it asks your text LLM (`POST /split`) — then shows `N 段・預估 ≈$X`
-   next to "開始生成". Nothing is spent on video before that button. "分鏡（可編輯）" below it opens the plan: edit any prompt, "刪除" a
-   scene. "開始生成" submits the batch, and when every scene has finished the clips that
-   succeeded are stitched and the video appears with "下載影片" (`vivid-batch-{id}.mp4`).
-   Each finished scene has "片段" (its own clip) and "重生" (generate it again from its
-   prompt, then re-stitch).
-   **快速單支** switches to one clip made straight from the first 2000 characters — no LLM
-   key needed, and the cheapest way to try it (pika, 3 s at 480p ≈ $0.03). "進階 → 補充說明"
-   appends characteristics to that single clip's prompt; the chapter's scene plan does not
-   use it.
+2. **製作影片** — the whole chapter by default: "製作影片" makes a scene plan — the server cuts
+   the text itself (`POST /split-lazy`: no LLM, no key) — then shows
+   `N 段・費用以 Higgsfield 帳單為準` next to "開始生成". Nothing is spent on video before that
+   button. "分鏡（可編輯）" below it opens the plan: edit any prompt, "刪除" a scene. "開始生成"
+   submits the batch to Higgsfield, and when every scene has finished the clips that succeeded
+   are stitched and the video appears with "下載影片" (`vivid-batch-{id}.mp4`). Each finished
+   scene has "片段" (its own clip) and "重生" (generate it again from its prompt, then
+   re-stitch).
+   **快速單支** switches to one clip made straight from the first 2000 characters, without a
+   scene plan — the cheapest way to try it. "進階 → 補充說明" appends characteristics to that
+   single clip's prompt; the chapter's scene plan does not use it.
+
+**Higgsfield only (brief 018).** The popup has one path. There is no provider select, no model
+field, no pika/fal key, no local-model or text-LLM setting and no "全本機模式" button; every
+`/generate` and `/batches` request it sends names `provider: "higgsfield"` and
+`alibaba/wan-3.0/text-to-video`, and it never asks `/split` or `/models`. The other providers
+are still in the code (see "Providers") but cannot be reached from the popup. An install that
+was left on another provider, on local generation or on the LLM split opens like a fresh one:
+those saved settings are not read, and the popup deletes them from `chrome.storage.local` the
+next time it opens — `provider`, `model`, `splitMode`, `llmBaseUrl`, `llmModel`, `llmMature`
+and the two keys nothing reads any more, `apiKey` (pika / fal) and `llmApiKey`. The server URL,
+the Higgsfield credential, the text and the scene plan are kept; a saved clip length or
+resolution is kept when Wan 3.0 takes it (2–30 s; 480p / 720p / 1080p) and otherwise falls
+back to the default.
 
 Setting it up:
 
@@ -194,52 +214,28 @@ Setting it up:
 2. Open `chrome://extensions`, switch on **Developer mode**, click **Load unpacked** and pick
    the `apps/extension` folder. (Updating: replace the files in that same folder and reload —
    an unpacked extension's id, and with it everything it stored, follows the folder path.)
-3. Click the ViVid toolbar button, then the gear. **設定** holds:
+3. Click the ViVid toolbar button, then the gear. **設定** holds, in this order:
    - the server URL and "檢查連線" (the check also runs every time the popup opens; the main
      view only shows a red bar when it fails);
-   - **全本機模式** — one click to the zero-key setup: video through `本機（ComfyUI）`, scene
-     plans through the local LLM, 5 s clips. No key field is left on screen afterwards;
-   - the video API key (cloud providers only). A stored key shows as `已儲存 ••••` plus its
-     last four characters, with "清除". With `Higgsfield（Wan 3.0）` selected this field is
-     replaced by **Higgsfield API 憑證（keyId:secret）** — the key id and the key secret joined
-     by a colon, in one field, kept under its own storage key (`higgsfieldKey`);
    - **Higgsfield 帳號** — the status (`尚未登入` / `已登入`), **用 Higgsfield 登入** and **登出**.
      Logging in opens Higgsfield's authorization page in a new tab; the login is held by the
      server, not by the browser. Not used for generating yet — see "Higgsfield account login"
      below;
-   - **本機影片模型** (shown with the local provider): paste a Hugging Face model link, press
-     "下載", watch `下載中：3.2 GB / 18.1 GB（17%）・38 MB/s・剩餘約 7 分鐘（估計）`, "取消" to
-     stop. Below it: which models are installed;
-   - **分鏡方式** — `懶人（免 key）` or `智慧（LLM）`. 懶人 is where a fresh install starts: no
-     text LLM, no LLM key, and none of the LLM settings below are on screen. An install that
-     had stored anything before this setting existed starts on 智慧 and keeps its LLM setup
-     until you switch (switching back and forth loses nothing). See "Lazy mode" below;
-   - (智慧 only) the text LLM's **Base URL** and **Model** (any OpenAI-compatible chat API). The default
-     is local — `http://127.0.0.1:11434/v1` (Ollama) — with "本機（Ollama）" and "OpenRouter"
-     buttons that fill both fields. The **text-LLM API key** field shows only when the Base
-     URL is not on this machine; for `127.0.0.1` / `localhost` there is no key field, no key
-     is asked for and none is sent (a key stored for a cloud service stays where it is);
-   - (智慧 only) "18+ 段落處理" — "含蓄改編" (`mature: "adapt"`, the default) implies or skips mature
-     passages in the scene plan; "忠實呈現" (`mature: "off"`) leaves that rule out — see
-     "Unfiltered local models" below;
-   - under "進階（模型）": video provider, model, seconds per clip, resolution. The provider
-     list is `fal`, `pika` (the default), `本機（ComfyUI）` and `Higgsfield（Wan 3.0）`:
-     choosing the local one hides the video API key field (there is no key), fixes the frame
-     at 1280×704 and caps a clip at 5 s; choosing Higgsfield shows its credential field in
-     place of the shared key, hides the local-model and local-LLM notes, sets a clip to 5 s
-     (2–30 s allowed) and leaves the resolution a choice of 480p / 720p / 1080p.
+   - **Higgsfield API 憑證（keyId:secret）** — the fallback, and until the login can generate
+     the way clips are made: the key id and the key secret joined by a colon, in one field,
+     kept under its own storage key (`higgsfieldKey`). A stored credential shows as
+     `已儲存 ••••` plus its last four characters, with "清除". It is the only key the popup has;
+   - a note on how scenes are cut and what happens to 18+ text (it goes to Higgsfield as
+     written; a clip its moderation refuses is not billed; ViVid does not rewrite it) — see
+     "Scene plans" below;
+   - under "進階（秒數與解析度）": seconds per clip (2–30, starts at 5) and the resolution
+     (480p / 720p / 1080p).
 
-   An action that needs a key you have not entered opens the settings on that field. An
-   install that already holds a text-LLM key from before the local default keeps OpenRouter
-   (`https://openrouter.ai/api/v1`, `deepseek/deepseek-chat`) until you change it.
+   An action that needs the credential opens the settings on that field.
 
-The cost estimate is pika's list price (`$0.01 × seconds × clips` at 480p, `$0.02` at other
-resolutions); fal's price depends on the model. For Higgsfield the popup shows no figure at
-all, only `費用以 Higgsfield 帳單為準` — in the estimate, next to "開始生成" and after a clip
-(the API reports no cost, and none is invented). With the local provider there is no price:
-the confirm step shows time instead — `本機・$0・預估時間（估計）：6 段 × 約 14 分鐘 ≈ 1 小時 25 分鐘`
-— and nothing is generated before "開始生成", exactly as with a paid provider. The figure is
-an estimate from two public benchmark points (see below), not a measurement.
+The popup shows no price and no estimate, only `費用以 Higgsfield 帳單為準` — before a single
+clip, next to "開始生成" and after a clip (the API reports no cost, and none is invented; in
+particular nothing ever reads `$0`).
 
 Stitching runs **ffmpeg** on the server's machine (`brew install ffmpeg`). Without it the
 popup shows the stitch error, and each scene's clip stays available through its "片段" link.
@@ -249,28 +245,31 @@ closing it loses nothing: the text, the scene plan and the running batch (or sin
 picked up again the next time it opens, as long as the server is still running (jobs and
 batches live in the server's memory).
 
-Everything in the settings (keys included) and the drafts are kept in `chrome.storage.local`
-on this browser, in plain text; hiding the keys behind the gear does not encrypt them. The keys
-are sent to the server URL you set and nowhere else — when that server is not on this machine,
-the main view names its host. Out of the box the extension may reach `http://127.0.0.1` and
+Everything in the settings (the Higgsfield credential included) and the drafts are kept in
+`chrome.storage.local` on this browser, in plain text; hiding the credential behind the gear
+does not encrypt it. It is sent to the server URL you set and nowhere else — when that server
+is not on this machine, the main view names its host. Out of the box the extension may reach `http://127.0.0.1` and
 `http://localhost` only. Any other `http://` host is an *optional* permission
 (`optional_host_permissions`): when the Server URL names another machine, "檢查連線" makes
 Chrome ask to allow **that one host**, and nothing wider is ever requested. (If that prompt
 does not appear in your browser, the fallback is to add `"http://*/*"` to `host_permissions`
 in `apps/extension/manifest.json` and reload.) An `https://` server still needs its origin
 added there by hand. **Everything goes to the Server URL in clear text over `http`** — the
-text you grabbed, the prompts, and the text-LLM key (and the video key, with a cloud
-provider). Point it only at a machine and a network you trust.
+text you grabbed, the prompts and the Higgsfield credential. Point it only at a machine and a
+network you trust.
 
 Update the popup and the server together. `POST /translate`, which the three-card popup of
 2026-12-15 used for its middle card, is gone (`404`); the rest of that popup still works
-against this server.
+against this server. The Higgsfield-only popup needs a server with `/split-lazy` and the
+`higgsfield` provider (brief 016 or later); it no longer lists the server's providers in
+"檢查連線" — a healthy server answers `連線正常`.
 
-## Lazy mode (懶人): a scene plan with no LLM and no key
+## Scene plans (懶人分鏡): no LLM and no key
 
-The default of a fresh install since brief 016. Paste or grab a chapter, press "製作影片", and
-the plan is there: the only key you ever enter is the video provider's (none at all with the
-local provider). Nothing about a text LLM is asked for, shown, stored or sent.
+Since brief 018 this is the only way the popup makes a scene plan (brief 016 added it as the
+default; the LLM split, `POST /split`, is still a server route but no longer a popup setting).
+Paste or grab a chapter, press "製作影片", and the plan is there: the only key you ever enter
+is the Higgsfield credential. Nothing about a text LLM is asked for, shown, stored or sent.
 
 What it does — `apps/server/src/lazy-split.ts`, mechanical on purpose:
 
@@ -293,21 +292,22 @@ What it does — `apps/server/src/lazy-split.ts`, mechanical on purpose:
 What that means in practice:
 
 - **It is not a storyboard artist.** There is no overall style, no consistent description of
-  a recurring character, and inner monologue becomes a prompt like any other line. 智慧 mode
-  (an LLM, `/split`) is what does those things. Every prompt can be edited before "開始生成".
+  a recurring character, and inner monologue becomes a prompt like any other line. (The LLM
+  split, `/split`, does those things; it is retained in the server and not offered by the
+  popup.) Every prompt can be edited before "開始生成".
 - **Length.** The popup makes plans of at most **20 scenes** — what one batch takes — so about
   the first 4 800 characters at most, usually less because chunks end on sentence boundaries.
   When the text goes on after the 20th scene the popup says so
-  (`懶人模式一次最多 20 段：…後面的部分沒有排進分鏡`); paste the rest as a second run. The
+  (`一次最多 20 段：…後面的部分沒有排進分鏡`); paste the rest as a second run. The
   route itself allows 24 (`maxScenes`), which is more than `POST /batches` accepts in one
   request (20) — see the brief 016 report.
-- **18+ text goes through as written.** `18+ 段落處理` belongs to the LLM path and does not
-  apply here: an explicit passage becomes an explicit prompt, and the video provider's own
-  moderation may refuse that clip. With Higgsfield such a scene ends as `failed` with the
+- **18+ text goes through as written.** The `mature` switch belongs to the LLM split and does
+  not apply here (the popup no longer has it): an explicit passage becomes an explicit prompt,
+  and Higgsfield's own moderation may refuse that clip. Such a scene ends as `failed` with the
   reason (`nsfw` — not billed, per Higgsfield's API) and the other scenes carry on; edit the
   prompt and press "重生", or delete the scene. ViVid does not rewrite the passage for you.
-- The text still goes to the Server URL (to be cut) and each prompt to the video provider you
-  chose — lazy mode removes the LLM, not those two.
+- The text still goes to the Server URL (to be cut) and each prompt to Higgsfield — this way
+  of planning removes the LLM, not those two.
 
 ## Higgsfield API (Wan 3.0, BYOK)
 
@@ -324,21 +324,22 @@ grabs the text and the server still splits it into scenes; each scene's prompt g
 
 1. In the Higgsfield console, create an API key. You get two values: a **key id** and a
    **key secret**.
-2. In the popup: gear → "進階（模型）" → 影片 Provider → **Higgsfield（Wan 3.0）**.
+2. In the popup: gear. There is nothing to choose — Higgsfield is the only provider (brief 018).
 3. Paste the two values into **Higgsfield API 憑證（keyId:secret）** as one string — the key
    id, a colon, the key secret, no spaces: `KEY_ID:KEY_SECRET`. Press "完成".
 
-That is the whole setup: "製作影片" then works as with any other provider — the whole chapter
-(split → one clip per scene → stitch) or "快速單支". (Scene splitting still needs a text LLM:
-the local one, or a cloud one with its own key — that setting is separate.)
+That is the whole setup: "製作影片" then makes the whole chapter (scene plan → one clip per
+scene → stitch) or, with "快速單支", one clip. No other key exists in the popup: the scene plan
+needs none.
 
 **The `keyId:secret` setting**
 
-- One field, one string. It is stored like the other keys — in plain text in
+- One field, one string. It is stored in plain text in
   `chrome.storage.local`, under `higgsfieldKey` — shown as `已儲存 ••••` plus its last four
-  characters, and removed by "清除". The shared video key (`apiKey`, for pika and fal) is a
-  different setting and is never sent to Higgsfield; the Higgsfield credential is never sent
-  with another provider, and no key at all is sent with the local one.
+  characters, and removed by "清除". It is the only key the popup stores or sends: the shared
+  video key of earlier versions (`apiKey`, for pika and fal) is deleted from storage on
+  opening and is never sent anywhere, and since the popup builds requests for Higgsfield
+  only, the credential cannot go out under another provider's name.
 - The popup sends it to **your ViVid server** as the request's `apiKey`, and only the server
   calls Higgsfield, with `Authorization: Key KEY_ID:KEY_SECRET`. The browser never calls
   Higgsfield itself — Higgsfield's docs forbid using the secret from a browser, and the
@@ -389,15 +390,17 @@ is a `failed` job), and a redirect is followed only to another such URL, three t
 `createServer({ higgsfield: {} })` turns the provider on; `main.ts` always does. The server's
 test page (`GET /`) does not list it.
 
-The local track below (ComfyUI, the local LLM, the Spark installer) is still in the tree and
-still works as described, but it is no longer the product direction.
+The local track below (ComfyUI, the local LLM, the Spark installer) is still in the tree, but
+it is no longer the product direction — and since brief 018 the popup cannot select it (see
+the notes at the top of those sections).
 
 ## Higgsfield account login (OAuth, brief 017)
 
 Log in with a Higgsfield account instead of pasting an API credential. This first step is the
 login itself and a look at what the account can do: **generation does not use it yet** — that
-is brief 018, and it needs the real tool list this step makes readable. Until then the API
-credential (`keyId:secret`, above) is how clips are made.
+is brief 019 (brief 018 became the Higgsfield-only popup), and it needs the real tool list
+this step makes readable. Until then the API credential (`keyId:secret`, above) is how clips
+are made — which is why the popup keeps that field right under the account block.
 
 > **Not run against the real service.** No login was made while building this: the OAuth flow
 > and the MCP client are tested against stand-ins on loopback only. The first real login is
@@ -465,7 +468,7 @@ the URL answers 404 until `docs/` has an empty `.nojekyll` file (or a `_config.y
   endpoint refused (its `error` and `error_description` are shown).
 - `/mcp/tools` answers `401` with `the MCP server did not accept the login … (HTTP 401: Bearer
   error=…, scope=…)` → the login works but the token is not what the MCP server wants; the
-  challenge names the scope or audience it expected. That line is what brief 018 needs.
+  challenge names the scope or audience it expected. That line is what brief 019 needs.
 
 For developers: `apps/server/src/oauth.ts` (`createOAuthClient` — discovery, PKCE, state,
 exchange, refresh, revocation, redaction) and `apps/server/src/mcp.ts` (`listMcpTools` —
@@ -476,11 +479,19 @@ that, and nothing else does.
 
 ## Zero keys: everything on one DGX Spark
 
+> **Not reachable from the popup since brief 018 (2026-12-29).** The extension is
+> Higgsfield-only: "全本機模式", the local provider, "本機影片模型" and the text-LLM settings
+> were removed from it. Everything on the server side of this section is retained in the code
+> and works through the HTTP API — the `comfy` provider, `/split` with a local LLM, `/models`,
+> the LLM unload before a local batch, the installer. The steps below that happen **in the
+> popup** (2, 3 and 4, and the popup lines under "When something goes wrong") describe the
+> popup up to `40fe025` and are kept for whoever brings the choice back; with today's popup
+> they cannot be followed.
+
 The fully local path (brief 014): the browser with the extension, the ViVid server, ComfyUI and
 a local LLM all run **on the Spark itself**. Text → scene plan → clips → one stitched video,
 and **no API key anywhere** — nothing to paste, nothing stored, nothing sent to a provider.
-Everything listens on `127.0.0.1`; nothing is opened to the network. (Cloud BYOK is unchanged
-and still there: it is what the extension does when you pick `pika` or `fal`.)
+Everything listens on `127.0.0.1`; nothing is opened to the network.
 
 > **Status: built and tested against simulations only.** While building this nothing was
 > installed, downloaded or generated, and no Spark was touched. The installer in particular is
@@ -668,12 +679,17 @@ plan follows the source text as it is. Whether the model goes along is up to the
 
 ## Local generation on a DGX Spark (ComfyUI + Wan2.2 TI2V-5B)
 
+> **Not reachable from the popup since brief 018** — see the note at the top of "Zero keys"
+> above. The `comfy` provider, its routes and its tests are retained; what this section says
+> about the popup ("進階（模型）", `本機（ComfyUI）`, the time estimate at the confirm step)
+> describes the popup up to `40fe025`.
+
 > The section above is the one-machine, zero-key setup and the recommended one. What follows
 > is brief 013's description of the `comfy` provider itself — still accurate — and its
 > **remote** setup (browser on another machine, server on the Spark), which still works but
 > crosses the LAN in clear text and is no longer the default.
 
-Cloud BYOK (pika/fal) is still the default. Local generation is an explicit choice: the same
+Local generation was an explicit choice next to the cloud providers: the same
 Node server runs **on the Spark**, next to ComfyUI, and the extension's Server URL points at
 it. Text → split → batch → stitch → download work the same; what changes is that a clip costs
 **time instead of money**.

@@ -3,6 +3,51 @@
 Product and design calls for ViVid, newest first. The owner makes these calls; agents record
 them here so briefs can cite them.
 
+## 2026-12-29 — The popup is Higgsfield-only; the other providers stay in the code, hidden from the product UI
+
+The owner's decision (brief 018), verbatim: 「有錯誤 而且感覺有點亂 / 先把 pika, fal 先砍掉 /
+只留 higgsfield 相關的（API key 也是）。」 The error in the owner's screenshot came from the
+local path — the server asking a local Ollama (`GET http://127.0.0.1:11434/api/ps`) to unload
+its model before a local batch, on a machine with no Ollama.
+
+- **The popup has one path**: 抓出文本 → 分鏡 (`/split-lazy`) → 製作影片 → 確認 → 生成 → 拼接／
+  下載, with Higgsfield as the only provider. Removed from it: the provider select and the
+  model field, the video key pika and fal shared, the local provider with its notes, its
+  model loader (Hugging Face link) and "全本機模式", 分鏡方式 and every text-LLM setting (base
+  URL, model, key, presets, 18+ 段落處理), and every estimate in dollars or minutes. The
+  confirm step says `N 段・費用以 Higgsfield 帳單為準` and nothing else — never `$0`.
+- **Kept**: Higgsfield 帳號 (login / status / logout) first, as the primary way in; one
+  **Higgsfield API 憑證（keyId:secret）** field right after it as the fallback — and, until
+  the login can generate (brief 019), the way clips are actually made; the note on how scenes
+  are cut and what happens to 18+ text; the server URL; seconds per clip and resolution;
+  "快速單支".
+- **Retained in the code, hidden from the product UI**: the fal, Pika and ComfyUI adapters and
+  their tests, the server routes (`/generate` and `/batches` for every provider, `/split`,
+  `/models`, the LLM unload), the installer, and — in `apps/extension/api.js` — the client
+  functions and rules that went with them. `popup.js` imports none of those (a test holds it
+  to that). The swappable-provider architecture is unchanged: bringing a provider back is a
+  popup change. `/health`, `POST /generate`, `/batches`, `/split`, `/split-lazy`, the `Job`
+  contract and `types.ts` were not touched.
+- **An old install does not keep the broken path.** The provider is not a setting any more, so
+  nothing stored can select another one: a saved `comfy`, a saved local model, a saved 智慧
+  mode and a saved LLM are not read. The popup deletes those entries from
+  `chrome.storage.local` on opening (as brief 010 did for the translation card): `provider`,
+  `model`, `splitMode`, `llmBaseUrl`, `llmModel`, `llmMature` — and the two keys that no field
+  can show or clear any more, `apiKey` (pika / fal) and `llmApiKey`. *Deleting, rather than
+  only ignoring, is the coding agent's reading of "ignored": a key in plain text with no way
+  left to see or remove it is worse than re-pasting it if the choice ever returns. It is one
+  list (`RETIRED_KEYS` in `api.js`) if the owner wants the two keys left alone.*
+- **The LLM split is gone from the popup altogether, cloud LLMs included** — not only the
+  local one. The brief names the "local LLM base/model/key" fields; they are the same fields a
+  cloud LLM used, the keep-list has only 懶人分鏡, and the owner asked for Higgsfield's key
+  alone. `/split` stays on the server.
+- This replaces, for the popup: "pika is the default provider" and the provider list of the
+  2026-12-15 and 2026-12-16 entries; "分鏡方式: 懶人 or 智慧" of the lazy-mode entry (there is one
+  way now); and "the six existing `chrome.storage.local` key names are kept" of 2026-12-15 —
+  of those six only `serverUrl` is still a setting.
+- Not part of this decision: generating through the Higgsfield account (MCP `tools/call`).
+  That is brief 019, and it needs the live tool list from the owner first.
+
 ## 2026-12-29 — Higgsfield account login: OAuth 2.1 + PKCE as a CIMD public client, tokens in the server's memory
 
 The owner's decision (brief 017): 「OAuth 為主＋懶人模式」 — the account login is the main way in;
