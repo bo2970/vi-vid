@@ -1,10 +1,10 @@
 # Brief 017 run report — Higgsfield account login (OAuth 2.1 + PKCE + CIMD)
 
-**Status: built, committed locally on `main` (five commits, listed under "Commits"), not
+**Status: built, committed locally on `main` (eight commits, listed under "Commits"), not
 pushed. Gates 1–5 are green on the evidence below. Gate 6 ("no live call") was broken once,
 by accident — see "The live call that should not have happened".**
 
-Tests **371/371** (336 before, +35 new, 0 skipped). No existing test case was changed; one
+Tests **376/376** (336 before, +40 new, 0 skipped). No existing test case was changed; one
 test helper was extended (under "Existing tests touched"). Zero new dependencies; no
 `package.json`, `manifest.json` or `main.ts` changed; generation providers, `/split` and
 `/split-lazy` are untouched.
@@ -97,15 +97,15 @@ As the brief asked: no independent reviewer round, no mutation testing.
 
 | # | Gate | EXPECTED | SAW |
 |---|---|---|---|
-| 1 | `node --test packages/providers apps/server apps/extension` | green, ≥ 336; tests only added / minimally extended; no `package.json` change | `tests 371, pass 371, fail 0, skipped 0`; no existing test case edited, one helper extended (below); `git diff --stat` over the three `package.json` files, `manifest.json` and `main.ts` is empty |
+| 1 | `node --test packages/providers apps/server apps/extension` | green, ≥ 336; tests only added / minimally extended; no `package.json` change | `tests 376, pass 376, fail 0, skipped 0`; no existing test case edited, one helper extended (below); `git diff --stat` over the three `package.json` files, `manifest.json` and `main.ts` is empty |
 | 2 | OAuth and MCP proofs | each item below has a test | all present and green — table below |
 | 3 | `docs/.well-known/higgsfield-client.json` | exists, exact fields, valid JSON; the docs-enumerating test not broken | exists; `JSON.parse` + `deepEqual` against the seven frozen fields in a test. **No test in the repo enumerates docs files** (searched `packages/providers/test`, `apps/server/test`, `apps/extension/test` for `readdir` / `docs/`): nothing to break. **Not served yet** — see the top of this report |
 | 4 | popup | account section present; login opens the URL in a new tab; status poll works; logout clears; API fallback usable; default provider unchanged | one markup test, three popup tests on the stub DOM, three `api.js` tests — green; table below |
 | 5 | docs | README + decisions + this report | written |
 | 6 | no live call | none | **one, unintended** — next section |
 
-Gate 2, item by item (`O` = `apps/server/test/oauth.test.ts`, 21 tests; `M` =
-`apps/server/test/mcp.test.ts`, 7 tests):
+Gate 2, item by item (`O` = `apps/server/test/oauth.test.ts`, 25 tests; `M` =
+`apps/server/test/mcp.test.ts`, 8 tests):
 
 | Required proof | Where |
 |---|---|
@@ -173,6 +173,30 @@ the machine. It happened once, on the first run of that file; not since.
 Made on purpose, and not to Higgsfield: `gh api repos/bo2970/vi-vid/pages` (read-only, the
 command the brief quotes) and seven anonymous `curl` status checks of
 `https://bo2970.github.io/vi-vid/…` — which is how the two findings at the top are known.
+
+## Security review after the first five commits — three bugs fixed red → green, one accepted
+
+An automated security review (a hook that runs on commit) flagged four things in the code as
+first committed. Each was checked against the code, not taken on its word.
+
+| # | Finding | Verdict | What was done |
+|---|---|---|---|
+| 1 | A login whose code was still being traded when the user logged out stored its tokens anyway — logged out, yet logged in. Likewise a refresh in flight: its result was discarded, but the rotated refresh token stayed alive at Higgsfield, unrevoked | real | **Red:** "a logout while a login is still being finished wins…" (EXPECTED `409`, SAW `200` and `authenticated: true`) and "a logout while a refresh is under way revokes what the refresh brought…" (EXPECTED the rotated token among the revoked, SAW only the two it replaced). **Fix:** `finish()` notes the logout count before the exchange and, if it moved, revokes what arrived and answers `409`; `logout()` lets a refresh in flight finish, then revokes what is current. **Green.** |
+| 2 | Error text was cut to length before the secrets were cut out of it: a cut through the middle of a token left its first half unrecognized, and so in the message | real | **Red:** "a secret that a cut would split is cut out first…" (O) and "listMcpTools: a token that a cut would split…" (M) — the first six characters of a token came back in a `/mcp/tools` error, a `WWW-Authenticate` challenge, an HTTP error body and a JSON-RPC message. **Fix:** redact, then truncate — five places. **Green.** |
+| 3 | `GET /auth/start` changes state, and a GET from another site carries no `Origin`: an image tag on any web page could start logins (ten of them push a real one out of the waiting list) and make the server fetch the metadata | real, low impact; `GET` is frozen by the brief | **Red:** "the account routes refuse a cross-site request that names no origin…" (EXPECTED `403`, SAW `200`). **Fix:** `/auth/start`, `/auth/status`, `/auth/logout` and `/mcp/tools` refuse `Sec-Fetch-Site: cross-site` without an `Origin`. `/oauth/callback` is exempt — the redirect from Higgsfield is exactly that kind of request — and is judged by its state. **Green.** |
+| 4 | The account routes trust any `chrome-extension://` origin and any page on `127.0.0.1` / `localhost`: another extension, or a local page, can start a login, list the tools, log out — or finish a login with a code from its own Higgsfield account | true, and **not fixed**: it is "same origin, CORS allowlist applies", frozen by the brief, and the same callers can already use `/generate` with a pasted key | Written into the README and `docs/decisions.md` as an accepted limit. Narrowing it needs a fixed extension id (`key` in `manifest.json`, not a file of this brief) or a secret shared with the popup. "Follow-ups" 6. |
+
+The five new tests were run against the committed code first: `tests 33, pass 28, fail 5`.
+After the fixes: `tests 33, pass 33`; the whole gate `376/376`. One of the five was wrong on
+its first writing — the logout-during-refresh test passed on the unfixed code because, over
+HTTP, the logout arrived after the refresh had finished; it was rewritten against the OAuth
+client directly, where the order is exact, and then failed as it should.
+
+Fix 3 rests on two things Chrome does that were not observed here (see "Unverifiable"): a
+request from the popup carries `Origin: chrome-extension://…`, and/or is marked
+`Sec-Fetch-Site: none`. Either is enough. If neither held, the popup's account line would
+read `cross-site requests to the Higgsfield account routes are refused` — that exact string
+is the thing to report from the manual gate.
 
 ## Existing tests touched
 
@@ -277,6 +301,9 @@ No real login was made, so everything Higgsfield decides is unknown:
   it answers as JSON or as a stream, whether it pages `tools/list`. The client handles each
   either way; none was observed.
 - **The discovered endpoint URLs** — never fetched.
+- **What Chrome sends from the popup**: an `Origin` header and/or `Sec-Fetch-Site: none` on
+  its GETs to `127.0.0.1`. The cross-site rule (security review, fix 3) lets the popup through
+  on either; neither was observed.
 - **The real popup in Chrome**: `chrome.tabs.create` without the `tabs` permission (documented
   as allowed; not observed), the popup closing when the tab opens, how the block looks. The
   popup tests run `popup.js` on the stub DOM: wiring, not rendering.
@@ -327,7 +354,8 @@ Then:
 4. `main.ts`: a startup line about the login, a warning when `PORT` is not 8787, a switch.
 5. Keeping the login across restarts (the OS keychain) — today a restart is a new login, by
    decision.
-6. Telling the popup that a login failed (today it waits out its ten minutes if the tab ended
+6. Narrowing the account routes to ViVid's own extension (security review, finding 4).
+7. Telling the popup that a login failed (today it waits out its ten minutes if the tab ended
    on `登入失敗`); a background refresh; the tool list in the popup; the server's test page
    (`GET /`) has no login.
 
@@ -344,7 +372,7 @@ Not touched: `docs/briefs/017-higgsfield-oauth.md`, every `package.json`, `manif
 ## Commands
 
 - `node --test packages/providers apps/server apps/extension` — the gate; before (336), after
-  each step, and last: `tests 371, pass 371, fail 0, skipped 0`.
+  each step, at the fifth commit (371), and last: `tests 376, pass 376, fail 0, skipped 0`.
 - `node --test apps/server/test/oauth.test.ts`, `…/mcp.test.ts`, `node --test apps/extension` —
   while writing each.
 - `PORT=18787 LLM_UNLOAD_URL=off node apps/server/src/main.ts` with five `curl`s to
@@ -364,3 +392,6 @@ Local, on `main`, authored `Bo Lin <bo@nissology.ai>`, not pushed:
 3. `extension: Higgsfield 帳號 - login, status and logout in the settings`
 4. `docs: Higgsfield account login - README and decisions`
 5. `docs: brief 017 report - Higgsfield account login`
+6. `server: account login - a logout wins, secrets are cut out before text is cut short, cross-site GETs are refused`
+7. `docs: account login - who may call it on this machine`
+8. `docs: brief 017 report - security review findings`
