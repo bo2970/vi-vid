@@ -192,6 +192,10 @@ export class HiggsfieldProvider implements VideoProvider {
         if (typeof videoUrl !== "string" || videoUrl === "") {
           return { ...job, status: "failed", error: "completed without a video URL", raw };
         }
+        if (!isDownloadable(videoUrl, this.#baseUrl)) {
+          // The server fetches this URL itself: it must not be talked into fetching a file or a machine on its own network.
+          return { ...job, status: "failed", error: "completed, but its video URL is not one that may be downloaded (https only)", raw };
+        }
         return { ...job, status: "succeeded", videoUrl, raw };
       }
       case "failed":
@@ -213,6 +217,9 @@ export class HiggsfieldProvider implements VideoProvider {
   async fetch(job: Job): Promise<Uint8Array> {
     if (job.status !== "succeeded" || !job.videoUrl) {
       throw new Error(`job ${job.jobId} is not finished (status: ${job.status})`);
+    }
+    if (!isDownloadable(job.videoUrl, this.#baseUrl)) {
+      throw new Error(`higgsfield: job ${job.jobId} has a video URL that may not be downloaded (https only)`);
     }
     // No Authorization header, no headers at all: the clip sits on a CDN, and the credential is not for it.
     const doFetch = this.#fetch;
@@ -387,6 +394,27 @@ function trustedUrl(value: unknown, baseUrl: string): string | undefined {
   }
   const onHiggsfield = url.hostname === "higgsfield.ai" || url.hostname.endsWith(".higgsfield.ai");
   return url.protocol === "https:" && onHiggsfield ? value : undefined;
+}
+
+/**
+ * Whether the finished clip may be downloaded from `value`: over https from anywhere (the CDN
+ * is Higgsfield's to choose), or from the API's own host. Not a `file:` URL, and not plain
+ * http to some other machine — the download runs on the server, inside its network.
+ * Redirects are followed as `fetch` follows them; no credential travels with the request.
+ */
+function isDownloadable(value: string, baseUrl: string): boolean {
+  let url: URL;
+  let base: URL;
+  try {
+    url = new URL(value);
+    base = new URL(baseUrl);
+  } catch {
+    return false;
+  }
+  if (url.protocol === "https:") {
+    return true;
+  }
+  return url.protocol === "http:" && url.hostname === base.hostname;
 }
 
 /** Attach the idempotency key to an error, so a caller can retry the same generation. */

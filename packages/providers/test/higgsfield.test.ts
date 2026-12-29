@@ -546,3 +546,29 @@ test("higgsfield: the secret is never logged and never part of an error — even
   assert.ok(messages.some((message) => message.includes("[redacted]")), "what was cut out is marked");
   assert.deepEqual(logged, [], "the adapter logs nothing at all");
 });
+
+// ---- Found by the security hook after the first commits ----------------------------------------------
+
+test("higgsfield: a clip URL is only downloaded over https (or from the API's own host) — a completed job pointing elsewhere is failed, and nothing is fetched", async (t) => {
+  // Another machine's plain-http address, as far as the adapter can tell: same port space, different host name.
+  const internal = await mockHost(t, { bytes: new Uint8Array([1, 2, 3]) });
+  const internalUrl = `${internal.base.replace("127.0.0.1", "localhost")}/latest/meta-data`;
+
+  for (const url of [internalUrl, "http://169.254.169.254/latest/meta-data", "file:///etc/passwd", "ftp://cdn.example.test/clip.mp4", "//cdn.example.test/clip.mp4", "clip.mp4"]) {
+    const job = await polled(t, statusBody("completed", { video: { url } }));
+    assert.equal(job.status, "failed", url);
+    assert.equal(job.error, "completed, but its video URL is not one that may be downloaded (https only)", url);
+    assert.equal(job.videoUrl, undefined, url);
+  }
+
+  // A job that claims such a URL anyway (not from poll) is not downloaded either.
+  const higgsfield = new HiggsfieldProvider({ apiKey: CREDENTIAL, baseUrl: "http://127.0.0.1:1" });
+  const forged: Job = { provider: "higgsfield", jobId: "req-1", status: "succeeded", videoUrl: internalUrl };
+  await assert.rejects(higgsfield.fetch(forged), /job req-1 has a video URL that may not be downloaded \(https only\)/);
+  assert.equal(internal.requests.length, 0, "nothing was requested from the other host");
+
+  // https anywhere is fine (the CDN is not ours to name), and so is the API's own host — which is what the tests' media host is.
+  const ok = await polled(t, statusBody("completed", { video: { url: "https://cdn.example.test/clip.mp4" } }));
+  assert.equal(ok.status, "succeeded");
+  assert.equal(ok.videoUrl, "https://cdn.example.test/clip.mp4");
+});
