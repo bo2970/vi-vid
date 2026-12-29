@@ -9,7 +9,7 @@
   header, .head { display: flex; align-items: center; justify-content: space-between; }
   h1 { font-size: 16px; margin: 0; }
   h2 { font-size: 14px; margin: 0 0 6px; display: flex; align-items: center; gap: 6px; }
-  label { display: block; margin-top: 10px; }
+  label, .label { display: block; margin-top: 10px; }
   input, select, textarea { display: block; width: 100%; box-sizing: border-box; font: inherit; padding: 4px; }
   textarea { min-height: 96px; resize: vertical; }
   button { font: inherit; padding: 4px 10px; }
@@ -56,6 +56,7 @@
   #localModels { margin-top: 8px; padding: 8px; border: 1px solid #ddd; border-radius: 6px; }
   #localModels label { margin-top: 0; }
   #modelStatus, #hfProgress, #localStackStatus { margin-top: 4px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  #accountStatus { margin-top: 0; overflow-wrap: anywhere; }
 </style>
 </head>
 <body>
@@ -152,6 +153,15 @@
       </div>
       <div id="higgsfieldNote" class="note">Higgsfield（Wan 3.0 文字轉影片）：把 key id 和 key secret 用冒號接成一個字串貼上（keyId:secret）。憑證只由 Server URL 那台 server 送給 Higgsfield，瀏覽器不會直接呼叫 Higgsfield。每段 2–30 秒，解析度 480p／720p／1080p。費用以 Higgsfield 帳單為準。</div>
     </div>
+  </div>
+  <div id="higgsfieldAccount">
+    <div class="label">Higgsfield 帳號</div>
+    <div class="row">
+      <span id="accountStatus" class="note grow">尚未檢查</span>
+      <button id="accountLogin" type="button">用 Higgsfield 登入</button>
+      <button id="accountLogout" type="button" hidden>登出</button>
+    </div>
+    <div id="accountNote" class="note">登入會在新分頁開啟 Higgsfield 的授權頁；完成後回到這裡，狀態會變成「已登入」。登入資料（token）只放在 Server URL 那台 server 的記憶體裡：不會進到瀏覽器，也不會寫進磁碟，server 重新啟動後要重新登入。只支援和瀏覽器同一台機器上的 server（http://127.0.0.1:8787）。目前登入還不會用來生成影片：生成仍然使用影片 API key，或 Higgsfield API 憑證（keyId:secret）。</div>
   </div>
   <div id="localNote" class="bar warn" hidden>本機生成（ComfyUI・Wan2.2 TI2V-5B）：不需要影片 API key，也不計費。影片在 Server URL 那台機器上生成，一次一段，5 秒一段約 14 分鐘（估計）；文字和 prompt 會送到那台機器。畫面固定 1280×704、24 fps，每段最長 5 秒，解析度設定不適用。</div>
 

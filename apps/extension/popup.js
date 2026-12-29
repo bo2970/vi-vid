@@ -4,6 +4,8 @@
 // knob live in the settings view, which is this same document with the main view hidden — so
 // nothing typed or running is lost by opening it.
 import {
+  AUTH_POLL_MS,
+  AUTH_WAIT_MS,
   CLOUD_LLM_BASE_URL,
   CLOUD_LLM_MODEL,
   DEFAULT_PROVIDER,
@@ -22,6 +24,7 @@ import {
   SPLIT_LAZY,
   SPLIT_LLM,
   SPLIT_MODES,
+  authStatus,
   batchVideoUrl,
   buildGenerateBody,
   buildLazySplitBody,
@@ -32,6 +35,7 @@ import {
   costNote,
   createBatch,
   deleteScene,
+  describeAccount,
   describeDownload,
   describeModels,
   describeTime,
@@ -49,6 +53,8 @@ import {
   keyFieldFor,
   listModels,
   llmDefaults,
+  loginRedirectProblem,
+  logout,
   maskKey,
   pollUntilDone,
   regenerateScene,
@@ -56,6 +62,7 @@ import {
   splitLazy,
   splitModeFor,
   splitText,
+  startLogin,
   stitchBatch,
   videoUrl,
   waitBudgetMs,
@@ -251,6 +258,7 @@ function showSettings(focusId, notice = "") {
   bar.hidden = notice === "";
   updateKeys();
   refreshModels();
+  refreshAccount();
   if (focusId) {
     const field = $(focusId);
     const fold = field.closest("details");
@@ -263,6 +271,7 @@ function showSettings(focusId, notice = "") {
 
 function showMain() {
   clearTimeout(modelsTimer); // the download carries on in the server; only the watching stops
+  clearTimeout(accountTimer); // a login under way carries on in its tab; the settings look again when they are opened
   $("settingsView").hidden = true;
   $("mainView").hidden = false;
   refreshMain();
@@ -398,6 +407,101 @@ async function stopModelDownload() {
     $("hfCancel").disabled = false;
   }
   await refreshModels();
+}
+
+// ---- Higgsfield account: a login the server holds ------------------------------------------------
+
+let accountTimer;
+/** Bumped by every look at the account, so an answer that comes back late does not overwrite a newer one. */
+let accountLook = 0;
+/** While a login is under way in another tab: when the settings stop looking for it to finish. */
+let accountWaitUntil = 0;
+
+/**
+ * Show whether the server holds a Higgsfield login. While one is being made in another tab,
+ * look again every 2 s until it is there (or its ten minutes are up). The popup never sees a
+ * token: the answer is 已登入 or 尚未登入, nothing more.
+ */
+async function refreshAccount() {
+  clearTimeout(accountTimer);
+  if ($("settingsView").hidden) {
+    return;
+  }
+  const look = (accountLook += 1);
+  const out = $("accountStatus");
+  let status;
+  try {
+    status = await authStatus(serverUrl());
+  } catch (err) {
+    if (look === accountLook) {
+      accountWaitUntil = 0;
+      // A server from before the login existed has no such route: say that, not "HTTP 404".
+      show(out, err?.status === 404 ? "這個 server 還不支援帳號登入（請更新 server）" : `讀不到登入狀態：${message(err)}`, true);
+      $("accountLogin").hidden = false;
+      $("accountLogout").hidden = true;
+    }
+    return;
+  }
+  if (look !== accountLook) {
+    return;
+  }
+  const waiting = !status.authenticated && Date.now() < accountWaitUntil;
+  show(out, waiting ? "等待登入完成…（請在新分頁完成 Higgsfield 的授權）" : describeAccount(status));
+  $("accountLogin").hidden = status.authenticated;
+  $("accountLogout").hidden = !status.authenticated;
+  if (status.authenticated) {
+    accountWaitUntil = 0;
+  } else if (waiting) {
+    accountTimer = setTimeout(refreshAccount, AUTH_POLL_MS);
+  }
+}
+
+/** 用 Higgsfield 登入: ask the server for the authorization page and open it in a new tab; the server finishes the login. */
+async function loginAccount() {
+  const button = $("accountLogin");
+  const out = $("accountStatus");
+  button.disabled = true;
+  clearTimeout(accountTimer);
+  accountLook += 1; // whatever was being looked up is stale now
+  try {
+    const base = serverUrl();
+    const { url } = await startLogin(base);
+    const problem = loginRedirectProblem(base, url);
+    if (problem !== "") {
+      show(out, problem, true);
+      return;
+    }
+    await chrome.tabs.create({ url });
+    accountWaitUntil = Date.now() + AUTH_WAIT_MS;
+    show(out, "等待登入完成…（請在新分頁完成 Higgsfield 的授權）");
+    accountTimer = setTimeout(refreshAccount, AUTH_POLL_MS);
+  } catch (err) {
+    show(out, `無法開始登入：${message(err)}`, true);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+/** 登出: the server revokes the login at Higgsfield and forgets it. */
+async function logoutAccount() {
+  const button = $("accountLogout");
+  button.disabled = true;
+  clearTimeout(accountTimer);
+  accountWaitUntil = 0;
+  let revoked = true;
+  try {
+    ({ revoked } = await logout(serverUrl()));
+  } catch (err) {
+    show($("accountStatus"), `登出失敗：${message(err)}`, true);
+    return;
+  } finally {
+    button.disabled = false;
+  }
+  await refreshAccount();
+  if (!revoked && $("accountLogout").hidden) {
+    // Forgotten here, but Higgsfield did not confirm the revocation: the user can finish that on its side.
+    show($("accountStatus"), "已登出：這台 server 已經清除登入資料，但 Higgsfield 沒有確認撤銷；需要的話，可以到 Higgsfield 的帳號設定移除 ViVid 的授權。");
+  }
 }
 
 function clearKey(id) {
@@ -1243,6 +1347,9 @@ $("checkHealth").addEventListener("click", async () => {
 $("serverUrl").addEventListener("input", updateServerNote);
 $("serverUrl").addEventListener("change", checkHealth);
 $("serverUrl").addEventListener("change", refreshModels);
+$("serverUrl").addEventListener("change", refreshAccount);
+$("accountLogin").addEventListener("click", loginAccount);
+$("accountLogout").addEventListener("click", logoutAccount);
 for (const id of KEY_IDS) {
   $(id).addEventListener("input", updateKeys);
   $(`${id}Clear`).addEventListener("click", () => clearKey(id));

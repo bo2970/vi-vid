@@ -1102,7 +1102,7 @@ test("the settings: no key field for a local LLM, none for local video, a link b
  * are the ones `popup.html` declares (id, tag, type, initial value, `hidden`, the options of a
  * select). Evidence about the wiring, not about Chrome.
  */
-async function openPopup(name, stored, respond) {
+async function openPopup(name, stored, respond, extraGlobals = {}) {
   const elements = new Map();
   const makeElement = (tagName, attrs = {}) => {
     const listeners = new Map();
@@ -1149,7 +1149,9 @@ async function openPopup(name, stored, respond) {
   }
   const storage = { ...stored };
   const requests = [];
+  const tabs = [];
   const globals = {
+    ...extraGlobals,
     document: {
       getElementById: (id) => elements.get(id) ?? assert.fail(`popup.js asked for #${id}, which popup.html does not have`),
       createElement: (tag) => makeElement(tag),
@@ -1165,6 +1167,13 @@ async function openPopup(name, stored, respond) {
               delete storage[key];
             }
           },
+        },
+      },
+      // Brief 017: the login page is opened in a tab of its own; what was asked for is all that is kept.
+      tabs: {
+        create: async (properties) => {
+          tabs.push(properties);
+          return { id: tabs.length };
         },
       },
     },
@@ -1202,7 +1211,7 @@ async function openPopup(name, stored, respond) {
     }
   };
   await settle();
-  return { $: (id) => elements.get(id), storage, requests, settle, close: restoreGlobals };
+  return { $: (id) => elements.get(id), storage, requests, tabs, settle, close: restoreGlobals };
 }
 
 /** A ViVid server that is up, makes a plan for any `/split`, and has the model list of a Spark with nothing downloaded yet. */
@@ -2206,4 +2215,362 @@ test("popup, 懶人 asks for no LLM key even when the stored LLM would need one;
   await $("makeVideo").fire("click");
   await popup.settle();
   assert.deepEqual(popup.requests.filter((request) => request.path === "/split").map((request) => request.body.llm), [{ baseUrl: LOCAL_LLM_BASE_URL, model: LOCAL_LLM_MODEL }]);
+});
+
+// ---- Higgsfield account login (brief 017): the server holds the tokens ---------------------------------
+
+import { AUTH_POLL_MS, AUTH_WAIT_MS, authStatus, describeAccount, loginRedirectProblem, logout, startLogin } from "../api.js";
+import { HIGGSFIELD_CLIENT_ID, HIGGSFIELD_REDIRECT_URI } from "../../server/src/oauth.ts";
+
+/** An authorization URL as the server makes it — on a made-up host: the popup opens what it is given. */
+const LOGIN_URL = `https://auth.example/oauth/authorize?response_type=code&client_id=${encodeURIComponent(HIGGSFIELD_CLIENT_ID)}&redirect_uri=${encodeURIComponent(HIGGSFIELD_REDIRECT_URI)}&state=state-1&code_challenge=abc&code_challenge_method=S256`;
+
+test("startLogin, authStatus and logout talk to /auth/* — and nothing but https is ever taken as a login URL", async () => {
+  const started = fakeFetch([reply(200, { url: LOGIN_URL, state: "state-1" })]);
+  assert.deepEqual(await startLogin(`${BASE}/`, started), { url: LOGIN_URL, state: "state-1" });
+  assert.equal(started.calls[0].url, `${BASE}/auth/start`);
+  assert.equal(started.calls[0].init?.method ?? "GET", "GET");
+  assert.equal(started.calls[0].init?.body, undefined);
+  // What a tab would be opened on is held to https: no script, no file, no plain http, no half an answer.
+  for (const answer of [
+    { url: "javascript:alert(1)", state: "s" },
+    { url: "http://auth.example/oauth/authorize", state: "s" },
+    { url: "chrome://settings", state: "s" },
+    { url: "file:///etc/passwd", state: "s" },
+    { url: "not a url", state: "s" },
+    { state: "s" },
+    { url: LOGIN_URL },
+    { url: LOGIN_URL, state: "" },
+  ]) {
+    await assert.rejects(startLogin(BASE, fakeFetch([reply(200, answer)])), /server did not return a login URL/, JSON.stringify(answer));
+  }
+  await assert.rejects(startLogin(BASE, fakeFetch([reply(502, { error: "could not reach Higgsfield's OAuth metadata (the request failed)" })])), /could not reach Higgsfield's OAuth metadata/);
+
+  const status = fakeFetch([reply(200, { authenticated: false })]);
+  assert.deepEqual(await authStatus(BASE, status), { authenticated: false });
+  assert.equal(status.calls[0].url, `${BASE}/auth/status`);
+  assert.deepEqual(await authStatus(BASE, fakeFetch([reply(200, { authenticated: true, expiresAt: "2026-12-29T11:00:00.000Z" })])), {
+    authenticated: true,
+    expiresAt: "2026-12-29T11:00:00.000Z",
+  });
+  // Only those two fields are passed on: whatever else a server might send stays out of the popup.
+  assert.deepEqual(await authStatus(BASE, fakeFetch([reply(200, { authenticated: true, expiresAt: 5, accessToken: "at-SECRET", refresh_token: "rt-SECRET" })])), { authenticated: true });
+  assert.deepEqual(await authStatus(BASE, fakeFetch([reply(200, { authenticated: "yes", expiresAt: "2026-12-29T11:00:00.000Z" })])), { authenticated: false });
+
+  const out = fakeFetch([reply(200, { ok: true, revoked: true })]);
+  assert.deepEqual(await logout(BASE, out), { ok: true, revoked: true });
+  assert.equal(out.calls[0].url, `${BASE}/auth/logout`);
+  assert.equal(out.calls[0].init.method, "POST");
+  assert.equal(out.calls[0].init.body, undefined);
+  assert.deepEqual(await logout(BASE, fakeFetch([reply(200, { ok: true, revoked: false })])), { ok: true, revoked: false });
+  await assertErrorsPropagate(startLogin);
+  await assertErrorsPropagate(authStatus);
+  await assertErrorsPropagate(logout);
+});
+
+test("loginRedirectProblem: a login can only finish on the server its redirect comes back to — this machine, port 8787", () => {
+  for (const server of ["http://127.0.0.1:8787", "http://127.0.0.1:8787/", " http://localhost:8787 "]) {
+    assert.equal(loginRedirectProblem(server, LOGIN_URL), "", server);
+  }
+  for (const server of ["http://127.0.0.1:9000", "http://192.168.1.50:8787", "http://spark.local:8787", "https://127.0.0.1:8787"]) {
+    const problem = loginRedirectProblem(server, LOGIN_URL);
+    assert.match(problem, /^帳號登入完成後，瀏覽器會回到 http:\/\/127\.0\.0\.1:8787，但目前的 Server URL 是 /, server);
+    assert.ok(problem.includes(new URL(server).origin), server);
+  }
+  // A redirect that is not on this machine is never "the same server", whatever the Server URL says.
+  const elsewhere = LOGIN_URL.replace(encodeURIComponent(HIGGSFIELD_REDIRECT_URI), encodeURIComponent("http://192.168.1.50:8787/oauth/callback"));
+  assert.notEqual(loginRedirectProblem("http://192.168.1.50:8787", elsewhere), "");
+  // Nothing to compare: the server knows its own redirect.
+  assert.equal(loginRedirectProblem("http://127.0.0.1:9000", "https://auth.example/oauth/authorize"), "");
+  assert.equal(loginRedirectProblem("", LOGIN_URL), "");
+});
+
+test("describeAccount: 已登入 with how long the current token lasts, or 尚未登入 — and never anything of the token", () => {
+  const now = Date.parse("2026-12-29T10:00:00Z");
+  assert.equal(describeAccount({ authenticated: false }, now), "尚未登入");
+  assert.equal(describeAccount(undefined, now), "尚未登入");
+  assert.equal(describeAccount({ authenticated: true, expiresAt: "2026-12-29T10:58:00Z" }, now), "已登入（目前的 token 約 58 分鐘後到期）");
+  assert.equal(describeAccount({ authenticated: true }, now), "已登入");
+  assert.equal(describeAccount({ authenticated: true, expiresAt: "2026-12-29T09:00:00Z" }, now), "已登入");
+  assert.equal(describeAccount({ authenticated: true, expiresAt: "soon" }, now), "已登入");
+  assert.equal(AUTH_POLL_MS, 2000);
+  assert.equal(AUTH_WAIT_MS, 10 * 60 * 1000, "as long as the server keeps a login's state");
+});
+
+test("the settings have a Higgsfield 帳號 block — 狀態, 用 Higgsfield 登入, 登出 — next to the API credential, which stays", () => {
+  const block = POPUP_HTML.match(/<div id="higgsfieldAccount">([\s\S]*?)\n  <\/div>/);
+  assert.ok(block, "the account is one block of the settings view");
+  assert.ok(POPUP_HTML.indexOf('<div id="settingsView" hidden>') < POPUP_HTML.indexOf('<div id="higgsfieldAccount">'));
+  for (const id of ["accountStatus", "accountLogin", "accountLogout", "accountNote"]) {
+    assert.ok(block[1].includes(`id="${id}"`), id);
+    assert.equal(POPUP_HTML.split(`id="${id}"`).length - 1, 1, id);
+  }
+  assert.match(block[1], /<div class="label">Higgsfield 帳號<\/div>/);
+  assert.match(block[1], /<button id="accountLogin" type="button">用 Higgsfield 登入<\/button>/);
+  assert.match(block[1], /<button id="accountLogout" type="button" hidden>登出<\/button>/);
+  // Nothing is typed here: no field, least of all one for a secret.
+  assert.equal(/<input|<textarea|<select|type="password"/.test(block[1]), false);
+  // The note: where the login is kept, that a restart ends it, and that generation still uses a key.
+  const note = block[1].match(/<div id="accountNote" class="note">([^<]*)<\/div>/)?.[1] ?? "";
+  for (const part of ["新分頁", "記憶體", "不會進到瀏覽器", "不會寫進磁碟", "重新啟動後要重新登入", "http://127.0.0.1:8787", "還不會用來生成影片", "keyId:secret"]) {
+    assert.ok(note.includes(part), part);
+  }
+
+  // The fallback is where it was: the API credential field, one password input, inside the video-key block.
+  assert.equal(block[1].includes('id="higgsfieldKey"'), false);
+  assert.match(POPUP_HTML, /<input id="higgsfieldKey" type="password" autocomplete="off"/);
+  assert.equal(POPUP_HTML.split('type="password"').length - 1, 3);
+  assert.equal(POPUP_HTML.split("<section").length - 1, 2);
+  assert.equal(POPUP_HTML.split('class="card"').length - 1, 2);
+  // Nothing of the login is a setting: no storage key for it, so nothing of it is ever written to chrome.storage.
+  for (const key of PERSISTED) {
+    assert.equal(/account|auth|token|login|state/i.test(key), false, key);
+  }
+
+  // The wiring: one place opens a tab, with the URL the server gave; the popup knows no authorization host of its own.
+  assert.equal(POPUP_JS.split("chrome.tabs.create(").length - 1, 1);
+  assert.match(POPUP_JS, /await chrome\.tabs\.create\(\{ url \}\);/);
+  assert.match(POPUP_JS, /\$\("accountLogin"\)\.addEventListener\("click", loginAccount\);/);
+  assert.match(POPUP_JS, /\$\("accountLogout"\)\.addEventListener\("click", logoutAccount\);/);
+  for (const source of [POPUP_JS, API_JS_SOURCE, POPUP_HTML, JSON.stringify(MANIFEST)]) {
+    assert.equal(/higgsfield\.ai|_clerk|oauth-authorization-server|github\.io/i.test(source), false);
+    assert.equal(/access_token|refresh_token|code_verifier|client_secret/i.test(source), false);
+  }
+  // Opening a tab needs no new permission, and none was added.
+  assert.deepEqual(MANIFEST.permissions, ["storage", "activeTab", "scripting"]);
+  assert.deepEqual(MANIFEST.host_permissions, ["http://127.0.0.1/*", "http://localhost/*"]);
+  // The default provider is what it was.
+  assert.equal(DEFAULT_PROVIDER, "pika");
+  assert.match(POPUP_HTML, /<option value="pika" selected>pika<\/option>/);
+});
+
+/** Timers the test fires by hand: the popup's 2 s look-again never has to be waited for. */
+function handTimers() {
+  const pending = new Map();
+  let next = 1;
+  return {
+    pending,
+    globals: {
+      setTimeout: (run, ms) => {
+        pending.set(next, { run, ms });
+        return next++;
+      },
+      clearTimeout: (id) => void pending.delete(id),
+    },
+    /** Run the one timer that is waiting. */
+    async fire() {
+      assert.equal(pending.size, 1, "exactly one timer is waiting");
+      const [[id, timer]] = pending;
+      pending.delete(id);
+      await timer.run();
+    },
+  };
+}
+
+/** A ViVid server with the account routes: `account` is what it holds, and a test changes it as a login would. */
+function accountServer(account, extra = () => undefined) {
+  const base = localServer();
+  return (request) => {
+    const { method, path } = request;
+    if (method === "GET" && path === "/auth/status") {
+      return [200, account.authenticated ? { authenticated: true, expiresAt: account.expiresAt } : { authenticated: false }];
+    }
+    if (method === "GET" && path === "/auth/start") {
+      return account.startError ? [502, { error: account.startError }] : [200, { url: account.loginUrl ?? LOGIN_URL, state: "state-1" }];
+    }
+    if (method === "POST" && path === "/auth/logout") {
+      account.authenticated = false;
+      return [200, { ok: true, revoked: account.revoked !== false }];
+    }
+    return extra(request) ?? base(request);
+  };
+}
+
+const paths = (popup, prefix) => popup.requests.filter((request) => request.path.startsWith(prefix)).map((request) => `${request.method} ${request.path}`);
+
+test("popup, Higgsfield 帳號: 登入 opens the server's URL in a new tab, the status is polled until 已登入, 登出 clears it — and nothing of it is stored", async (t) => {
+  const timers = handTimers();
+  const account = { authenticated: false, expiresAt: new Date(Date.now() + 58 * 60 * 1000 + 5000).toISOString() };
+  const popup = await openPopup("account", {}, accountServer(account), timers.globals);
+  t.after(popup.close);
+  const { $ } = popup;
+
+  // Nothing is asked about the account until the settings are opened.
+  assert.deepEqual(paths(popup, "/auth"), []);
+  await $("openSettings").fire("click");
+  await popup.settle();
+  assert.deepEqual(paths(popup, "/auth"), ["GET /auth/status"]);
+  assert.equal($("accountStatus").textContent, "尚未登入");
+  assert.equal($("accountLogin").hidden, false);
+  assert.equal($("accountLogout").hidden, true);
+  assert.equal(timers.pending.size, 0, "not logged in and no login under way: nothing to wait for");
+
+  // 用 Higgsfield 登入: the URL comes from the server and is opened, as it is, in a new tab.
+  await $("accountLogin").fire("click");
+  await popup.settle();
+  assert.deepEqual(paths(popup, "/auth"), ["GET /auth/status", "GET /auth/start"]);
+  assert.deepEqual(popup.tabs, [{ url: LOGIN_URL }]);
+  assert.match($("accountStatus").textContent, /^等待登入完成…/);
+  assert.equal($("accountLogin").disabled, false);
+  assert.deepEqual([...timers.pending.values()].map((timer) => timer.ms), [AUTH_POLL_MS]);
+
+  // The poll: not yet — look again in 2 s; then the login lands in the server, and the next look sees it.
+  await timers.fire();
+  await popup.settle();
+  assert.match($("accountStatus").textContent, /^等待登入完成…/);
+  assert.equal($("accountLogout").hidden, true);
+  assert.deepEqual([...timers.pending.values()].map((timer) => timer.ms), [AUTH_POLL_MS]);
+  account.authenticated = true;
+  await timers.fire();
+  await popup.settle();
+  assert.equal($("accountStatus").textContent, "已登入（目前的 token 約 58 分鐘後到期）");
+  assert.equal($("accountLogin").hidden, true);
+  assert.equal($("accountLogout").hidden, false);
+  assert.equal(timers.pending.size, 0, "logged in: the polling is over");
+  assert.deepEqual(paths(popup, "/auth"), ["GET /auth/status", "GET /auth/start", "GET /auth/status", "GET /auth/status"]);
+  assert.equal(popup.tabs.length, 1, "one click, one tab");
+
+  // Closed and opened again, the settings ask the server: the login lives there, not in the popup.
+  await $("closeSettings").fire("click");
+  await $("openSettings").fire("click");
+  await popup.settle();
+  assert.equal($("accountStatus").textContent, "已登入（目前的 token 約 58 分鐘後到期）");
+  assert.equal($("accountLogout").hidden, false);
+
+  // 登出.
+  await $("accountLogout").fire("click");
+  await popup.settle();
+  assert.deepEqual(paths(popup, "/auth").slice(-2), ["POST /auth/logout", "GET /auth/status"]);
+  assert.equal(popup.requests.find((request) => request.path === "/auth/logout").body, undefined);
+  assert.equal($("accountStatus").textContent, "尚未登入");
+  assert.equal($("accountLogin").hidden, false);
+  assert.equal($("accountLogout").hidden, true);
+  assert.equal($("accountLogout").disabled, false);
+  assert.equal(timers.pending.size, 0);
+
+  // Nothing of the login was written to storage, and no request carried anything but a path.
+  assert.equal(Object.keys(popup.storage).some((key) => /account|auth|token|login|state/i.test(key)), false, Object.keys(popup.storage).join(","));
+  assert.equal(JSON.stringify(popup.storage).includes("state-1"), false);
+  for (const request of popup.requests.filter((candidate) => candidate.path.startsWith("/auth"))) {
+    assert.equal(request.body, undefined);
+  }
+  // The default provider did not move.
+  assert.equal($("provider").value, "pika");
+});
+
+test("popup, Higgsfield 帳號: a login that cannot finish opens no tab — wrong port, an old server, a refused start, a URL that is not https", async (t) => {
+  // The server in use is on another port: the redirect would land on nothing.
+  const timers = handTimers();
+  const account = { authenticated: false };
+  const other = await openPopup("account-port", { serverUrl: "http://127.0.0.1:9000" }, accountServer(account), timers.globals);
+  await other.$("openSettings").fire("click");
+  await other.$("accountLogin").fire("click");
+  await other.settle();
+  assert.deepEqual(other.tabs, []);
+  assert.match(other.$("accountStatus").textContent, /^帳號登入完成後，瀏覽器會回到 http:\/\/127\.0\.0\.1:8787，但目前的 Server URL 是 http:\/\/127\.0\.0\.1:9000/);
+  assert.equal(timers.pending.size, 0, "nothing to wait for");
+  other.close();
+
+  // The server could not start a login: its reason is shown.
+  account.startError = "could not reach Higgsfield's OAuth metadata (the request failed)";
+  const refused = await openPopup("account-refused", {}, accountServer(account), handTimers().globals);
+  await refused.$("openSettings").fire("click");
+  await refused.$("accountLogin").fire("click");
+  await refused.settle();
+  assert.deepEqual(refused.tabs, []);
+  assert.equal(refused.$("accountStatus").textContent, "無法開始登入：could not reach Higgsfield's OAuth metadata (the request failed)");
+  assert.equal(refused.$("accountLogin").disabled, false, "the button is free for another try");
+  refused.close();
+
+  // A URL that is not https is never opened, whatever server sent it.
+  for (const loginUrl of ["javascript:alert(1)", "http://auth.example/oauth/authorize", "chrome://settings"]) {
+    const odd = await openPopup(`account-odd-${loginUrl.length}`, {}, accountServer({ authenticated: false, loginUrl }), handTimers().globals);
+    await odd.$("openSettings").fire("click");
+    await odd.$("accountLogin").fire("click");
+    await odd.settle();
+    assert.deepEqual(odd.tabs, [], loginUrl);
+    assert.equal(odd.$("accountStatus").textContent, "無法開始登入：server did not return a login URL");
+    odd.close();
+  }
+
+  // A server from before brief 017 has no /auth routes: the settings say so, and everything else works as it did.
+  const old = await openPopup("account-old", {}, localServer(), handTimers().globals);
+  t.after(old.close);
+  await old.$("openSettings").fire("click");
+  await old.settle();
+  assert.equal(old.$("accountStatus").textContent, "這個 server 還不支援帳號登入（請更新 server）");
+  assert.equal(old.$("accountLogin").hidden, false);
+  assert.equal(old.$("accountLogout").hidden, true);
+  assert.equal(old.$("healthResult").textContent, "連線正常（providers: fal, pika, comfy）");
+});
+
+test("popup, Higgsfield 帳號: closing the settings stops the polling; Higgsfield not confirming a logout is said; a login changes nothing about generating", async (t) => {
+  const timers = handTimers();
+  const account = { authenticated: false, revoked: false, expiresAt: new Date(Date.now() + 30 * 60 * 1000 + 5000).toISOString() };
+  const generated = [];
+  const popup = await openPopup(
+    "account-fallback",
+    {},
+    accountServer(account, (request) => {
+      if (request.method === "POST" && request.path === "/generate") {
+        generated.push(request.body);
+        return [201, { id: "job-a", provider: "higgsfield", status: "failed", error: "stop here" }];
+      }
+      return undefined;
+    }),
+    timers.globals,
+  );
+  t.after(popup.close);
+  const { $ } = popup;
+
+  // A login is begun, and the settings are closed before it is finished: nobody keeps asking.
+  await $("openSettings").fire("click");
+  await $("accountLogin").fire("click");
+  await popup.settle();
+  assert.equal(timers.pending.size, 1);
+  await $("closeSettings").fire("click");
+  await popup.settle();
+  assert.equal(timers.pending.size, 0);
+  const asked = paths(popup, "/auth/status").length;
+  // Meanwhile the login landed. Opening the settings again shows it.
+  account.authenticated = true;
+  await $("openSettings").fire("click");
+  await popup.settle();
+  assert.equal(paths(popup, "/auth/status").length, asked + 1);
+  assert.equal($("accountStatus").textContent, "已登入（目前的 token 約 30 分鐘後到期）");
+
+  // Logged in, Higgsfield chosen, no API credential: generating still asks for the credential — the login is not used for it yet.
+  $("provider").value = "higgsfield";
+  await $("provider").fire("change");
+  assert.equal($("higgsfieldKeyField").hidden, false, "the API credential field is there, as before");
+  await $("closeSettings").fire("click");
+  $("quickSingle").checked = true;
+  await $("quickSingle").fire("change");
+  $("mainText").value = "a cat walks in";
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  assert.equal($("settingsView").hidden, false, "the settings opened on the credential field");
+  assert.match($("settingsNotice").textContent, /^還沒有 Higgsfield 憑證/);
+  assert.deepEqual(generated, []);
+  // With the credential typed in, it is what /generate gets — exactly as without a login.
+  $("higgsfieldKey").value = "hf-key-id:hf-test-SECRET";
+  await $("higgsfieldKey").fire("input");
+  await $("closeSettings").fire("click");
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  assert.equal(generated.length, 1);
+  assert.equal(generated[0].provider, "higgsfield");
+  assert.equal(generated[0].apiKey, "hf-key-id:hf-test-SECRET");
+  for (const request of popup.requests.filter((candidate) => candidate.path.startsWith("/auth"))) {
+    assert.equal(JSON.stringify(request).includes("hf-test-SECRET"), false, "the API credential is not sent to the account routes");
+  }
+
+  // 登出 when Higgsfield does not confirm the revocation: forgotten here, and the user is told what is left to do.
+  await $("openSettings").fire("click");
+  await popup.settle();
+  await $("accountLogout").fire("click");
+  await popup.settle();
+  assert.match($("accountStatus").textContent, /^已登出：這台 server 已經清除登入資料，但 Higgsfield 沒有確認撤銷/);
+  assert.equal($("accountLogin").hidden, false);
+  assert.equal($("accountLogout").hidden, true);
 });

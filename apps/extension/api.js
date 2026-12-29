@@ -700,6 +700,84 @@ export function describeModels(info) {
   return lines.join("\n");
 }
 
+// ---- Higgsfield account: a login the server holds ------------------------------------------------
+
+/** How often the settings look again while a login is under way in another tab. */
+export const AUTH_POLL_MS = 2000;
+/** How long they keep looking: as long as the server keeps a login's state. */
+export const AUTH_WAIT_MS = 10 * 60 * 1000;
+
+/**
+ * `GET {baseUrl}/auth/start`. Resolves to `{ url, state }`: the authorization page to open in
+ * a tab, and the state of this login. The URL comes from the server and is opened as it is, so
+ * it is held to `https://` here — nothing else is ever handed to `chrome.tabs.create`.
+ */
+export async function startLogin(baseUrl, fetchImpl = fetch) {
+  const answer = await call(fetchImpl, `${serverBase(baseUrl)}/auth/start`);
+  let url;
+  try {
+    url = new URL(text(answer.url));
+  } catch {
+    url = undefined;
+  }
+  if (url?.protocol !== "https:" || typeof answer.state !== "string" || answer.state === "") {
+    throw new Error("server did not return a login URL");
+  }
+  return { url: url.href, state: answer.state };
+}
+
+/**
+ * `GET {baseUrl}/auth/status`. Resolves to `{ authenticated, expiresAt? }` — whether the server
+ * holds a Higgsfield login, and until when its current token lasts. The tokens themselves never
+ * come to the browser: there is no field for one.
+ */
+export async function authStatus(baseUrl, fetchImpl = fetch) {
+  const answer = await call(fetchImpl, `${serverBase(baseUrl)}/auth/status`);
+  const status = { authenticated: answer.authenticated === true };
+  if (status.authenticated && typeof answer.expiresAt === "string") {
+    status.expiresAt = answer.expiresAt;
+  }
+  return status;
+}
+
+/** `POST {baseUrl}/auth/logout`. Resolves to `{ ok, revoked }`: the server has forgotten the login, and whether Higgsfield revoked it. */
+export async function logout(baseUrl, fetchImpl = fetch) {
+  const answer = await call(fetchImpl, `${serverBase(baseUrl)}/auth/logout`, { method: "POST", headers: { Accept: "application/json" } });
+  return { ok: answer.ok === true, revoked: answer.revoked === true };
+}
+
+/**
+ * Why a login started on `serverUrl` could not finish, or `""`. The authorization page sends
+ * the browser back to the `redirect_uri` inside `loginUrl` — one fixed address on this machine.
+ * When the server in use is not the one listening there (another port, another machine), the
+ * redirect would land on nothing: better said before a tab is opened than found out after.
+ */
+export function loginRedirectProblem(serverUrl, loginUrl) {
+  let redirect;
+  let server;
+  try {
+    redirect = new URL(new URL(text(loginUrl)).searchParams.get("redirect_uri") ?? "");
+    server = new URL(text(serverUrl).trim());
+  } catch {
+    return ""; // nothing to compare: the server knows its own redirect
+  }
+  const port = (url) => url.port || (url.protocol === "https:" ? "443" : "80");
+  const same = redirect.protocol === server.protocol && port(redirect) === port(server) && isLoopbackUrl(redirect.href) && isLoopbackUrl(server.href);
+  return same ? "" : `帳號登入完成後，瀏覽器會回到 ${redirect.origin}，但目前的 Server URL 是 ${server.origin}：登入只支援在這台機器上、以 ${redirect.origin} 執行的 server。`;
+}
+
+/** The account line of the settings: 「已登入」 with how long the current token lasts, or 「尚未登入」. */
+export function describeAccount(status, now = Date.now()) {
+  if (status?.authenticated !== true) {
+    return "尚未登入";
+  }
+  const until = typeof status.expiresAt === "string" ? Date.parse(status.expiresAt) : Number.NaN;
+  if (!Number.isFinite(until) || until <= now) {
+    return "已登入";
+  }
+  return `已登入（目前的 token 約 ${formatDuration((until - now) / 1000)}後到期）`;
+}
+
 // ---- Small rules for the settings view ------------------------------------------------------
 
 /**
