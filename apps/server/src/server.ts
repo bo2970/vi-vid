@@ -947,6 +947,13 @@ export function createServer(opts: ServerOptions = {}): http.Server {
           error: "the Higgsfield account login is only served on this machine: open the server as http://127.0.0.1:<port>, from the machine it runs on",
         });
       }
+      // A browser says where a request comes from. One from another site that names no origin — an
+      // image tag, a link, a form GET — is neither the extension nor a page of this machine. The
+      // redirect back from Higgsfield is such a navigation by its nature: it is judged by its state.
+      if (path !== "/oauth/callback" && req.headers["sec-fetch-site"] === "cross-site" && req.headers.origin === undefined) {
+        req.resume();
+        return sendJson(res, 403, { error: "cross-site requests to the Higgsfield account routes are refused" });
+      }
       if (path === "/auth/start") {
         return authStart(res);
       }

@@ -145,6 +145,8 @@ export function createOAuthClient(options: OAuthOptions = {}): OAuthClient {
   /** Bumped whenever the tokens are replaced or dropped: a refresh that started before that does not write its answer. */
   let generation = 0;
   let refreshing: Promise<void> | undefined;
+  /** Bumped by every logout: a login that was still being finished when one happened is not kept. */
+  let logouts = 0;
   /** Secrets seen in flight (a code, a verifier) that an error message must not repeat. */
   const transient = new Set<string>();
 
@@ -261,9 +263,10 @@ export function createOAuthClient(options: OAuthOptions = {}): OAuthClient {
     });
     const answer = parseObject(text);
     if (status !== 200 || !answer) {
-      const code = typeof answer?.error === "string" ? answer.error : `HTTP ${status}`;
-      const detail = typeof answer?.error_description === "string" ? `: ${answer.error_description.slice(0, 200)}` : "";
-      throw new OAuthError(code === "invalid_grant" ? 400 : 502, redact(`Higgsfield's token endpoint refused (${code}${detail})`));
+      // Cut the secrets out first, then to length: a cut through the middle of a token would leave half of it unrecognized.
+      const code = typeof answer?.error === "string" ? redact(answer.error).slice(0, 80) : `HTTP ${status}`;
+      const detail = typeof answer?.error_description === "string" ? `: ${redact(answer.error_description).slice(0, 200)}` : "";
+      throw new OAuthError(answer?.error === "invalid_grant" ? 400 : 502, `Higgsfield's token endpoint refused (${code}${detail})`);
     }
     const accessToken = answer.access_token;
     if (typeof accessToken !== "string" || accessToken === "") {
@@ -295,15 +298,21 @@ export function createOAuthClient(options: OAuthOptions = {}): OAuthClient {
       const refused = query.get("error");
       if (refused !== null) {
         const detail = query.get("error_description");
-        throw new OAuthError(400, `Higgsfield did not authorize the login (${refused.slice(0, 80)}${detail ? `: ${detail.slice(0, 200)}` : ""})`);
+        throw new OAuthError(400, `Higgsfield did not authorize the login (${redact(refused).slice(0, 80)}${detail ? `: ${redact(detail).slice(0, 200)}` : ""})`);
       }
       const code = query.get("code") ?? "";
       if (code === "") {
         throw new OAuthError(400, "the redirect carried no authorization code");
       }
       transient.add(code);
+      const loggedOut = logouts;
       try {
         const fresh = await grant({ grant_type: "authorization_code", code, redirect_uri: redirectUri, code_verifier: entry.verifier });
+        if (logouts !== loggedOut) {
+          // Someone logged out while the code was being traded: that stands. What just arrived is given back, not kept.
+          await revoke(fresh);
+          throw new OAuthError(409, "logged out while this login was being finished: nothing was kept — log in again");
+        }
         generation += 1;
         tokens = fresh;
       } finally {
@@ -387,20 +396,16 @@ export function createOAuthClient(options: OAuthOptions = {}): OAuthClient {
     return tokens.expiresAt === undefined ? { authenticated: true } : { authenticated: true, expiresAt: new Date(tokens.expiresAt).toISOString() };
   }
 
-  async function logout(): Promise<{ revoked: boolean }> {
-    const held = tokens;
-    // Forgotten first: whatever the authorization server says, this server holds nothing afterwards.
-    generation += 1;
-    tokens = undefined;
-    for (const entry of pending.values()) {
-      transient.delete(entry.verifier);
+  /**
+   * Revoke `held` at the authorization server (RFC 7009): the refresh token first — revoking it
+   * ends the grant — and the access token as well, for a server that keeps them apart.
+   * Resolves to whether both were confirmed; `false` when there is no revocation endpoint.
+   */
+  async function revoke(held: Tokens): Promise<boolean> {
+    const revocation = endpoints?.revocation;
+    if (revocation === undefined) {
+      return false;
     }
-    pending.clear();
-    if (!held || !endpoints?.revocation) {
-      return { revoked: false };
-    }
-    const { revocation } = endpoints;
-    // RFC 7009. The refresh token first: revoking it ends the grant; the access token as well, for a server that keeps them apart.
     const targets: [string, string][] = [];
     if (held.refreshToken) {
       targets.push([held.refreshToken, "refresh_token"]);
@@ -419,7 +424,24 @@ export function createOAuthClient(options: OAuthOptions = {}): OAuthClient {
         revoked = false;
       }
     }
-    return { revoked };
+    return revoked;
+  }
+
+  async function logout(): Promise<{ revoked: boolean }> {
+    // A refresh under way is let finish first: what it brings is what is alive at Higgsfield, and so what has to be revoked.
+    if (refreshing) {
+      await refreshing.catch(() => {});
+    }
+    const held = tokens;
+    // Forgotten before anything is asked of the authorization server: whatever it says, this server holds nothing afterwards.
+    logouts += 1;
+    generation += 1;
+    tokens = undefined;
+    for (const entry of pending.values()) {
+      transient.delete(entry.verifier);
+    }
+    pending.clear();
+    return { revoked: held ? await revoke(held) : false };
   }
 
   return { start, finish, status, accessToken, logout, redact };

@@ -87,8 +87,9 @@ export async function listMcpTools(accessToken: string, options: McpOptions = {}
       if (res.status === 401 || res.status === 403) {
         await res.body?.cancel().catch(() => {});
         const challenge = res.headers.get("www-authenticate");
-        const why = challenge ? `: ${challenge.slice(0, 300)}` : "";
-        throw new McpError(res.status === 401 ? 401 : 502, redact(`the MCP server did not accept the login for ${method} (HTTP ${res.status}${why})`));
+        // The token is cut out first, then the text to length: a cut through a token would leave half of it unrecognized.
+        const why = challenge ? `: ${redact(challenge).slice(0, 300)}` : "";
+        throw new McpError(res.status === 401 ? 401 : 502, `the MCP server did not accept the login for ${method} (HTTP ${res.status}${why})`);
       }
       if (notification) {
         await res.body?.cancel().catch(() => {});
@@ -98,8 +99,8 @@ export async function listMcpTools(accessToken: string, options: McpOptions = {}
         return undefined;
       }
       if (!res.ok) {
-        const detail = (await readText(res).catch(() => "")).slice(0, 300);
-        throw new McpError(502, redact(`the MCP server answered ${method} with HTTP ${res.status}${detail ? `: ${detail}` : ""}`));
+        const detail = redact(await readText(res).catch(() => "")).slice(0, 300);
+        throw new McpError(502, `the MCP server answered ${method} with HTTP ${res.status}${detail ? `: ${detail}` : ""}`);
       }
       let reply: Record<string, unknown> | undefined;
       try {
@@ -115,8 +116,8 @@ export async function listMcpTools(accessToken: string, options: McpOptions = {}
       }
       const failure = asRecord(reply.error);
       if (failure) {
-        const text = typeof failure.message === "string" ? failure.message.slice(0, 300) : "no message";
-        throw new McpError(502, redact(`MCP ${method} failed (${String(failure.code)}): ${text}`));
+        const text = typeof failure.message === "string" ? redact(failure.message).slice(0, 300) : "no message";
+        throw new McpError(502, `MCP ${method} failed (${redact(String(failure.code)).slice(0, 40)}): ${text}`);
       }
       const result = asRecord(reply.result);
       if (!result) {

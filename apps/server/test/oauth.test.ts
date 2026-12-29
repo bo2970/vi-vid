@@ -75,7 +75,7 @@ interface FakeAuth {
   /** The metadata document; a test may change it before the first login starts. */
   metadata: Record<string, unknown>;
   /** What `/token` answers; the default issues `ACCESS_1` for a code and `ACCESS_2`, `ACCESS_3` for refreshes. */
-  token: (form: Record<string, string>) => [number, unknown];
+  token: (form: Record<string, string>) => [number, unknown] | Promise<[number, unknown]>;
   revokeStatus: number;
   tokens(): Seen[];
   revocations(): Seen[];
@@ -115,7 +115,7 @@ async function fakeAuth(t: TestContext): Promise<FakeAuth> {
         return answer(200, fake.metadata);
       }
       if (seen.method === "POST" && seen.path === "/oauth/token") {
-        return answer(...fake.token(form));
+        return void Promise.resolve(fake.token(form)).then(([status, body]) => answer(status, body));
       }
       if (seen.method === "POST" && seen.path === "/oauth/revoke") {
         return answer(fake.revokeStatus, {});
@@ -762,6 +762,114 @@ test("the account routes answer this machine only: not a caller from the LAN, no
     req.end();
   });
   assert.equal(viaLocalhost, 200);
+});
+
+/** Let other work run until `done()` holds; no clock is waited on. */
+async function until(done: () => boolean, what: string): Promise<void> {
+  for (let i = 0; i < 500 && !done(); i += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.equal(done(), true, what);
+}
+
+/** A token endpoint that holds its answer until the test lets go. */
+function heldToken(answer: [number, unknown]) {
+  let release = (): void => {};
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  return { token: async (): Promise<[number, unknown]> => (await gate, answer), release };
+}
+
+test("a logout while a login is still being finished wins: the tokens that arrive afterwards are not kept, and are revoked", async (t) => {
+  const fake = await fakeAuth(t);
+  const h = await start(t, fake);
+  const held = heldToken([200, { access_token: ACCESS_1, refresh_token: REFRESH_1, token_type: "Bearer", expires_in: 3600 }]);
+  fake.token = held.token;
+
+  const { state } = (await h.call("GET", "/auth/start")).json;
+  const finishing = h.call("GET", `/oauth/callback?code=${CODE}&state=${encodeURIComponent(state)}`);
+  await until(() => fake.tokens().length === 1, "the code is at the token endpoint");
+  // The user logs out now. There is nothing to revoke yet.
+  assert.deepEqual((await h.call("POST", "/auth/logout")).json, { ok: true, revoked: false });
+  held.release();
+
+  const done = await finishing;
+  assert.equal(done.status, 409);
+  assert.ok(done.text.includes("登入失敗"));
+  assert.equal(done.text.includes("登入成功"), false);
+  assert.deepEqual((await h.call("GET", "/auth/status")).json, { authenticated: false }, "logged out means logged out");
+  assert.equal((await h.call("GET", "/mcp/tools")).status, 401);
+  // What Higgsfield issued in the meantime is not left alive.
+  await until(() => fake.revocations().length === 2, "the late tokens are revoked");
+  assert.deepEqual(fake.revocations().map((request) => [request.form.token, request.form.token_type_hint]), [[REFRESH_1, "refresh_token"], [ACCESS_1, "access_token"]]);
+  assertNoSecret(h, fake, "a logout during a login");
+});
+
+test("a logout while a refresh is under way revokes what the refresh brought, not only what it replaced", async (t) => {
+  // On the client itself, so the order is exact: the refresh is at the token endpoint when logout() is called.
+  const fake = await fakeAuth(t);
+  const time = clock();
+  const client = createOAuthClient({ metadataUrl: `${fake.base}/.well-known/oauth-authorization-server`, now: time.now });
+  const { state } = await client.start();
+  await client.finish(new URLSearchParams({ code: CODE, state }));
+  const held = heldToken([200, { access_token: ACCESS_2, refresh_token: REFRESH_2, token_type: "Bearer", expires_in: 3600 }]);
+  fake.token = held.token;
+
+  time.time.now += 3600 * 1000 - 30 * 1000;
+  const asking = client.accessToken().catch(() => "refused"); // inside the last minute: a refresh starts
+  await until(() => fake.tokens().length === 2, "the refresh is at the token endpoint");
+  const leaving = client.logout();
+  held.release();
+  await asking;
+  assert.deepEqual(await leaving, { revoked: true });
+
+  assert.deepEqual(await client.status(), { authenticated: false });
+  // The refresh token Higgsfield rotated to is the one that is still good there: that is the one to revoke.
+  const revoked = fake.revocations().map((request) => request.form.token);
+  assert.equal(revoked.includes(REFRESH_2), true, "the rotated refresh token is revoked");
+  assert.equal(revoked.includes(ACCESS_2), true, "and the access token that came with it");
+  assert.equal(fake.tokens().length, 2, "nothing was refreshed again");
+});
+
+test("a secret that a cut would split is cut out first: no half of a token is left in an error", async (t) => {
+  const fake = await fakeAuth(t);
+  const time = clock();
+  const h = await start(t, fake, { oauth: { now: time.now } });
+  await login(h);
+  // The description is kept to 200 characters: the refresh token sits right across that line.
+  time.time.now += 3600 * 1000 + 1;
+  fake.token = (form) => [500, { error: "server_error", error_description: `${"x".repeat(190)}${form.refresh_token} and more` }];
+  const tools = await h.call("GET", "/mcp/tools");
+  assert.equal(tools.status, 502);
+  assert.equal(tools.text.includes(REFRESH_1.slice(0, 6)), false, "not even the start of the refresh token");
+  assert.equal(tools.json.error, `Higgsfield's token endpoint refused (server_error: ${"x".repeat(190)}[redacted])`);
+});
+
+test("the account routes refuse a cross-site request that names no origin: an image tag or a link on another site starts nothing", async (t) => {
+  const fake = await fakeAuth(t);
+  const h = await start(t, fake);
+  await login(h);
+  const before = fake.requests.length;
+  // What a browser sends for <img src>, a link or a form GET on another site: no Origin, and Sec-Fetch-Site says where from.
+  for (const [method, path] of [["GET", "/auth/start"], ["GET", "/auth/status"], ["GET", "/mcp/tools"], ["POST", "/auth/logout"]]) {
+    const crossSite = await h.call(method, path, { "Sec-Fetch-Site": "cross-site" });
+    assert.equal(crossSite.status, 403, `${method} ${path}`);
+    assert.match(crossSite.json.error, /cross-site/);
+  }
+  assert.equal(fake.requests.length, before, "none of them reached the authorization server");
+  assert.equal((await h.call("GET", "/auth/status")).json.authenticated, true, "and nobody was logged out");
+
+  // The extension says who it is; a tab opened by hand, curl and a page of this machine are not cross-site.
+  assert.equal((await h.call("GET", "/auth/status", { "Sec-Fetch-Site": "cross-site", Origin: "chrome-extension://abcdefghijklmnop" })).status, 200);
+  assert.equal((await h.call("GET", "/auth/status", { "Sec-Fetch-Site": "none" })).status, 200);
+  assert.equal((await h.call("GET", "/auth/status", { "Sec-Fetch-Site": "same-origin" })).status, 200);
+  assert.equal((await h.call("GET", "/auth/status", { "Sec-Fetch-Site": "same-site" })).status, 200);
+  assert.equal((await h.call("GET", "/auth/status")).status, 200);
+  // The redirect back from Higgsfield is a cross-site navigation by its nature: it is let in, and judged by its state.
+  const started = await h.call("GET", "/auth/start");
+  const back = await h.call("GET", `/oauth/callback?code=${CODE}&state=${encodeURIComponent(started.json.state)}`, { "Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate" });
+  assert.equal(back.status, 200);
+  // The rest of the server is as it was.
+  assert.equal((await h.call("GET", "/health", { "Sec-Fetch-Site": "cross-site" })).status, 200);
 });
 
 test("these tests never left this machine", () => {

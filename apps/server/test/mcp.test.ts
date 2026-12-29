@@ -269,6 +269,18 @@ test("listMcpTools gives up on a server that stalls — before the headers, or i
   assert.match(halfway.message, /^the MCP server's answer to tools\/list could not be read \(no answer within 0 s/);
 });
 
+test("listMcpTools: a token that a cut would split is cut out first — no half of it is left in an error", async (t) => {
+  // Each message keeps 300 characters of what the server said: the token sits right across that line.
+  const pad = "x".repeat(292);
+  const start = TOKEN.slice(0, 6);
+  const challenged = await failure(t, (_seen, res) => void res.writeHead(401, { "WWW-Authenticate": `Bearer error_description="${pad.slice(0, 266)}${TOKEN}"` }).end());
+  assert.equal(challenged.message.includes(start), false, "the challenge");
+  const body = await failure(t, (_seen, res) => void res.writeHead(500, { "Content-Type": "text/plain" }).end(`${pad}${TOKEN} trailing`));
+  assert.equal(body.message.includes(start), false, "an error body");
+  const rpc = await failure(t, (seen, res) => json(res, 200, { jsonrpc: "2.0", id: seen.body.id, error: { code: -1, message: `${pad}${TOKEN} trailing` } }));
+  assert.equal(rpc.message.includes(start), false, "a JSON-RPC error message");
+});
+
 // ---- GET /mcp/tools ---------------------------------------------------------------------------------
 
 /** A minimal authorization server on loopback: enough for a login and a refresh. */
