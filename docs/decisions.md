@@ -3,6 +3,37 @@
 Product and design calls for ViVid, newest first. The owner makes these calls; agents record
 them here so briefs can cite them.
 
+## 2026-12-29 — Lazy mode: the default scene plan needs no LLM and no key
+
+The owner's decision (brief 016), verbatim: 「OAuth 為主＋懶人模式。分鏡服務盡量也調用 higgsfield，
+沒有的話…看看有沒有可以在 webGPU 上跑的本地小模型（不用額外輸入 key）。」
+
+- **Storyboarding stays ours.** Higgsfield's public API has no text→storyboard endpoint: every
+  documented generation endpoint takes one `prompt` and returns one shot. So the scene plan is
+  made by this server.
+- **Lazy mode (懶人) is the keyless path, and the default of a fresh install.**
+  `POST /split-lazy {text, maxScenes?, charsPerScene?}` answers in the shape of `/split`, with
+  no LLM call, no key and no network call. The text is cut mechanically — paragraph breaks
+  first, then sentence boundaries, then a hard limit — into chunks of about 240 characters per
+  5-second clip, at most 24 scenes; each prompt is the chunk plus a fixed description of the
+  shot. The source language is kept: no translation.
+- **智慧 (the LLM path, `/split`) stays as it is** and is a choice in the settings (分鏡方式).
+  An install that had stored anything before the setting existed starts on 智慧 and keeps its
+  LLM setup until the user switches. In 懶人 no LLM key field is shown and no LLM key is sent
+  anywhere.
+- **Explicit text is passed through, not rewritten.** Lazy mode has no model to adapt a
+  passage with, and silently altering 18+ text is ruled out. A provider's moderation may
+  refuse such a clip (Higgsfield: `nsfw`, not billed); the popup and the README say so plainly.
+- **The provider choice is untouched.** Higgsfield, pika, fal and the local provider all take
+  a lazy plan through the existing batch → confirm → stitch flow; `/split`, the `Job` shape
+  and the batch contract did not change.
+- **WebGPU small-model storyboarding is deferred to brief 018**: it needs a browser-side
+  dependency, which needs the owner's agreement first. "OAuth 為主" (account login instead of
+  a pasted key) is not part of brief 016 either.
+- **Open, for the owner:** `/split-lazy` caps at 24 scenes but one `/batches` request takes
+  20. The popup therefore asks for 20. Either number can move to match the other; which one is
+  a cost decision (brief 016 report, "Contradictions" 1).
+
 ## 2026-12-29 — Generation goes through the Higgsfield API; the local track is not the product direction
 
 The owner's decision (brief 015), verbatim: 「API 吧。」

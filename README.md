@@ -76,6 +76,13 @@ The full-chapter pipeline — split the text into scenes, generate one clip per 
   While local clips are still rendering (or being started), a `/split` to an LLM **on this
   machine** is a `409`: the LLM would load into the memory the video model is using. A clip
   whose scene was deleted or replaced after ComfyUI started on it still counts until it ends.
+- `POST /split-lazy` `{text, maxScenes?, charsPerScene?}` → the same `{style, scenes: [{title, prompt}]}`,
+  made **without an LLM**: no key is read, nothing is called, nothing leaves the server. The
+  text is cut into chunks of at most `charsPerScene` characters (default 240 — about one
+  5-second clip of Chinese prose; 40–2000 allowed) and each chunk is one scene. `maxScenes` is
+  any positive integer, but a plan never has more than **24** scenes; text after the last
+  scene is in no scene. `style` is always `""`. `400` for empty or blank text, text that is
+  nothing but markup, or numbers out of range. See "Lazy mode" below.
 - `POST /batches` `{provider, apiKey, scenes: [{prompt, durationSec?, resolution?}], model?}` →
   `201 {id, scenes: [{id, status, error?}]}`. 1–20 scenes, submitted in order; a scene whose
   submit fails is `failed` and the rest carry on. `model` defaults to the provider's first
@@ -145,9 +152,10 @@ that share one text, with everything else behind the gear:
    else the article, else the best text container, else the page body — cut at 50 000
    characters); "抓取頁面文字" takes the first 2000 only. Paragraph breaks are kept. Or paste
    / edit the text yourself.
-2. **製作影片** — the whole chapter by default: "製作影片" asks the LLM for a scene plan
-   (`POST /split`), then shows `N 段・預估 ≈$X` next to "開始生成". Nothing is spent on video
-   before that button. "分鏡（可編輯）" below it opens the plan: edit any prompt, "刪除" a
+2. **製作影片** — the whole chapter by default: "製作影片" makes a scene plan — in 懶人 mode
+   (the default of a fresh install) the server cuts the text itself (`POST /split-lazy`, no LLM,
+   no key); in 智慧 mode it asks your text LLM (`POST /split`) — then shows `N 段・預估 ≈$X`
+   next to "開始生成". Nothing is spent on video before that button. "分鏡（可編輯）" below it opens the plan: edit any prompt, "刪除" a
    scene. "開始生成" submits the batch, and when every scene has finished the clips that
    succeeded are stitched and the video appears with "下載影片" (`vivid-batch-{id}.mp4`).
    Each finished scene has "片段" (its own clip) and "重生" (generate it again from its
@@ -175,12 +183,16 @@ Setting it up:
    - **本機影片模型** (shown with the local provider): paste a Hugging Face model link, press
      "下載", watch `下載中：3.2 GB / 18.1 GB（17%）・38 MB/s・剩餘約 7 分鐘（估計）`, "取消" to
      stop. Below it: which models are installed;
-   - the text LLM's **Base URL** and **Model** (any OpenAI-compatible chat API). The default
+   - **分鏡方式** — `懶人（免 key）` or `智慧（LLM）`. 懶人 is where a fresh install starts: no
+     text LLM, no LLM key, and none of the LLM settings below are on screen. An install that
+     had stored anything before this setting existed starts on 智慧 and keeps its LLM setup
+     until you switch (switching back and forth loses nothing). See "Lazy mode" below;
+   - (智慧 only) the text LLM's **Base URL** and **Model** (any OpenAI-compatible chat API). The default
      is local — `http://127.0.0.1:11434/v1` (Ollama) — with "本機（Ollama）" and "OpenRouter"
      buttons that fill both fields. The **text-LLM API key** field shows only when the Base
      URL is not on this machine; for `127.0.0.1` / `localhost` there is no key field, no key
      is asked for and none is sent (a key stored for a cloud service stays where it is);
-   - "18+ 段落處理" — "含蓄改編" (`mature: "adapt"`, the default) implies or skips mature
+   - (智慧 only) "18+ 段落處理" — "含蓄改編" (`mature: "adapt"`, the default) implies or skips mature
      passages in the scene plan; "忠實呈現" (`mature: "off"`) leaves that rule out — see
      "Unfiltered local models" below;
    - under "進階（模型）": video provider, model, seconds per clip, resolution. The provider
@@ -226,6 +238,49 @@ provider). Point it only at a machine and a network you trust.
 Update the popup and the server together. `POST /translate`, which the three-card popup of
 2026-12-15 used for its middle card, is gone (`404`); the rest of that popup still works
 against this server.
+
+## Lazy mode (懶人): a scene plan with no LLM and no key
+
+The default of a fresh install since brief 016. Paste or grab a chapter, press "製作影片", and
+the plan is there: the only key you ever enter is the video provider's (none at all with the
+local provider). Nothing about a text LLM is asked for, shown, stored or sent.
+
+What it does — `apps/server/src/lazy-split.ts`, mechanical on purpose:
+
+- **Cleans** what a web page leaves in pasted text: tags (a block tag or `<br>` becomes a line
+  break), `<script>` / `<style>` blocks and comments with their content, character references
+  (`&nbsp;`, `&#x3002;`), zero-width and control characters, stray spacing. The words are not
+  touched.
+- **Cuts** the text into chunks of at most 240 characters. A chunk ends at a paragraph break
+  (a blank line) when it can; inside a paragraph, after a sentence (`。！？!?`, a full stop
+  that ends a sentence, or a line break); a sentence is only cut when it is longer than a
+  whole chunk — then after a comma if there is one in reach, else at the limit. A chunk that
+  would be tiny (under 40 characters — a heading, a one-word line of dialogue) is merged into
+  the text that follows; it stands alone only when the very next sentence does not fit beside
+  it, or when it is the end of the text.
+- **Makes one scene per chunk**: the prompt is the chunk as written, a blank line, and one
+  fixed sentence — a cinematic 5-second shot, one take, slow camera move, natural light, no
+  subtitles or on-screen text. The title is the start of the chunk's first line. **The source
+  language is kept; nothing is translated, summarized or rewritten.**
+
+What that means in practice:
+
+- **It is not a storyboard artist.** There is no overall style, no consistent description of
+  a recurring character, and inner monologue becomes a prompt like any other line. 智慧 mode
+  (an LLM, `/split`) is what does those things. Every prompt can be edited before "開始生成".
+- **Length.** The popup makes plans of at most **20 scenes** — what one batch takes — so about
+  the first 4 800 characters at most, usually less because chunks end on sentence boundaries.
+  When the text goes on after the 20th scene the popup says so
+  (`懶人模式一次最多 20 段：…後面的部分沒有排進分鏡`); paste the rest as a second run. The
+  route itself allows 24 (`maxScenes`), which is more than `POST /batches` accepts in one
+  request (20) — see the brief 016 report.
+- **18+ text goes through as written.** `18+ 段落處理` belongs to the LLM path and does not
+  apply here: an explicit passage becomes an explicit prompt, and the video provider's own
+  moderation may refuse that clip. With Higgsfield such a scene ends as `failed` with the
+  reason (`nsfw` — not billed, per Higgsfield's API) and the other scenes carry on; edit the
+  prompt and press "重生", or delete the scene. ViVid does not rewrite the passage for you.
+- The text still goes to the Server URL (to be cut) and each prompt to the video provider you
+  chose — lazy mode removes the LLM, not those two.
 
 ## Higgsfield API (Wan 3.0, BYOK)
 
