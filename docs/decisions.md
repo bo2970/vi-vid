@@ -3,6 +3,40 @@
 Product and design calls for ViVid, newest first. The owner makes these calls; agents record
 them here so briefs can cite them.
 
+## 2026-12-29 — Generation goes through the Higgsfield API; the local track is not the product direction
+
+The owner's decision (brief 015), verbatim: 「API 吧。」
+
+- **The DGX Spark / local-stack track (brief 014, and 013 under it) is cancelled as a product
+  direction.** Its code and commits stay — nothing is reverted, and the `comfy` provider, the
+  local LLM path and the installer keep working as documented — but nothing further is built
+  on it, and the entries of 2026-12-16 below describe an option, not where the product goes.
+- **Video generation goes through the Higgsfield API, BYOK.** The extension still grabs the
+  text and the server still splits it into scenes; each scene prompt is sent to Higgsfield.
+  One provider, one endpoint: id `higgsfield`,
+  `POST https://api.higgsfield.ai/alibaba/wan-3.0/text-to-video` (Wan 3.0 text-to-video:
+  2–30 s, 480p / 720p / 1080p). No other Higgsfield model is offered.
+- **The key is the user's own, as one string `KEY_ID:KEY_SECRET`,** entered in the popup in a
+  setting of its own and passed through the existing `apiKey` channel. Only the Node server
+  calls Higgsfield (`Authorization: Key KEY_ID:KEY_SECRET`): Higgsfield's docs forbid using
+  the secret from a browser or a mobile app. This is the BYOK decision of 2026-12-02 applied
+  to one more provider — the server holds no operator key.
+- **MCP account login is deferred.** Driving Higgsfield through a logged-in account (the MCP
+  route) instead of an API key is explicitly out of scope: not built, not designed, and to be
+  decided again if it comes back.
+- **The `Job` contract is unchanged.** `nsfw` (moderation refused it; not billed) and
+  `canceled` map to `failed` with a reason, like any other job-level failure.
+- **One idempotency key per intended generation.** Made before the POST, sent as
+  `Idempotency-Key`, kept in `job.raw`. A submit that got no answer is retried with the same
+  key; a `422` saying the key was used with different parameters is an error, never a reason
+  to make a new key.
+- **No cost figure for this provider.** The API reports none in its status payload, so
+  `reportsCost` is `false`, a job has no `costUsd`, and the popup shows
+  「費用以 Higgsfield 帳單為準」 where an estimate or a cost would be. A number is not invented —
+  not even from a list price.
+- **The default provider stays `pika`.** Higgsfield is a choice in the settings, like the
+  local provider was.
+
 ## 2026-12-16 — Zero keys: one machine, a local LLM, models by link, no built-in uncensored model
 
 The owner's direction (brief 014), verbatim: 「好。露骨原文有沒有可以繞過的未審查版？」 — approving

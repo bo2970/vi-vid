@@ -30,6 +30,10 @@ The ComfyUI adapter (`ComfyProvider`, id `comfy`) generates **locally**: Wan2.2 
 the HTTP API of a ComfyUI on the same machine as the server. No key, `costUsd: 0`, one job at a
 time, with a free-memory check before each one. See "Local generation on a DGX Spark" below.
 
+The Higgsfield adapter (`HiggsfieldProvider`, id `higgsfield`) drives one endpoint of the
+Higgsfield API: Wan 3.0 text-to-video (`alibaba/wan-3.0/text-to-video`). The key is one string,
+`KEY_ID:KEY_SECRET`; it reports no cost. See "Higgsfield API (Wan 3.0, BYOK)" below.
+
 ## `apps/server`
 
 The local generation API. Zero dependencies; TypeScript runs directly on Node.
@@ -38,7 +42,12 @@ The local generation API. Zero dependencies; TypeScript runs directly on Node.
 
 - `POST /generate` `{provider, apiKey, request}` → a job; `GET /jobs/{id}` → its status (and
   `costUsd` once the provider settles it); `GET /jobs/{id}/video` → the clip; `GET /health`
-  → `{ok, providers: ["fal", "pika", "comfy"]}`.
+  → `{ok, providers: ["fal", "pika", "comfy", "higgsfield"]}`.
+- `provider: "higgsfield"` is the Higgsfield API (Wan 3.0 text-to-video): `apiKey` is the
+  credential as one string, `KEY_ID:KEY_SECRET` — a malformed one is a `400` that says what is
+  wrong with it. `request.model` is `alibaba/wan-3.0/text-to-video`, `durationSec` 2–30,
+  `resolution` `480p` / `720p` / `1080p`. A job never has a `costUsd`. See "Higgsfield API"
+  below.
 - `provider: "comfy"` is local generation: `apiKey` is not needed (one that is sent is neither
   used nor kept), `request.model` is `wan2.2-ti2v-5b`, and jobs run one at a time — a job
   that has to wait is `queued`. Too little free memory is a `failed` job that says so; a
@@ -71,7 +80,7 @@ The full-chapter pipeline — split the text into scenes, generate one clip per 
   `201 {id, scenes: [{id, status, error?}]}`. 1–20 scenes, submitted in order; a scene whose
   submit fails is `failed` and the rest carry on. `model` defaults to the provider's first
   model (pika: `pika/pika-h3-flex/text-to-video`, fal: `fal-ai/kling-video/v3/pro/text-to-video`,
-  comfy: `wan2.2-ti2v-5b`). With `comfy` the scenes are generated strictly one after another,
+  comfy: `wan2.2-ti2v-5b`, higgsfield: `alibaba/wan-3.0/text-to-video`). With `comfy` the scenes are generated strictly one after another,
   in order, and `apiKey` is left out.
 - `GET /batches/{id}` → `{id, status, scenes: [{id, status, videoUrl?, error?, costUsd?}], stitched}`.
   Polls the unfinished scenes; `status` is `running`, `done`, or `failed` (no scene succeeded).
@@ -160,7 +169,9 @@ Setting it up:
    - **全本機模式** — one click to the zero-key setup: video through `本機（ComfyUI）`, scene
      plans through the local LLM, 5 s clips. No key field is left on screen afterwards;
    - the video API key (cloud providers only). A stored key shows as `已儲存 ••••` plus its
-     last four characters, with "清除";
+     last four characters, with "清除". With `Higgsfield（Wan 3.0）` selected this field is
+     replaced by **Higgsfield API 憑證（keyId:secret）** — the key id and the key secret joined
+     by a colon, in one field, kept under its own storage key (`higgsfieldKey`);
    - **本機影片模型** (shown with the local provider): paste a Hugging Face model link, press
      "下載", watch `下載中：3.2 GB / 18.1 GB（17%）・38 MB/s・剩餘約 7 分鐘（估計）`, "取消" to
      stop. Below it: which models are installed;
@@ -173,16 +184,20 @@ Setting it up:
      passages in the scene plan; "忠實呈現" (`mature: "off"`) leaves that rule out — see
      "Unfiltered local models" below;
    - under "進階（模型）": video provider, model, seconds per clip, resolution. The provider
-     list is `fal`, `pika` (the default) and `本機（ComfyUI）`: choosing the local one hides
-     the video API key field (there is no key), fixes the frame at 1280×704 and caps a clip
-     at 5 s.
+     list is `fal`, `pika` (the default), `本機（ComfyUI）` and `Higgsfield（Wan 3.0）`:
+     choosing the local one hides the video API key field (there is no key), fixes the frame
+     at 1280×704 and caps a clip at 5 s; choosing Higgsfield shows its credential field in
+     place of the shared key, hides the local-model and local-LLM notes, sets a clip to 5 s
+     (2–30 s allowed) and leaves the resolution a choice of 480p / 720p / 1080p.
 
    An action that needs a key you have not entered opens the settings on that field. An
    install that already holds a text-LLM key from before the local default keeps OpenRouter
    (`https://openrouter.ai/api/v1`, `deepseek/deepseek-chat`) until you change it.
 
 The cost estimate is pika's list price (`$0.01 × seconds × clips` at 480p, `$0.02` at other
-resolutions); fal's price depends on the model. With the local provider there is no price:
+resolutions); fal's price depends on the model. For Higgsfield the popup shows no figure at
+all, only `費用以 Higgsfield 帳單為準` — in the estimate, next to "開始生成" and after a clip
+(the API reports no cost, and none is invented). With the local provider there is no price:
 the confirm step shows time instead — `本機・$0・預估時間（估計）：6 段 × 約 14 分鐘 ≈ 1 小時 25 分鐘`
 — and nothing is generated before "開始生成", exactly as with a paid provider. The figure is
 an estimate from two public benchmark points (see below), not a measurement.
@@ -211,6 +226,87 @@ provider). Point it only at a machine and a network you trust.
 Update the popup and the server together. `POST /translate`, which the three-card popup of
 2026-12-15 used for its middle card, is gone (`404`); the rest of that popup still works
 against this server.
+
+## Higgsfield API (Wan 3.0, BYOK)
+
+The generation path the owner chose on 2026-12-29 (`docs/decisions.md`): the extension still
+grabs the text and the server still splits it into scenes; each scene's prompt goes to the
+**Higgsfield API**, with your own Higgsfield key. Nothing to install, no local model.
+
+> **Not run against the real service.** The adapter is built from Higgsfield's public API
+> docs and tested against a stand-in on loopback only: no live call, no key and no spend has
+> gone into it. The first real clip is the first real test — see the brief 015 run report for
+> what that may shake loose.
+
+**Setting it up**
+
+1. In the Higgsfield console, create an API key. You get two values: a **key id** and a
+   **key secret**.
+2. In the popup: gear → "進階（模型）" → 影片 Provider → **Higgsfield（Wan 3.0）**.
+3. Paste the two values into **Higgsfield API 憑證（keyId:secret）** as one string — the key
+   id, a colon, the key secret, no spaces: `KEY_ID:KEY_SECRET`. Press "完成".
+
+That is the whole setup: "製作影片" then works as with any other provider — the whole chapter
+(split → one clip per scene → stitch) or "快速單支". (Scene splitting still needs a text LLM:
+the local one, or a cloud one with its own key — that setting is separate.)
+
+**The `keyId:secret` setting**
+
+- One field, one string. It is stored like the other keys — in plain text in
+  `chrome.storage.local`, under `higgsfieldKey` — shown as `已儲存 ••••` plus its last four
+  characters, and removed by "清除". The shared video key (`apiKey`, for pika and fal) is a
+  different setting and is never sent to Higgsfield; the Higgsfield credential is never sent
+  with another provider, and no key at all is sent with the local one.
+- The popup sends it to **your ViVid server** as the request's `apiKey`, and only the server
+  calls Higgsfield, with `Authorization: Key KEY_ID:KEY_SECRET`. The browser never calls
+  Higgsfield itself — Higgsfield's docs forbid using the secret from a browser, and the
+  extension has no permission for that host.
+- On the server the credential lives in memory with the job or batch it belongs to, as with
+  every provider key: never logged, never written to disk, never sent back, never sent to the
+  host the finished clip is downloaded from — and cut out of every error message.
+- A credential that is not `KEY_ID:KEY_SECRET` (no colon, an empty half, a space in it) is
+  refused before anything is sent: by the popup, and by the server with a `400`.
+
+**Wan 3.0 limits** (one endpoint: `alibaba/wan-3.0/text-to-video` — no other model)
+
+| | |
+|---|---|
+| Clip length | 2–30 s; the popup starts at 5 s |
+| Resolution | 480p, 720p or 1080p (the popup's 解析度) |
+| Aspect ratio | 16:9 (what the adapter sends when a request names none; the popup has no setting) |
+| Audio | off (`generate_audio: false`) unless a request asks for it; the popup does not |
+| Start image | not supported — text-to-video only |
+
+Anything outside these is refused before a request is made, so it costs nothing.
+
+**Cost: 費用以 Higgsfield 帳單為準.** The API's status payload carries no cost, so ViVid shows
+none for this provider — no estimate before "開始生成", no figure after a clip, only that line.
+What a clip costs is what your Higgsfield bill says. Per Higgsfield's docs, a request that
+fails or is rejected by moderation (`nsfw`) is not charged.
+
+**What you may see**
+
+- `rejected by Higgsfield's content moderation (nsfw) — not billed` — the prompt or the result
+  was refused. Edit that scene's prompt and press "重生".
+- `HTTP 401: …` — the credential is wrong or revoked. `HTTP 403: …` — per the docs, not enough
+  balance. `HTTP 429: …` — the account's queue is full; try again later.
+- `… got no answer … retry with that same key` — the submit never got an HTTP answer. The
+  adapter already repeated it (three attempts) with the same `Idempotency-Key`, which
+  Higgsfield treats as one generation, so the repeats cannot have produced a second clip.
+  Pressing "重生" afterwards starts a **new** generation: if the lost request did get
+  through, that one is generated (and billed) too.
+- A scene you delete, or regenerate while it is still running, is **not** cancelled at
+  Higgsfield: it finishes there and is billed.
+
+For developers: `packages/providers/src/higgsfield.ts` — `submit()` makes one UUID per
+generation and sends it as `Idempotency-Key` (kept in `job.raw` with `status_url` and
+`cancel_url`); `poll()` is one GET of `status_url`; `queued` → `queued`, `in_progress` →
+`running`, `completed` → `succeeded`, `failed` / `nsfw` / `canceled` → `failed` with a reason.
+`createServer({ higgsfield: {} })` turns the provider on; `main.ts` always does. The server's
+test page (`GET /`) does not list it.
+
+The local track below (ComfyUI, the local LLM, the Spark installer) is still in the tree and
+still works as described, but it is no longer the product direction.
 
 ## Zero keys: everything on one DGX Spark
 
