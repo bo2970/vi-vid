@@ -583,6 +583,47 @@ test("the token is in no error and no job error, whatever the server echoes back
   }
 });
 
+test("the token is cut out before a quoted text is cut to length: one that straddles the cut leaves nothing of itself behind", async (t) => {
+  // Every text this adapter quotes is held to 300 characters. The token starts a little before that mark.
+  const padded = `${"x".repeat(285)}${TOKEN} and more`;
+  let mode = "";
+  const fake = await fakeMcp(t, {
+    generate: () =>
+      mode === "refused" ? { isError: true, content: [{ type: "text", text: padded }] } : mode === "error-field" ? structured({ results: [], error: padded }) : { content: [{ type: "text", text: padded }] },
+    wait: (args) =>
+      mode === "wait-error"
+        ? { isError: true, content: [{ type: "text", text: padded }] }
+        : mode === "not-reported"
+          ? structured({ jobs: [], note: padded })
+          : structured({ jobs: [{ ...args.jobs[0], status: mode === "odd" ? padded : mode === "lookup" ? "lookup_failed" : "failed", error: padded }], all_terminal: true }),
+  });
+  const adapter = provider(fake);
+  const clean = (text: string | undefined, what: string): void => {
+    assert.equal(typeof text, "string", what);
+    // Not the token, and not the start of it that fits before the cut (15 of its characters would).
+    assert.equal((text as string).includes(TOKEN.slice(0, 5)), false, `${what}: …${(text as string).slice(-40)}`);
+    assert.equal((text as string).includes("SECRET"), false, what);
+  };
+
+  for (mode of ["refused", "error-field"]) {
+    const job = await adapter.submit(REQUEST);
+    assert.equal(job.status, "failed", mode);
+    clean(job.error, `submit, ${mode}`);
+    // Redacted first (304 characters), then cut at 300: the mark of the cut comes after the token's place, not through it.
+    assert.equal(job.error, `${"x".repeat(285)}[redacted] and …`, mode);
+  }
+  mode = "no-id";
+  await assert.rejects(adapter.submit(REQUEST), (err: Error) => (clean(err.message, "submit, no id"), true));
+
+  mode = "failed";
+  const failed = await adapter.poll(queued());
+  assert.equal(failed.status, "failed");
+  clean(failed.error, "poll, failed");
+  for (mode of ["wait-error", "not-reported", "odd", "lookup"]) {
+    await assert.rejects(adapter.poll(queued()), (err: Error) => (clean(err.message, `poll, ${mode}`), true));
+  }
+});
+
 test("generate_video is sent once: a call that got no answer in time is not repeated, and says that it may have been accepted", async (t) => {
   let hang = true;
   const fake = await fakeMcp(t, { intercept: (seen) => hang && seen.body?.method === "tools/call" }); // read, and never answered

@@ -149,17 +149,17 @@ export class HiggsfieldMcpProvider implements VideoProvider {
     const said = describe(output?.error) || text.trim();
     if (isError) {
       // The tool ran and said no (a prompt it does not take, no credits left, …): the provider rejected the job.
-      const error = redact(snippet(said) || "generate_video was refused (Higgsfield gave no reason)", token);
+      const error = quote(said, token) || "generate_video was refused (Higgsfield gave no reason)";
       return { provider: this.id, jobId: "", status: "failed", error, raw };
     }
     const first = Array.isArray(output?.results) ? asRecord(output.results[0]) : undefined;
     const jobId = typeof first?.id === "string" ? first.id : "";
     if (jobId === "") {
       if (isPresent(output?.error)) {
-        return { provider: this.id, jobId: "", status: "failed", error: redact(snippet(said), token), raw };
+        return { provider: this.id, jobId: "", status: "failed", error: quote(said, token), raw };
       }
       throw new Error(
-        redact(`higgsfield-mcp: unexpected generate_video answer (no results[0].id): ${snippet(output ? JSON.stringify(output) : text)}`, token) +
+        `higgsfield-mcp: unexpected generate_video answer (no results[0].id): ${quote(output ? JSON.stringify(output) : text, token)}` +
           " — it may or may not have started a generation: check the Higgsfield account before generating again.",
       );
     }
@@ -176,15 +176,15 @@ export class HiggsfieldMcpProvider implements VideoProvider {
     const handle = handleOf(job);
     const { token, output, isError, text } = await this.#callTool("jobs_wait", { jobs: [handle.wait], timeout_seconds: 0 }, this.#timeoutMs);
     if (isError || !output) {
-      throw new Error(redact(`higgsfield-mcp: jobs_wait failed for job ${job.jobId}: ${snippet(describe(output?.error) || text.trim() || "no reason given")}`, token));
+      throw new Error(`higgsfield-mcp: jobs_wait failed for job ${job.jobId}: ${quote(describe(output?.error) || text.trim(), token) || "no reason given"}`);
     }
     const entries = (Array.isArray(output.jobs) ? output.jobs : []).map(asRecord);
     const entry = entries.find((candidate) => candidate?.job_id === handle.wait.job_id) ?? (entries.length === 1 ? entries[0] : undefined);
     if (!entry) {
-      throw new Error(redact(`higgsfield-mcp: jobs_wait did not report job ${job.jobId}: ${snippet(JSON.stringify(output))}`, token));
+      throw new Error(`higgsfield-mcp: jobs_wait did not report job ${job.jobId}: ${quote(JSON.stringify(output), token)}`);
     }
     const raw: HiggsfieldMcpHandle = { ...handle, status: entry };
-    const reason = redact(snippet(describe(entry.error)), token);
+    const reason = quote(describe(entry.error), token);
     const status = typeof entry.status === "string" ? entry.status : "";
 
     if (QUEUED_STATUSES.includes(status)) {
@@ -222,7 +222,7 @@ export class HiggsfieldMcpProvider implements VideoProvider {
           // A stage this adapter has no name for — and the tool itself says the job has not ended.
           return { ...job, status: "running", raw };
         }
-        throw new Error(redact(`higgsfield-mcp: unexpected status ${snippet(String(JSON.stringify(entry.status)))} for job ${job.jobId}`, token));
+        throw new Error(`higgsfield-mcp: unexpected status ${quote(String(JSON.stringify(entry.status)), token)} for job ${job.jobId}`);
     }
   }
 
@@ -377,7 +377,7 @@ export class HiggsfieldMcpProvider implements VideoProvider {
         await res.body?.cancel().catch(() => {});
         const challenge = res.headers.get("www-authenticate");
         // The token is cut out first, then the text to length: a cut through a token would leave half of it unrecognized.
-        const why = challenge ? `: ${snippet(clean(challenge))}` : "";
+        const why = challenge ? `: ${quote(challenge, token)}` : "";
         throw new Error(`higgsfield-mcp: the MCP server did not accept the login for ${what} (HTTP ${res.status}${why}) — log in with Higgsfield again`);
       }
       if (id === undefined) {
@@ -388,7 +388,7 @@ export class HiggsfieldMcpProvider implements VideoProvider {
         return { result: undefined, headers: res.headers };
       }
       if (!res.ok) {
-        const detail = snippet(clean(await readText(res).catch(() => "")));
+        const detail = quote(await readText(res).catch(() => ""), token);
         throw new Error(`higgsfield-mcp: ${what} → HTTP ${res.status}${detail ? `: ${detail}` : ""}`);
       }
       let reply: Record<string, unknown> | undefined;
@@ -402,7 +402,7 @@ export class HiggsfieldMcpProvider implements VideoProvider {
       }
       const failure = asRecord(reply.error);
       if (failure) {
-        const said = typeof failure.message === "string" ? snippet(clean(failure.message)) : "no message";
+        const said = typeof failure.message === "string" ? quote(failure.message, token) : "no message";
         throw new Error(`higgsfield-mcp: ${what} failed (${clean(String(failure.code)).slice(0, 40)}): ${said}`);
       }
       const result = asRecord(reply.result);
@@ -652,6 +652,14 @@ function pick(value: unknown, id: number): Record<string, unknown> | undefined {
 /** Belt and braces: whatever a message quotes — a response body, a header — the token is cut out of it. */
 function redact(text: string, token: string): string {
   return token === "" ? text : text.split(token).join("[redacted]");
+}
+
+/**
+ * A text that came from outside, made fit to quote: the token cut out of it first, and only
+ * then cut to length — a cut through the middle of a token would leave half of it unrecognized.
+ */
+function quote(text: string, token: string): string {
+  return snippet(redact(text, token));
 }
 
 function isPresent(value: unknown): boolean {
