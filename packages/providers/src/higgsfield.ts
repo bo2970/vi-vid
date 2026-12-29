@@ -222,12 +222,27 @@ export class HiggsfieldProvider implements VideoProvider {
       throw new Error(`higgsfield: job ${job.jobId} has a video URL that may not be downloaded (https only)`);
     }
     // No Authorization header, no headers at all: the clip sits on a CDN, and the credential is not for it.
+    // Redirects are taken one at a time, each target held to the same rule as the URL itself.
     const doFetch = this.#fetch;
-    const res = await doFetch(job.videoUrl, { method: "GET" });
-    if (!res.ok) {
-      throw new Error(this.#redact(`higgsfield: GET ${job.videoUrl} → HTTP ${res.status}`));
+    let url = job.videoUrl;
+    for (let redirects = 0; ; redirects += 1) {
+      const res = await doFetch(url, { method: "GET", redirect: "manual" });
+      const redirected = res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400);
+      if (!redirected) {
+        if (!res.ok) {
+          throw new Error(this.#redact(`higgsfield: GET ${url} → HTTP ${res.status}`));
+        }
+        return new Uint8Array(await res.arrayBuffer());
+      }
+      const next = redirectTarget(res.headers.get("location"), url);
+      await res.body?.cancel().catch(() => {});
+      if (redirects >= MAX_DOWNLOAD_REDIRECTS || next === undefined || !isDownloadable(next, this.#baseUrl)) {
+        throw new Error(
+          this.#redact(`higgsfield: GET ${url} → HTTP ${res.status}: a redirect that is not followed (https only, at most ${MAX_DOWNLOAD_REDIRECTS})`),
+        );
+      }
+      url = next;
     }
-    return new Uint8Array(await res.arrayBuffer());
   }
 
   /**
@@ -400,7 +415,7 @@ function trustedUrl(value: unknown, baseUrl: string): string | undefined {
  * Whether the finished clip may be downloaded from `value`: over https from anywhere (the CDN
  * is Higgsfield's to choose), or from the API's own host. Not a `file:` URL, and not plain
  * http to some other machine — the download runs on the server, inside its network.
- * Redirects are followed as `fetch` follows them; no credential travels with the request.
+ * A redirect of that download is held to the same rule, hop by hop (`fetch()`).
  */
 function isDownloadable(value: string, baseUrl: string): boolean {
   let url: URL;
@@ -415,6 +430,21 @@ function isDownloadable(value: string, baseUrl: string): boolean {
     return true;
   }
   return url.protocol === "http:" && url.hostname === base.hostname;
+}
+
+/** Redirects a clip download may take before it is given up on. */
+const MAX_DOWNLOAD_REDIRECTS = 3;
+
+/** The absolute URL a `Location` header means, seen from `from`; `undefined` when there is none to follow. */
+function redirectTarget(location: string | null, from: string): string | undefined {
+  if (location === null || location === "") {
+    return undefined;
+  }
+  try {
+    return new URL(location, from).href;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Attach the idempotency key to an error, so a caller can retry the same generation. */

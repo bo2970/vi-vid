@@ -31,7 +31,7 @@ interface Seen {
 }
 
 /** What the mock answers with: a status and a JSON body, raw bytes, or `"drop"` — read the request, then cut the line. */
-type Step = "drop" | { status?: number; json?: unknown; bytes?: Uint8Array } | ((base: string) => Step);
+type Step = "drop" | { status?: number; json?: unknown; bytes?: Uint8Array; location?: string } | ((base: string) => Step);
 
 interface Mock {
   base: string;
@@ -57,6 +57,10 @@ async function mockHost(t: TestContext, ...script: Step[]): Promise<Mock> {
       }
       if (step === "drop") {
         req.socket.destroy(); // the request arrived, and no answer ever leaves: the caller cannot know which
+        return;
+      }
+      if (step.location !== undefined) {
+        res.writeHead(step.status ?? 302, step.location === "" ? {} : { Location: step.location }).end();
         return;
       }
       if (step.bytes) {
@@ -571,4 +575,42 @@ test("higgsfield: a clip URL is only downloaded over https (or from the API's ow
   const ok = await polled(t, statusBody("completed", { video: { url: "https://cdn.example.test/clip.mp4" } }));
   assert.equal(ok.status, "succeeded");
   assert.equal(ok.videoUrl, "https://cdn.example.test/clip.mp4");
+});
+
+test("higgsfield: a redirect of the clip download is followed only to a URL that may itself be downloaded — and only a few times", async (t) => {
+  const clip = new Uint8Array([9, 8, 7]);
+  const internal = await mockHost(t, { bytes: new Uint8Array([1, 2, 3]) });
+  const internalUrl = `${internal.base.replace("127.0.0.1", "localhost")}/latest/meta-data`;
+  const hop: Step = (base) => ({ location: `${base}/again.mp4` });
+  const media = await mockHost(
+    t,
+    { location: internalUrl }, // 1: an allowed URL that points at another machine
+    { status: 307, location: "/moved/clip.mp4" }, // 2: a harmless move on the same host…
+    { bytes: clip }, //    …is followed
+    { location: "" }, // 3: a redirect to nowhere
+    hop, hop, hop, hop, // 4: one hop too many
+  );
+  const api = await mockHost(t, accepted, (): Step => statusBody("completed", { video: { url: `${media.base}/clip.mp4` } }));
+  const higgsfield = provider(api);
+  const job = await higgsfield.poll(await higgsfield.submit(REQUEST));
+  assert.equal(job.status, "succeeded");
+
+  const refused = await rejection(higgsfield.fetch(job));
+  assert.match(refused.message, /^higgsfield: GET http:\/\/127\.0\.0\.1:\d+\/clip\.mp4 → HTTP 302: a redirect that is not followed \(https only, at most 3\)$/);
+  assert.equal(internal.requests.length, 0, "the redirect to the other host was not followed");
+
+  assert.deepEqual(await higgsfield.fetch(job), clip);
+  assert.deepEqual(media.requests.slice(1).map((request) => request.path), ["/clip.mp4", "/moved/clip.mp4"]);
+
+  await assert.rejects(higgsfield.fetch(job), /→ HTTP 302: a redirect that is not followed/);
+  const before = media.requests.length;
+  await assert.rejects(higgsfield.fetch(job), /\/again\.mp4 → HTTP 302: a redirect that is not followed \(https only, at most 3\)/);
+  assert.equal(media.requests.length - before, 4, "the first request and three redirects, then it stops");
+
+  // No hop carried the credential.
+  for (const request of media.requests) {
+    assert.equal(request.headers.authorization, undefined);
+  }
+  assertNoSecret(JSON.stringify(media.requests), "a download request");
+  assert.equal(internal.requests.length, 0);
 });
