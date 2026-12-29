@@ -117,7 +117,9 @@ machine" goes by the host as written: an Ollama elsewhere on the LAN is not it.
 
 Higgsfield account login (brief 017 — see "Higgsfield account login" below). These five answer
 this machine only (a loopback caller that names the server by a loopback host — anything else
-gets `403`), on top of the `Origin` rule above:
+gets `403`), on top of the `Origin` rule above. All but the callback also refuse a request a
+browser marks `Sec-Fetch-Site: cross-site` that names no `Origin` — an image tag or a link on
+another site:
 
 - `GET /auth/start` → `{url, state}`: the authorization page to open in a browser tab, and the
   single-use `state` of this login (kept 10 minutes; at most ten wait at once). `502` when
@@ -125,7 +127,8 @@ gets `403`), on top of the `Origin` rule above:
 - `GET /oauth/callback?code=…&state=…` — where Higgsfield sends the browser back. Checks the
   state (once), trades the code for tokens, answers with a small page: `登入成功，可關閉此分頁`,
   or `登入失敗` and why (`400` for a state that is unknown, used or too old, and for a login
-  Higgsfield refused; `502` when the token exchange fails).
+  Higgsfield refused; `502` when the token exchange fails; `409` when someone logged out
+  while the code was being traded — the tokens that arrived are revoked, not kept).
 - `GET /auth/status` → `{authenticated, expiresAt?}` — `expiresAt` (ISO 8601) is when the token
   in use ends; inside its last minute it is refreshed first.
 - `POST /auth/logout` → `{ok: true, revoked}`: the tokens are revoked at Higgsfield and
@@ -442,6 +445,8 @@ the URL answers 404 until `docs/` has an empty `.nojekyll` file (or a `_config.y
   refresh Higgsfield refuses ends the login; one that merely could not be sent does not.
 - The account routes answer this machine only. A server opened to a LAN (`HOST=0.0.0.0`) still
   serves generation to the LAN, but not `/auth/*`, `/oauth/callback` or `/mcp/tools`.
+  On this machine they are as open as the rest of the server: **any** browser extension and
+  any page served from `127.0.0.1` / `localhost` may call them — not only ViVid's popup.
 - The endpoints are not hard-coded: when a login starts, the server reads
   `https://higgsfield.ai/_clerk/.well-known/oauth-authorization-server` and uses the
   `authorization_endpoint`, `token_endpoint` and `revocation_endpoint` it finds (`https` only,

@@ -28,6 +28,14 @@ the same day below. Generation through the account is not built yet (brief 018).
   on the loopback interface, or that reached the server under a non-loopback host name: a
   server opened to a LAN lends out generation (as before), never the account. Added by the
   builder, not asked for by the brief — recorded here so it can be overruled.
+- **On this machine, the account is as open as the server.** "CORS allowlist applies" means
+  any Chrome extension and any page served from `127.0.0.1` / `localhost` can start a login,
+  read the tool list or log out — the same callers that can already spend a pasted key's
+  money through `/generate`. Accepted as the frozen design of brief 017; narrowing it to
+  ViVid's own extension needs a fixed extension id (a `key` in `manifest.json`) or a shared
+  secret, and is not built.
+- **A logout always wins.** A login or a refresh that was in flight when the user logged out
+  does not bring the login back: what arrives late is revoked, not kept.
 - **Endpoints are discovered, not hard-coded.** Read from
   `https://higgsfield.ai/_clerk/.well-known/oauth-authorization-server` when a login starts;
   `https` only, `S256` required. Scopes `openid email offline_access` (less any the document
