@@ -10,6 +10,7 @@ import {
   DEFAULT_SERVER_URL,
   HIGGSFIELD,
   HIGGSFIELD_LIMITS,
+  LAZY_PLAN_SCENES,
   LOCAL_LLM_BASE_URL,
   LOCAL_LLM_MODEL,
   LOCAL_PROVIDERS,
@@ -18,8 +19,12 @@ import {
   MODELS,
   PERSISTED,
   RETIRED_KEYS,
+  SPLIT_LAZY,
+  SPLIT_LLM,
+  SPLIT_MODES,
   batchVideoUrl,
   buildGenerateBody,
+  buildLazySplitBody,
   buildLlm,
   cancelModelDownload,
   clipText,
@@ -48,6 +53,8 @@ import {
   pollUntilDone,
   regenerateScene,
   remoteHost,
+  splitLazy,
+  splitModeFor,
   splitText,
   stitchBatch,
   videoUrl,
@@ -82,7 +89,7 @@ const NEED_HIGGSFIELD_KEY = "還沒有 Higgsfield 憑證：請把 keyId:secret �
 /** The fields that hold a secret: shown masked, each with a button that removes it. */
 const KEY_IDS = ["apiKey", "llmApiKey", "higgsfieldKey"];
 const NEED_LLM_KEY =
-  "這個文字 LLM 不在這台機器上，需要 API key：請貼在這裡，按「完成」後再試一次。（改用本機 LLM 就不需要：按 Base URL 下面的「本機（Ollama）」。）";
+  "這個文字 LLM 不在這台機器上，需要 API key：請貼在這裡，按「完成」後再試一次。（改用本機 LLM 就不需要：按 Base URL 下面的「本機（Ollama）」；把「分鏡方式」改成「懶人」則完全不用 LLM。）";
 /** Under a local plan's estimate: where the numbers come from, and what the wait is like. */
 const LOCAL_PLAN_NOTE =
   "估計值：依 DGX Spark 的公開實測推算（1280×704，模型已載入），第一段另加模型載入時間。本機一次只生成一段；按下「開始生成」後可以關掉這個視窗，server 會繼續，之後再打開接續。";
@@ -101,6 +108,11 @@ function show(el, text, isError = false) {
 
 function serverUrl() {
   return $("serverUrl").value.trim() || DEFAULT_SERVER_URL;
+}
+
+/** 分鏡方式 is 懶人: the scene plan is cut from the text by the server — no LLM, no key. */
+function isLazy() {
+  return $("splitMode").value === SPLIT_LAZY;
 }
 
 // ---- Storage --------------------------------------------------------------------------------
@@ -182,6 +194,12 @@ async function restore() {
         saveField(key);
       }
     }
+  }
+  // 分鏡方式 with nothing stored: 懶人 for a fresh install; an install that has stored anything
+  // was set up before lazy mode and keeps its LLM. Written down either way, so it stays put.
+  if (!SPLIT_MODES.includes(saved.splitMode)) {
+    $("splitMode").value = splitModeFor(saved);
+    saveField("splitMode");
   }
   return saved;
 }
@@ -278,6 +296,14 @@ function updateKeys() {
     // The scene prompts go to Higgsfield: "the text does not leave this machine" would not be the whole story.
     $("llmLocalNote").hidden = true;
   }
+  // 懶人 uses no LLM: nothing about one is on screen — least of all a key field.
+  const lazy = isLazy();
+  $("lazyNote").hidden = !lazy;
+  $("llmFields").hidden = lazy;
+  if (lazy) {
+    $("llmKeyField").hidden = true;
+    $("llmLocalNote").hidden = true;
+  }
 }
 
 /** Fill the text-LLM fields with a preset and keep them. */
@@ -300,6 +326,9 @@ function useLocalStack() {
   for (const key of ["provider", "model", "duration"]) {
     saveField(key);
   }
+  // What this button says it does: the scene plan comes from the local LLM, not from 懶人.
+  $("splitMode").value = SPLIT_LLM;
+  saveField("splitMode");
   useLlm(LOCAL_LLM_BASE_URL, LOCAL_LLM_MODEL);
   updateChapter();
   refreshModels();
@@ -499,9 +528,11 @@ function updateMode() {
     const cost = estimateCost([0], provider, $("duration").value, $("resolution").value);
     $("estimate").textContent = cost === undefined ? costNote(provider) || "費用依模型而定" : `預估 ≈$${cost.toFixed(2)}（一支短片）`;
   } else if (isLocal(provider)) {
-    $("estimate").textContent = chapter.planned ? "" : "產生分鏡只會呼叫文字 LLM；影片要等你確認預估時間、按下「開始生成」才開始。";
+    const planning = isLazy() ? "產生分鏡不會呼叫任何 LLM" : "產生分鏡只會呼叫文字 LLM";
+    $("estimate").textContent = chapter.planned ? "" : `${planning}；影片要等你確認預估時間、按下「開始生成」才開始。`;
   } else {
-    $("estimate").textContent = chapter.planned ? "" : "產生分鏡只會呼叫文字 LLM；影片要等你按下「開始生成」才開始計費。";
+    const planning = isLazy() ? "產生分鏡不會呼叫任何 LLM，也不花錢" : "產生分鏡只會呼叫文字 LLM";
+    $("estimate").textContent = chapter.planned ? "" : `${planning}；影片要等你按下「開始生成」才開始計費。`;
   }
   updateMakeButton();
 }
@@ -891,7 +922,10 @@ function llmConfig() {
   }
 }
 
-/** 製作影片 (整章): `POST /split` with the text and the user's own LLM, then show the plan to confirm. */
+/**
+ * 製作影片 (整章): make the scene plan, then show it to confirm. 懶人: `POST /split-lazy` with the
+ * text alone. 智慧: `POST /split` with the text and the user's own LLM.
+ */
 async function makePlan() {
   const text = $("mainText").value;
   if (text.trim() === "") {
@@ -900,15 +934,21 @@ async function makePlan() {
   if (text.length > MAX_SPLIT_CHARS) {
     throw new Error(`文字有 ${text.length} 字，超過上限 ${MAX_SPLIT_CHARS} 字`);
   }
-  const llm = llmConfig();
-  if (!llm) {
-    return;
+  let plan;
+  if (isLazy()) {
+    // No LLM setting is read on this path: whatever key is stored, none can go along.
+    show($("chapterStatus"), "產生分鏡中…");
+    plan = await splitLazy(serverUrl(), buildLazySplitBody(text));
+  } else {
+    const llm = llmConfig();
+    if (!llm) {
+      return;
+    }
+    const mature = $("llmMature").value === "off" ? "off" : "adapt";
+    // A local LLM that was unloaded reads its weights back in first: say so, or minutes of nothing look like a hang.
+    show($("chapterStatus"), isLoopbackUrl(llm.baseUrl) ? "產生分鏡中…（本機 LLM：第一次要先載入模型，可能需要幾分鐘）" : "產生分鏡中…");
+    plan = await splitText(serverUrl(), { text, llm, mature });
   }
-  const mature = $("llmMature").value === "off" ? "off" : "adapt";
-
-  // A local LLM that was unloaded reads its weights back in first: say so, or minutes of nothing look like a hang.
-  show($("chapterStatus"), isLoopbackUrl(llm.baseUrl) ? "產生分鏡中…（本機 LLM：第一次要先載入模型，可能需要幾分鐘）" : "產生分鏡中…");
-  const plan = await splitText(serverUrl(), { text, llm, mature });
   const scenes = [];
   for (const scene of plan.scenes) {
     if (scene && typeof scene.prompt === "string" && scene.prompt.trim() !== "") {
@@ -931,7 +971,9 @@ async function makePlan() {
   saveChapter();
   renderPlan();
   const what = isLocal($("provider").value) ? "預估時間" : costNote($("provider").value) !== "" ? "費用說明" : "預估費用";
-  show($("chapterStatus"), `分鏡好了：確認段數和${what}後按「開始生成」。要改內容可以展開「分鏡」。`);
+  // A lazy plan stops at its last scene: text that went on after it is in no scene, and the user is told.
+  const cut = plan.truncated === true ? `懶人模式一次最多 ${LAZY_PLAN_SCENES} 段：文字比較長，後面的部分沒有排進分鏡（可以分次貼上）。` : "";
+  show($("chapterStatus"), `分鏡好了：確認段數和${what}後按「開始生成」。要改內容可以展開「分鏡」。${cut}`);
 }
 
 /** 開始生成: one `POST /batches` for the whole plan, then watch it through to the stitched video. */
@@ -1207,6 +1249,11 @@ for (const id of KEY_IDS) {
 }
 // Whether the LLM key field shows at all follows the base URL.
 $("llmBaseUrl").addEventListener("input", updateKeys);
+// 分鏡方式 decides whether anything about an LLM is on screen, and what the main view says a plan costs.
+$("splitMode").addEventListener("change", () => {
+  updateKeys();
+  updateMode();
+});
 $("llmUseLocal").addEventListener("click", () => useLlm(LOCAL_LLM_BASE_URL, LOCAL_LLM_MODEL));
 $("llmUseCloud").addEventListener("click", () => useLlm(CLOUD_LLM_BASE_URL, CLOUD_LLM_MODEL));
 $("useLocal").addEventListener("click", useLocalStack);

@@ -142,6 +142,48 @@ export function buildLlm(apiKey, baseUrl, model) {
   return { apiKey: key, ...llm };
 }
 
+// ---- 分鏡方式: lazy (no LLM, no key) or the user's own LLM ----------------------------------------
+
+/** 懶人: the server cuts the text into scenes itself (`POST /split-lazy`). No LLM, no key. */
+export const SPLIT_LAZY = "lazy";
+/** 智慧: one call to the user's own text LLM (`POST /split`), as before. */
+export const SPLIT_LLM = "llm";
+/** The values of the 分鏡方式 setting; the first one is what a fresh install starts with. */
+export const SPLIT_MODES = [SPLIT_LAZY, SPLIT_LLM];
+/**
+ * Scenes in a lazy plan: what one `/batches` takes (the server's own cap for `/split-lazy` is
+ * higher, 24 — a plan that long could not be generated in one go).
+ */
+export const LAZY_PLAN_SCENES = 20;
+/** Characters of text per lazy scene — the server's default, repeated here for what the popup says about it. */
+export const LAZY_CHARS_PER_SCENE = 240;
+
+/**
+ * The 分鏡方式 of an install: what it stored, else lazy for a fresh install and the LLM for one
+ * that has stored anything at all — it was set up before lazy mode existed, and keeps the LLM
+ * it has until the user switches. `saved` is what `chrome.storage.local` returned.
+ */
+export function splitModeFor(saved) {
+  const entries = saved !== null && typeof saved === "object" ? saved : {};
+  if (SPLIT_MODES.includes(entries.splitMode)) {
+    return entries.splitMode;
+  }
+  const used = Object.entries(entries).some(([key, value]) => key !== "splitMode" && value !== undefined && value !== null && value !== "");
+  return used ? SPLIT_LLM : SPLIT_LAZY;
+}
+
+/**
+ * The body of `POST /split-lazy`: the text and a scene count — nothing else. No LLM settings
+ * are read here, so no key can go out with it, whatever is stored. One scene more than a plan
+ * holds is asked for: if it comes back, the text went on past the plan (`splitLazy`).
+ */
+export function buildLazySplitBody(mainText) {
+  if (text(mainText).trim() === "") {
+    throw new Error("請先抓取或貼上文字");
+  }
+  return { text: text(mainText), maxScenes: LAZY_PLAN_SCENES + 1 };
+}
+
 /** Consecutive failed polls that are tolerated; one more and `pollUntilDone` gives up. */
 export const MAX_POLL_ERRORS = 5;
 /** Extra polls after success, waiting for a late-settled cost. */
@@ -157,7 +199,7 @@ const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
  */
 export const LEGACY_FIELDS = ["serverUrl", "apiKey", "llmBaseUrl", "llmModel", "llmApiKey", "llmMature"];
 /** Everything in the settings view. The provider comes before the model it picks the default of. */
-export const SETTINGS_FIELDS = [...LEGACY_FIELDS, "provider", "model", "duration", "resolution", "higgsfieldKey"];
+export const SETTINGS_FIELDS = [...LEGACY_FIELDS, "provider", "model", "duration", "resolution", "higgsfieldKey", "splitMode"];
 /** The draft in the main view: the text, 補充說明 and the 快速單支 switch. */
 export const DRAFT_FIELDS = ["mainText", "notes", "quickSingle"];
 export const PERSISTED = [...SETTINGS_FIELDS, ...DRAFT_FIELDS];
@@ -343,11 +385,26 @@ const JSON_POST = { "Content-Type": "application/json", Accept: "application/jso
  * Resolves to the scene plan, `{ style, scenes: [{ title, prompt }] }`.
  */
 export async function splitText(baseUrl, body, fetchImpl = fetch) {
-  const plan = await call(fetchImpl, `${serverBase(baseUrl)}/split`, {
-    method: "POST",
-    headers: JSON_POST,
-    body: JSON.stringify(body),
-  });
+  return postPlan(`${serverBase(baseUrl)}/split`, body, fetchImpl);
+}
+
+/**
+ * `POST {baseUrl}/split-lazy` with the body of `buildLazySplitBody`: the server cuts the text
+ * into scenes itself — no LLM is called and no key is sent. Resolves to `{ style, scenes,
+ * truncated }`: the plan, held to `LAZY_PLAN_SCENES` scenes, and whether the text went on
+ * after the last of them (the rest of it is in no scene).
+ */
+export async function splitLazy(baseUrl, body, fetchImpl = fetch) {
+  const plan = await postPlan(`${serverBase(baseUrl)}/split-lazy`, body, fetchImpl);
+  return {
+    style: typeof plan.style === "string" ? plan.style : "",
+    scenes: plan.scenes.slice(0, LAZY_PLAN_SCENES),
+    truncated: plan.scenes.length > LAZY_PLAN_SCENES,
+  };
+}
+
+async function postPlan(url, body, fetchImpl) {
+  const plan = await call(fetchImpl, url, { method: "POST", headers: JSON_POST, body: JSON.stringify(body) });
   if (!Array.isArray(plan.scenes)) {
     throw new Error("server did not return a scene plan");
   }

@@ -528,6 +528,7 @@ test("the persisted fields are the six legacy keys, the settings and the draft �
     "duration",
     "resolution",
     "higgsfieldKey", // brief 015: the Higgsfield credential, a setting of its own
+    "splitMode", // brief 016: 分鏡方式 — 懶人 (no LLM) or 智慧 (the user's LLM)
     "mainText",
     "notes",
     "quickSingle",
@@ -1237,6 +1238,11 @@ test("popup, fresh install: a scene plan is made with no key anywhere — nothin
   t.after(popup.close);
   const { $ } = popup;
 
+  // Since brief 016 a fresh install starts in 懶人 (no LLM at all — its own tests are further down);
+  // this one is about the LLM path, so 智慧 is chosen first. Everything below is as it was.
+  $("splitMode").value = "llm";
+  await $("splitMode").fire("change");
+
   // The LLM fields show the local default; the key block is hidden, with the note in its place.
   assert.equal($("llmBaseUrl").value, LOCAL_LLM_BASE_URL);
   assert.equal($("llmModel").value, LOCAL_LLM_MODEL);
@@ -1849,4 +1855,355 @@ test("popup, the local path with a Higgsfield credential stored: no key of any k
     assert.equal(sent.includes(KEY), false, `${request.method} ${request.path}`);
     assert.equal(/apiKey/.test(sent), false, `${request.method} ${request.path}`);
   }
+});
+
+// ---- 懶人 mode: a scene plan with no LLM and no key (brief 016) --------------------------------------
+
+import {
+  LAZY_CHARS_PER_SCENE,
+  LAZY_PLAN_SCENES,
+  SPLIT_LAZY,
+  SPLIT_LLM,
+  SPLIT_MODES,
+  buildLazySplitBody,
+  splitLazy,
+  splitModeFor,
+} from "../api.js";
+// The server's own chunker: the popup tests below run against what `/split-lazy` really answers.
+import { LAZY_CHARS_PER_SCENE as SERVER_LAZY_CHARS, LAZY_MAX_SCENES, LAZY_SHOT_SUFFIX, lazySplit } from "../../server/src/lazy-split.ts";
+
+/** `count` paragraphs of 200 characters: no two fit one lazy scene, so the plan has one scene per paragraph. */
+function chapterOf(count) {
+  return Array.from({ length: count }, (_, i) => `第${i + 1}幕。` + "景".repeat(200 - `第${i + 1}幕。`.length - 1) + "。").join("\n\n");
+}
+
+/** A ViVid server whose `/split-lazy` is the real chunker and whose batches fail at once (so nothing waits). */
+function lazyServer() {
+  return serverWith(({ method, path, body }) => {
+    if (method === "POST" && path === "/split-lazy") {
+      return [200, lazySplit(body.text, { maxScenes: body.maxScenes, charsPerScene: body.charsPerScene })];
+    }
+    if (method === "POST" && path === "/batches") {
+      return [201, { id: "batch-z", scenes: body.scenes.map((_, i) => ({ id: `s${i + 1}`, status: "failed", error: "stopped by the test" })) }];
+    }
+    return undefined;
+  });
+}
+
+test("分鏡方式: 懶人 for a fresh install, 智慧 for an install that already stored anything — and what is stored always wins", () => {
+  assert.equal(SPLIT_LAZY, "lazy");
+  assert.equal(SPLIT_LLM, "llm");
+  assert.deepEqual(SPLIT_MODES, ["lazy", "llm"]);
+  assert.ok(SETTINGS_FIELDS.includes("splitMode"));
+  assert.ok(PERSISTED.includes("splitMode"));
+
+  // Nothing stored at all: a fresh install.
+  for (const saved of [{}, undefined, null, { llmApiKey: "" }, { splitMode: "bogus" }, { splitMode: "" }]) {
+    assert.equal(splitModeFor(saved), "lazy", JSON.stringify(saved));
+  }
+  // Anything stored: it was in use before lazy mode existed, and keeps the LLM it has.
+  for (const saved of [
+    { llmApiKey: LLM_KEY },
+    { llmBaseUrl: LOCAL_LLM_BASE_URL },
+    { apiKey: KEY },
+    { higgsfieldKey: HF_CREDENTIAL },
+    { serverUrl: "http://192.168.1.20:8787" },
+    { mainText: "夜色很深。" },
+    { chapterDraft: { scenes: [], batchId: "" } },
+    { singleJob: { id: "job-1", base: BASE } },
+    { splitMode: "bogus", provider: "comfy" },
+  ]) {
+    assert.equal(splitModeFor(saved), "llm", JSON.stringify(saved));
+  }
+  // The user's own choice, either way.
+  assert.equal(splitModeFor({ splitMode: "lazy", llmApiKey: LLM_KEY, apiKey: KEY }), "lazy");
+  assert.equal(splitModeFor({ splitMode: "llm" }), "llm");
+
+  // The popup's numbers are the server's: a lazy plan fits one batch, and the probe for "more text" fits the server's cap.
+  assert.equal(LAZY_PLAN_SCENES, 20);
+  assert.ok(LAZY_PLAN_SCENES + 1 <= LAZY_MAX_SCENES);
+  assert.equal(LAZY_CHARS_PER_SCENE, SERVER_LAZY_CHARS);
+  assert.ok(POPUP_HTML.includes(`每段約 ${LAZY_CHARS_PER_SCENE} 字的分鏡（一次最多 ${LAZY_PLAN_SCENES} 段`));
+});
+
+test("buildLazySplitBody: the text and a scene count, nothing else — there is no place for an LLM key in it", () => {
+  const body = buildLazySplitBody(SPLIT_BODY.text);
+  assert.deepEqual(body, { text: SPLIT_BODY.text, maxScenes: 21 });
+  // The text goes as typed: its paragraphs are what the server cuts along.
+  assert.equal(buildLazySplitBody("  第一段。\n\n第二段。\n").text, "  第一段。\n\n第二段。\n");
+  for (const empty of ["", "   \n\t", undefined, null]) {
+    assert.throws(() => buildLazySplitBody(empty), { message: "請先抓取或貼上文字" });
+  }
+  // It takes one argument: whatever LLM settings exist cannot reach it.
+  assert.equal(buildLazySplitBody.length, 1);
+  assert.equal(/apiKey|llm|key/i.test(JSON.stringify(buildLazySplitBody(SPLIT_BODY.text)).replace(SPLIT_BODY.text, "")), false);
+});
+
+test("splitLazy posts to /split-lazy and returns the plan, held to 20 scenes — saying so when the text went on", async () => {
+  const plan = lazySplit(chapterOf(3), { maxScenes: 21 });
+  const fetchImpl = fakeFetch([reply(200, plan)]);
+  const body = buildLazySplitBody(chapterOf(3));
+
+  assert.deepEqual(await splitLazy(`${BASE}/`, body, fetchImpl), { style: "", scenes: plan.scenes, truncated: false });
+
+  assert.equal(fetchImpl.calls.length, 1);
+  const { url, init } = fetchImpl.calls[0];
+  assert.equal(url, `${BASE}/split-lazy`);
+  assert.equal(init.method, "POST");
+  assert.equal(init.headers["Content-Type"], "application/json");
+  assert.deepEqual(JSON.parse(init.body), body);
+  assert.equal(/authorization/i.test(JSON.stringify(init.headers)), false);
+
+  // Exactly 20 scenes: the whole text is in the plan.
+  const exact = lazySplit(chapterOf(20), { maxScenes: 21 });
+  assert.equal(exact.scenes.length, 20);
+  assert.deepEqual(await splitLazy(BASE, buildLazySplitBody(chapterOf(20)), fakeFetch([reply(200, exact)])), { style: "", scenes: exact.scenes, truncated: false });
+  // A 21st scene came back: there was more text than 20 scenes hold. It is dropped, and reported.
+  const more = lazySplit(chapterOf(30), { maxScenes: 21 });
+  assert.equal(more.scenes.length, 21);
+  assert.deepEqual(await splitLazy(BASE, buildLazySplitBody(chapterOf(30)), fakeFetch([reply(200, more)])), { style: "", scenes: more.scenes.slice(0, 20), truncated: true });
+
+  await assert.rejects(splitLazy(BASE, body, fakeFetch([reply(200, { style: "" })])), /scene plan/);
+  await assertErrorsPropagate((base, fetchFn) => splitLazy(base, body, fetchFn));
+});
+
+test("the settings have a 分鏡方式 selector — 懶人（免 key）first — and everything about an LLM sits in one block it hides", () => {
+  assert.match(POPUP_HTML, /<label for="splitMode">分鏡方式<\/label>\s*<select id="splitMode">/);
+  const select = POPUP_HTML.slice(POPUP_HTML.indexOf('<select id="splitMode">')).split("</select>")[0];
+  const options = [...select.matchAll(/<option value="([^"]*)"( selected)?>([^<]*)<\/option>/g)].map(([, value, selected, label]) => [value, Boolean(selected), label]);
+  assert.deepEqual(options, [["lazy", true, "懶人（免 key）"], ["llm", false, "智慧（LLM）"]]);
+
+  // One block for the LLM: base URL, model, presets, key, 18+ handling. Hidden as shipped, like the default it goes with.
+  const block = POPUP_HTML.match(/<div id="llmFields" hidden>([\s\S]*?)\n  <\/div>\n  <div class="note">金鑰以明文/);
+  assert.ok(block, "the LLM settings are one block");
+  for (const id of ["llmBaseUrl", "llmUseLocal", "llmUseCloud", "llmModel", "llmLocalNote", "llmKeyField", "llmApiKey", "llmApiKeySaved", "llmApiKeyClear", "llmMature"]) {
+    assert.ok(block[1].includes(`id="${id}"`), id);
+  }
+  // The selector itself is outside it, and outside the 進階 fold: it is the first thing to decide.
+  assert.equal(block[1].includes('id="splitMode"'), false);
+  assert.equal(block[1].includes('id="lazyNote"'), false);
+  const fold = POPUP_HTML.match(/<details id="settingsAdvanced">([\s\S]*?)<\/details>/);
+  assert.equal(fold[1].includes('id="splitMode"'), false);
+  // The video provider is not part of it: Higgsfield, pika, fal and the local one are chosen as before.
+  assert.equal(block[1].includes('id="provider"'), false);
+  assert.equal(block[1].includes('id="videoKeyField"'), false);
+
+  // What lazy mode is, said plainly: no key, text as written, and what a provider's moderation may do with 18+ text.
+  assert.match(POPUP_HTML, /<div id="lazyNote" class="note">[^<]*不需要 key[^<]*不改寫[^<]*18\+[^<]*內容審核可能拒絕[^<]*不計費[^<]*不會替你改寫[^<]*<\/div>/);
+
+  assert.match(POPUP_JS, /\$\("llmFields"\)\.hidden = lazy;/);
+  assert.match(POPUP_JS, /\$\("lazyNote"\)\.hidden = !lazy;/);
+  // In makePlan the lazy branch comes first and reads no LLM field at all.
+  const branch = POPUP_JS.match(/if \(isLazy\(\)\) \{([\s\S]*?)\n  \} else \{/);
+  assert.ok(branch, "makePlan branches on 分鏡方式");
+  assert.match(branch[1], /splitLazy\(serverUrl\(\), buildLazySplitBody\(text\)\)/);
+  assert.equal(/\$\("llm|llmConfig|buildLlm|splitText/.test(branch[1]), false);
+});
+
+test("popup, fresh install: 懶人 is the default — 製作影片 makes a plan with no LLM key field on screen, no /split, and the plan goes to Higgsfield as it is", async (t) => {
+  const popup = await openPopup("lazy-fresh", {}, lazyServer());
+  t.after(popup.close);
+  const { $ } = popup;
+
+  assert.equal($("splitMode").value, "lazy");
+  assert.equal(popup.storage.splitMode, "lazy", "written down, so storing something else later does not flip it");
+  // Nothing about an LLM is on screen — in the main view or in the settings.
+  assert.equal($("llmKeyField").hidden, true);
+  assert.equal($("llmFields").hidden, true);
+  assert.equal($("llmLocalNote").hidden, true);
+  assert.equal($("lazyNote").hidden, false);
+  await $("openSettings").fire("click");
+  assert.equal($("llmKeyField").hidden, true);
+  assert.equal($("llmFields").hidden, true);
+  await $("closeSettings").fire("click");
+  assert.match($("estimate").textContent, /^產生分鏡不會呼叫任何 LLM，也不花錢；/);
+
+  const text = chapterOf(3);
+  $("mainText").value = text;
+  await $("makeVideo").fire("click");
+  await popup.settle();
+
+  // Straight to the server: the settings did not open to ask for anything.
+  assert.equal($("settingsView").hidden, true);
+  assert.equal($("settingsNotice").textContent, "");
+  assert.deepEqual(popup.requests.filter((request) => request.path.startsWith("/split")), [
+    { method: "POST", path: "/split-lazy", body: { text, maxScenes: 21 } },
+  ]);
+  const plan = lazySplit(text);
+  assert.equal(plan.scenes.length, 3);
+  assert.equal($("planHeader").textContent, "3 段・預估 ≈$0.09");
+  assert.equal($("chapterStatus").textContent, "分鏡好了：確認段數和預估費用後按「開始生成」。要改內容可以展開「分鏡」。");
+  assert.equal($("confirm").hidden, false);
+  assert.equal(popup.requests.some((request) => request.path === "/batches" || request.path === "/generate"), false, "a plan is only a plan until 開始生成");
+  assert.equal(Object.keys(popup.storage).some((key) => /key/i.test(key)), false, "no key was written along the way");
+  // The plan is kept like any other: prompts as the server made them, in the source language.
+  assert.deepEqual(popup.storage.chapterDraft.scenes.map((scene) => scene.prompt), plan.scenes.map((scene) => scene.prompt));
+  assert.ok(plan.scenes[0].prompt.startsWith("第1幕。景景"));
+  assert.ok(plan.scenes[0].prompt.endsWith(LAZY_SHOT_SUFFIX));
+
+  // The provider is chosen as before; here Higgsfield, with its own credential.
+  await $("openSettings").fire("click");
+  $("provider").value = "higgsfield";
+  await $("provider").fire("input");
+  await $("provider").fire("change");
+  $("higgsfieldKey").value = HF_CREDENTIAL;
+  await $("higgsfieldKey").fire("input");
+  assert.equal($("llmKeyField").hidden, true, "choosing a provider does not bring the LLM key back");
+  await $("closeSettings").fire("click");
+  assert.equal($("planHeader").textContent, "3 段・費用以 Higgsfield 帳單為準");
+  await $("startBatch").fire("click");
+  await popup.settle();
+  assert.deepEqual(popup.requests.filter((request) => request.path === "/batches"), [{
+    method: "POST",
+    path: "/batches",
+    body: {
+      provider: "higgsfield",
+      apiKey: HF_CREDENTIAL,
+      model: "alibaba/wan-3.0/text-to-video",
+      scenes: plan.scenes.map(({ prompt }) => ({ prompt, durationSec: 5, resolution: "480p" })),
+    },
+  }]);
+  // No LLM was ever asked, and nothing that looks like an LLM setting went anywhere.
+  assert.equal(popup.requests.some((request) => request.path === "/split"), false);
+  for (const request of popup.requests) {
+    assert.equal(/"llm"|llmApiKey|openrouter|11434/.test(JSON.stringify(request)), false, `${request.method} ${request.path}`);
+  }
+});
+
+test("popup, an install with a cloud LLM key: it stays on 智慧 until switched; in 懶人 the key field is gone and the key never leaves — not to /split, not to /split-lazy", async (t) => {
+  const stored = { llmBaseUrl: CLOUD_LLM_BASE_URL, llmModel: CLOUD_LLM_MODEL, llmApiKey: LLM_KEY, apiKey: KEY };
+  const popup = await openPopup("lazy-switch", stored, lazyServer());
+  t.after(popup.close);
+  const { $ } = popup;
+
+  // As it was: the LLM setup is kept, key field and all.
+  assert.equal($("splitMode").value, "llm");
+  assert.equal(popup.storage.splitMode, "llm");
+  assert.equal($("llmFields").hidden, false);
+  assert.equal($("llmKeyField").hidden, false);
+  assert.equal($("lazyNote").hidden, true);
+  assert.match($("estimate").textContent, /^產生分鏡只會呼叫文字 LLM；/);
+
+  // The user switches.
+  await $("openSettings").fire("click");
+  $("splitMode").value = "lazy";
+  await $("splitMode").fire("change");
+  assert.equal(popup.storage.splitMode, "lazy");
+  assert.equal($("llmKeyField").hidden, true);
+  assert.equal($("llmFields").hidden, true);
+  assert.equal($("lazyNote").hidden, false);
+  // The stored LLM setup is not thrown away: switching back finds it.
+  assert.equal(popup.storage.llmApiKey, LLM_KEY);
+  assert.equal(popup.storage.llmBaseUrl, CLOUD_LLM_BASE_URL);
+  await $("closeSettings").fire("click");
+  assert.match($("estimate").textContent, /^產生分鏡不會呼叫任何 LLM/);
+
+  const text = chapterOf(2);
+  $("mainText").value = text;
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  await $("startBatch").fire("click");
+  await popup.settle();
+
+  assert.deepEqual(popup.requests.filter((request) => request.path.startsWith("/split")), [
+    { method: "POST", path: "/split-lazy", body: { text, maxScenes: 21 } },
+  ]);
+  assert.equal(popup.requests.filter((request) => request.path === "/batches").length, 1);
+  for (const request of popup.requests) {
+    assert.equal(JSON.stringify(request).includes(LLM_KEY), false, `${request.method} ${request.path}`);
+    // The video key goes where it always went — the batch — and nowhere else.
+    assert.equal(JSON.stringify(request).includes(KEY), request.path === "/batches", `${request.method} ${request.path}`);
+  }
+  popup.close();
+
+  // The next open, from what that session stored: still 懶人, still no key field, still no /split.
+  const reopened = await openPopup("lazy-switch-reopened", popup.storage, lazyServer());
+  t.after(reopened.close);
+  assert.equal(reopened.$("splitMode").value, "lazy");
+  assert.equal(reopened.$("llmKeyField").hidden, true);
+  assert.equal(reopened.$("llmFields").hidden, true);
+  reopened.$("mainText").value = text;
+  await reopened.$("makeVideo").fire("click");
+  await reopened.settle();
+  assert.equal(reopened.requests.some((request) => request.path === "/split"), false);
+  assert.equal(reopened.requests.filter((request) => request.path === "/split-lazy").length, 1);
+  for (const request of reopened.requests) {
+    assert.equal(JSON.stringify(request).includes(LLM_KEY), false, `${request.method} ${request.path}`);
+  }
+
+  // Back to 智慧: the LLM setup is where it was left, and only now does the key travel — to /split.
+  reopened.$("splitMode").value = "llm";
+  await reopened.$("splitMode").fire("change");
+  assert.equal(reopened.storage.splitMode, "llm");
+  assert.equal(reopened.$("llmKeyField").hidden, false);
+  await reopened.$("makeVideo").fire("click");
+  await reopened.settle();
+  assert.deepEqual(reopened.requests.filter((request) => request.path === "/split").map((request) => request.body.llm), [SPLIT_BODY.llm]);
+});
+
+test("popup, 懶人 with a long text: the plan stops at 20 scenes — one batch — and says that the rest is in no scene", async (t) => {
+  const popup = await openPopup("lazy-long", { splitMode: "lazy", apiKey: KEY }, lazyServer());
+  t.after(popup.close);
+  const { $ } = popup;
+  assert.equal($("splitMode").value, "lazy");
+
+  $("mainText").value = chapterOf(30);
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  assert.equal($("planHeader").textContent, "20 段・預估 ≈$0.60");
+  assert.equal(
+    $("chapterStatus").textContent,
+    "分鏡好了：確認段數和預估費用後按「開始生成」。要改內容可以展開「分鏡」。懶人模式一次最多 20 段：文字比較長，後面的部分沒有排進分鏡（可以分次貼上）。",
+  );
+  assert.equal(popup.storage.chapterDraft.scenes.length, 20);
+  assert.ok(popup.storage.chapterDraft.scenes[19].prompt.startsWith("第20幕。"));
+
+  await $("startBatch").fire("click");
+  await popup.settle();
+  const [batch] = popup.requests.filter((request) => request.path === "/batches");
+  assert.equal(batch.body.scenes.length, 20);
+
+  // A text that fits says nothing of the kind.
+  $("mainText").value = chapterOf(20);
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  assert.equal($("planHeader").textContent, "20 段・預估 ≈$0.60");
+  assert.equal($("chapterStatus").textContent, "分鏡好了：確認段數和預估費用後按「開始生成」。要改內容可以展開「分鏡」。");
+});
+
+test("popup, 懶人 asks for no LLM key even when the stored LLM would need one; 全本機模式 switches to 智慧, as it says", async (t) => {
+  // A cloud base URL and no key: on the LLM path this opens the settings on the key field (see above).
+  const popup = await openPopup("lazy-keyless", { splitMode: "lazy", llmBaseUrl: CLOUD_LLM_BASE_URL }, lazyServer());
+  t.after(popup.close);
+  const { $ } = popup;
+  $("mainText").value = chapterOf(2);
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  assert.equal($("settingsView").hidden, true);
+  assert.equal($("settingsNotice").textContent, "");
+  assert.equal($("llmKeyField").hidden, true);
+  assert.equal(popup.requests.filter((request) => request.path === "/split-lazy").length, 1);
+  assert.equal(popup.requests.some((request) => request.path === "/split"), false);
+  // An empty text is an error on screen, not a request.
+  const before = popup.requests.length;
+  $("mainText").value = "  \n ";
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  assert.equal(popup.requests.length, before);
+  assert.equal($("chapterStatus").textContent, "錯誤：請先抓取或貼上文字");
+
+  // 全本機模式 promises scene plans from the local LLM: it takes the popup out of 懶人, and keeps that.
+  await $("openSettings").fire("click");
+  await $("useLocal").fire("click");
+  await popup.settle();
+  assert.equal($("splitMode").value, "llm");
+  assert.equal(popup.storage.splitMode, "llm");
+  assert.equal($("llmFields").hidden, false);
+  assert.equal($("lazyNote").hidden, true);
+  assert.equal($("llmKeyField").hidden, true, "the local LLM has no key either");
+  await $("closeSettings").fire("click");
+  $("mainText").value = SPLIT_BODY.text;
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  assert.deepEqual(popup.requests.filter((request) => request.path === "/split").map((request) => request.body.llm), [{ baseUrl: LOCAL_LLM_BASE_URL, model: LOCAL_LLM_MODEL }]);
 });

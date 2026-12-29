@@ -167,6 +167,14 @@
     <div class="note">只支援清單上的模型（目前：Wan2.2 TI2V-5B fp16，三個檔案約 18 GB）。權重下載到 server 那台機器的 ComfyUI models 資料夾；已經有的檔案不會重新下載，中斷後再按「下載」會接續。</div>
   </div>
 
+  <label for="splitMode">分鏡方式</label>
+  <select id="splitMode">
+    <option value="lazy" selected>懶人（免 key）</option>
+    <option value="llm">智慧（LLM）</option>
+  </select>
+  <div id="lazyNote" class="note">懶人：不呼叫任何文字 LLM，也不需要 key。server 依段落和句子把文字切成每段約 240 字的分鏡（一次最多 20 段，超過的文字不會排進去），原文直接當作 prompt，後面加上固定的鏡頭描述；保留原文的語言，不改寫。18+ 的原文也會原樣送給影片供應商：對方的內容審核可能拒絕那一段（Higgsfield 被拒絕的片段不計費），ViVid 不會替你改寫。想要 LLM 編寫的分鏡，改選「智慧」。</div>
+
+  <div id="llmFields" hidden>
   <label for="llmBaseUrl">文字 LLM Base URL</label>
   <input id="llmBaseUrl" type="url" autocomplete="off" spellcheck="false" value="http://127.0.0.1:11434/v1">
   <div class="presets">
@@ -188,7 +196,6 @@
     </div>
     <div class="note">Base URL 不在這台機器上時才需要。</div>
   </div>
-  <div class="note">金鑰以明文存在這個瀏覽器（chrome.storage.local），而且每次都會送到上面的 Server URL。畫面上遮住只是不讓旁人看到，不是加密。</div>
 
   <label for="llmMature">18+ 段落處理</label>
   <select id="llmMature">
@@ -196,6 +203,8 @@
     <option value="off">忠實呈現</option>
   </select>
   <div class="note">忠實呈現：不加入「含蓄改編」規則，需要自己設定願意處理原文的模型（上面的 Model 可填任何本機模型 id；ViVid 不內建、不推薦、也不會下載任何無審查模型）。本機開放權重沒有供應商的內容審核：生成內容的法律與道德責任由使用者自負。主流雲端影片供應商仍然會擋。</div>
+  </div>
+  <div class="note">金鑰以明文存在這個瀏覽器（chrome.storage.local），而且每次都會送到上面的 Server URL。畫面上遮住只是不讓旁人看到，不是加密。</div>
 
   <details id="settingsAdvanced">
     <summary>進階（模型）</summary>
