@@ -16,4 +16,13 @@ export {
   estimateComfyTime,
 } from "./comfy.ts";
 export type { ComfyNode, ComfyOptions, ComfyTimeEstimate, ComfyWorkflow } from "./comfy.ts";
+export {
+  HIGGSFIELD_DEFAULTS,
+  HIGGSFIELD_DEFAULT_BASE_URL,
+  HIGGSFIELD_LIMITS,
+  HIGGSFIELD_MODEL,
+  HiggsfieldProvider,
+  parseHiggsfieldCredential,
+} from "./higgsfield.ts";
+export type { HiggsfieldOptions } from "./higgsfield.ts";
 export { waitForVideo } from "./job.ts";
