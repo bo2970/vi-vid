@@ -181,6 +181,34 @@ function forProvider(providerId: string, request: VideoRequest): VideoRequest {
   return providerId === HIGGSFIELD_MCP_ID ? { ...request, model: HIGGSFIELD_MCP_MODEL } : request;
 }
 
+/**
+ * The `request` of a `/generate` that goes out with the account login, built field by field:
+ * the model is `auto`, and of what the caller sent only the prompt, the clip length and the
+ * aspect ratio are taken. Nothing else reaches the tool — no other model, no `providerOptions`
+ * (the escape hatch belongs to a caller who brings a key, and pays with it). A resolution, a
+ * seed and an audio flag have no field there and are dropped. Returns what is wrong, as a
+ * string, for a field that is not what it has to be.
+ */
+function loginRequest(request: Record<string, unknown>): VideoRequest | string {
+  const video: VideoRequest = { model: HIGGSFIELD_MCP_MODEL, prompt: request.prompt as string };
+  if (request.imageUrl !== undefined) {
+    return "request.imageUrl is not supported when generating with the Higgsfield login (text-to-video only)";
+  }
+  if (request.durationSec !== undefined) {
+    if (typeof request.durationSec !== "number" || !Number.isFinite(request.durationSec) || request.durationSec <= 0) {
+      return "request.durationSec must be a positive number of seconds";
+    }
+    video.durationSec = request.durationSec;
+  }
+  if (request.aspectRatio !== undefined) {
+    if (!isNonEmptyString(request.aspectRatio)) {
+      return "request.aspectRatio must be a non-empty string";
+    }
+    video.aspectRatio = request.aspectRatio.trim();
+  }
+  return video;
+}
+
 const MAX_BODY_BYTES = 1024 * 1024;
 const MAX_SPLIT_TEXT_CHARS = 100_000;
 const MAX_BATCH_SCENES = 20;
@@ -360,12 +388,19 @@ export function createServer(opts: ServerOptions = {}): http.Server {
    * Whether `req` may generate with the account login: only a caller on this machine that names
    * the server by a loopback host — the same rule as the account routes — and only while a login
    * is held. A server opened to a LAN does not lend the account out: there, a key is needed.
+   *
+   * A keyless request spends the account's credits, so a browser caller is held to more than
+   * the rest of the server asks: the extension, or a page of this server itself (the test page).
+   * A page served by anything else on this machine — another port — is not lent the account.
+   * (A caller that is no browser sends no `Origin`: it is a program on this machine, like `curl`.)
    */
   async function loginServes(req: http.IncomingMessage): Promise<boolean> {
-    if (!account || !isLoopbackAddress(req.socket.remoteAddress) || !isLoopbackUrl(`http://${req.headers.host ?? ""}`)) {
+    const host = req.headers.host ?? "";
+    if (!account || !isLoopbackAddress(req.socket.remoteAddress) || !isLoopbackUrl(`http://${host}`)) {
       return false;
     }
-    if (req.headers["sec-fetch-site"] === "cross-site" && req.headers.origin === undefined) {
+    const { origin } = req.headers;
+    if (origin === undefined ? req.headers["sec-fetch-site"] === "cross-site" : !origin.startsWith("chrome-extension://") && origin !== `http://${host}`) {
       return false;
     }
     return (await oauth.status()).authenticated;
@@ -483,6 +518,11 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     if (!isNonEmptyString(request.prompt)) {
       return sendJson(res, 400, { error: "request.prompt must be a non-empty string" });
     }
+    // With a key the request is the caller's own to shape. With the login it is the account's: only what the mapping names.
+    const video = providerId === HIGGSFIELD_MCP_ID ? loginRequest(request) : (request as unknown as VideoRequest);
+    if (typeof video === "string") {
+      return sendJson(res, 400, { error: video });
+    }
 
     const started = await readyForLocal(providerId, res);
     if (!started) {
@@ -491,7 +531,7 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     let record: JobRecord;
     const id = randomUUID();
     try {
-      record = await submitJob(providerId, apiKey, forProvider(providerId, request as unknown as VideoRequest));
+      record = await submitJob(providerId, apiKey, video);
       storeJob(id, record);
     } catch (err) {
       return sendJson(res, 502, { error: redact(errorMessage(err), apiKey) });

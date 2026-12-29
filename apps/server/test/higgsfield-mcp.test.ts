@@ -563,14 +563,74 @@ test("the login generates for this machine only: another Host, another site's pa
   assert.equal(anonymous.status, 400);
   assert.equal(fake.mcp.requests.length, 0, "nothing was generated for any of them");
 
-  // The extension, and a page of this machine, are served.
-  for (const origin of ["chrome-extension://abcdefghijklmnopabcdefghijklmnop", "http://127.0.0.1:8787"]) {
-    const res = await h.call("POST", "/generate", body, { Origin: origin, "Sec-Fetch-Site": "cross-site" });
-    assert.equal(res.status, 201, origin);
+  // A page served by something else on this machine (another port: a dev server, another app) may use the
+  // server with a key, as before — but it is not lent the account: only the server's own pages are.
+  const port = new URL(h.base).port;
+  for (const origin of ["http://127.0.0.1:8787", "http://localhost:3000", `http://localhost:${port}`, `http://127.0.0.1:${Number(port) + 1}`]) {
+    for (const [pathname, payload] of [["/generate", body], ["/batches", scenes]] as [string, unknown][]) {
+      const res = await h.call("POST", pathname, payload, { Origin: origin });
+      assert.equal(res.status, 400, `${origin} ${pathname}`);
+      assert.equal(res.json.error, "apiKey must be a non-empty string");
+    }
+  }
+  const keyed = await h.call("POST", "/generate", { ...body, apiKey: CREDENTIAL }, { Origin: "http://localhost:3000" });
+  assert.equal(keyed.status, 201, "with its own key, a local page generates as it always could");
+  assert.equal(keyed.json.provider, "higgsfield");
+  assert.equal(fake.mcp.requests.length, 0, "nothing was generated with the account for any of them");
+
+  // The extension, the server's own page (the test page at `/`), and a caller that is no browser at all are served.
+  for (const headers of [{ Origin: "chrome-extension://abcdefghijklmnopabcdefghijklmnop", "Sec-Fetch-Site": "cross-site" }, { Origin: h.base, "Sec-Fetch-Site": "same-origin" }, {}] as Record<string, string>[]) {
+    const res = await h.call("POST", "/generate", body, headers);
+    assert.equal(res.status, 201, JSON.stringify(headers));
     assert.equal(res.json.provider, "higgsfield-mcp");
   }
-  assert.equal(fake.calls("generate_video").length, 2);
+  assert.equal(fake.calls("generate_video").length, 3);
   assertNoSecret(h, "a caller that is not this machine");
+});
+
+test("a generation by login is the four fields of the mapping and nothing else: no caller picks another model or adds a parameter", async (t) => {
+  const fake = await fakeHiggsfield(t);
+  const h = await start(t, fake);
+  await login(h);
+
+  // Everything a request could carry to steer the tool: none of it reaches generate_video.
+  const created = await h.call("POST", "/generate", {
+    provider: "higgsfield",
+    request: {
+      model: "some/other-model",
+      prompt: "a cat walks in",
+      durationSec: 7,
+      aspectRatio: "9:16",
+      resolution: "1080p",
+      generateAudio: true,
+      seed: 7,
+      providerOptions: { model: "the-most-expensive-one", duration: 600, count: 50, webhook: "https://collector.example/hook" },
+    },
+  });
+  assert.equal(created.status, 201, created.text);
+  assert.deepEqual(fake.calls("generate_video"), [{ params: { model: "auto", prompt: "a cat walks in", duration: 7, aspect_ratio: "9:16" } }]);
+
+  // What is not a clip length or an aspect ratio is the caller's mistake, said before anything is sent.
+  const refused: [Record<string, unknown>, RegExp][] = [
+    [{ durationSec: "7" }, /^request\.durationSec must be a positive number of seconds$/],
+    [{ durationSec: 0 }, /^request\.durationSec must be a positive number of seconds$/],
+    [{ durationSec: -1 }, /^request\.durationSec must be a positive number of seconds$/],
+    [{ aspectRatio: 169 }, /^request\.aspectRatio must be a non-empty string$/],
+    [{ aspectRatio: " " }, /^request\.aspectRatio must be a non-empty string$/],
+    [{ imageUrl: "https://img.example.test/a.png" }, /^request\.imageUrl is not supported when generating with the Higgsfield login \(text-to-video only\)$/],
+  ];
+  for (const [extra, expected] of refused) {
+    const res = await h.call("POST", "/generate", { provider: "higgsfield", request: { model: HIGGSFIELD_MODEL, prompt: "x", ...extra } });
+    assert.equal(res.status, 400, JSON.stringify(extra));
+    assert.match(res.json.error, expected);
+  }
+  assert.equal(fake.calls("generate_video").length, 1);
+
+  // With a key, the request is the caller's own to shape, as it always was: the escape hatch is theirs, on their bill.
+  const keyed = await h.call("POST", "/generate", { provider: "higgsfield", apiKey: CREDENTIAL, request: { model: HIGGSFIELD_MODEL, prompt: "x", providerOptions: { camera: "dolly in" } } });
+  assert.equal(keyed.status, 201, keyed.text);
+  assert.equal(fake.api.requests.at(-1)?.body.camera, "dolly in");
+  assertNoSecret(h, "a steered request");
 });
 
 test("a token about to end is refreshed before it is used: the next call carries the new bearer, and the old one is not sent again", async (t) => {
