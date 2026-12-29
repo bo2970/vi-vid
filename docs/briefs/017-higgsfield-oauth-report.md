@@ -1,6 +1,6 @@
 # Brief 017 run report — Higgsfield account login (OAuth 2.1 + PKCE + CIMD)
 
-**Status: built, committed locally on `main` (eight commits, listed under "Commits"), not
+**Status: built, committed locally on `main` (nine commits, listed under "Commits"), not
 pushed. Gates 1–5 are green on the evidence below. Gate 6 ("no live call") was broken once,
 by accident — see "The live call that should not have happened".**
 
@@ -182,7 +182,7 @@ first committed. Each was checked against the code, not taken on its word.
 | # | Finding | Verdict | What was done |
 |---|---|---|---|
 | 1 | A login whose code was still being traded when the user logged out stored its tokens anyway — logged out, yet logged in. Likewise a refresh in flight: its result was discarded, but the rotated refresh token stayed alive at Higgsfield, unrevoked | real | **Red:** "a logout while a login is still being finished wins…" (EXPECTED `409`, SAW `200` and `authenticated: true`) and "a logout while a refresh is under way revokes what the refresh brought…" (EXPECTED the rotated token among the revoked, SAW only the two it replaced). **Fix:** `finish()` notes the logout count before the exchange and, if it moved, revokes what arrived and answers `409`; `logout()` lets a refresh in flight finish, then revokes what is current. **Green.** |
-| 2 | Error text was cut to length before the secrets were cut out of it: a cut through the middle of a token left its first half unrecognized, and so in the message | real | **Red:** "a secret that a cut would split is cut out first…" (O) and "listMcpTools: a token that a cut would split…" (M) — the first six characters of a token came back in a `/mcp/tools` error, a `WWW-Authenticate` challenge, an HTTP error body and a JSON-RPC message. **Fix:** redact, then truncate — five places. **Green.** |
+| 2 | Error text was cut to length before the secrets were cut out of it: a cut through the middle of a token left its first half unrecognized, and so in the message | real | **Red:** "a secret that a cut would split is cut out first…" (O) and "listMcpTools: a token that a cut would split…" (M) — the first six characters of a token came back in a `/mcp/tools` error, a `WWW-Authenticate` challenge, an HTTP error body and a JSON-RPC message. **Fix:** redact, then truncate — in all eight places where text from the other side is quoted (four in `oauth.ts`, four in `mcp.ts`). **Green.** |
 | 3 | `GET /auth/start` changes state, and a GET from another site carries no `Origin`: an image tag on any web page could start logins (ten of them push a real one out of the waiting list) and make the server fetch the metadata | real, low impact; `GET` is frozen by the brief | **Red:** "the account routes refuse a cross-site request that names no origin…" (EXPECTED `403`, SAW `200`). **Fix:** `/auth/start`, `/auth/status`, `/auth/logout` and `/mcp/tools` refuse `Sec-Fetch-Site: cross-site` without an `Origin`. `/oauth/callback` is exempt — the redirect from Higgsfield is exactly that kind of request — and is judged by its state. **Green.** |
 | 4 | The account routes trust any `chrome-extension://` origin and any page on `127.0.0.1` / `localhost`: another extension, or a local page, can start a login, list the tools, log out — or finish a login with a code from its own Higgsfield account | true, and **not fixed**: it is "same origin, CORS allowlist applies", frozen by the brief, and the same callers can already use `/generate` with a pasted key | Written into the README and `docs/decisions.md` as an accepted limit. Narrowing it needs a fixed extension id (`key` in `manifest.json`, not a file of this brief) or a secret shared with the popup. "Follow-ups" 6. |
 
@@ -395,3 +395,4 @@ Local, on `main`, authored `Bo Lin <bo@nissology.ai>`, not pushed:
 6. `server: account login - a logout wins, secrets are cut out before text is cut short, cross-site GETs are refused`
 7. `docs: account login - who may call it on this machine`
 8. `docs: brief 017 report - security review findings`
+9. `docs: brief 017 report - a count corrected`
