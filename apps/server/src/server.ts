@@ -17,8 +17,12 @@ import type { ComfyOptions, HiggsfieldOptions, Job, VideoProvider, VideoRequest 
 import { LAZY_CHARS_PER_SCENE_RANGE, lazySplit } from "./lazy-split.ts";
 import { isLoopbackUrl, llmFetch as defaultLlmFetch, splitScenes } from "./llm.ts";
 import type { LlmConfig, LlmUnloader, LocalLlmHint, MatureMode, ScenePlan } from "./llm.ts";
+import { McpError, listMcpTools } from "./mcp.ts";
+import type { McpOptions } from "./mcp.ts";
 import { MODEL_FAMILIES, ModelLoaderError } from "./model-loader.ts";
 import type { ModelLoader } from "./model-loader.ts";
+import { OAuthError, createOAuthClient, isLoopbackAddress } from "./oauth.ts";
+import type { OAuthOptions } from "./oauth.ts";
 import { FfmpegMissingError, stitchClips } from "./stitch.ts";
 import type { FfmpegRunner } from "./stitch.ts";
 import { TEST_PAGE } from "./testpage.ts";
@@ -68,6 +72,14 @@ export interface ServerOptions {
   models?: ModelLoader;
   /** Runs ffmpeg for stitching. Default: `ffmpeg` from PATH. */
   ffmpeg?: FfmpegRunner;
+  /**
+   * The Higgsfield account login (`/auth/*`, `/oauth/callback`): OAuth 2.1 + PKCE as a public
+   * client. Default: Higgsfield's own authorization server, found through its metadata when a
+   * login starts — nothing is called before that. The tokens stay in this server's memory.
+   */
+  oauth?: OAuthOptions;
+  /** The MCP endpoint a logged-in account is shown the tools of (`GET /mcp/tools`). Default: Higgsfield's. */
+  mcp?: McpOptions;
 }
 
 /** What the server remembers about one generation. Memory only: the key is needed to poll. */
@@ -152,6 +164,21 @@ const CORS_HEADERS: Record<string, string> = {
 /** Local jobs asked about before a keyless `/split` decides whether local generation is still running. */
 const MAX_LOCAL_REFRESH = 40;
 
+/**
+ * The Higgsfield account: these answer this machine only — a caller on the loopback interface
+ * that also names the server by a loopback host. The login belongs to whoever sits at this
+ * machine (the redirect comes back to `127.0.0.1`); a server opened to a LAN does not lend it out.
+ */
+const ACCOUNT_GET_PATHS: readonly string[] = ["/auth/start", "/auth/status", "/oauth/callback", "/mcp/tools"];
+const ACCOUNT_POST_PATHS: readonly string[] = ["/auth/logout"];
+/** The page the browser lands on after the login: nothing may be loaded by it, kept of it, or told by it to another site. */
+const CALLBACK_HEADERS: Record<string, string> = {
+  "Cache-Control": "no-store",
+  "Referrer-Policy": "no-referrer",
+  "Content-Security-Policy": "default-src 'none'",
+  "X-Content-Type-Options": "nosniff",
+};
+
 const JOB_PATH = /^\/jobs\/([^/]+)(\/video)?$/;
 const BATCH_PATH = /^\/batches\/([^/]+)(?:\/(stitch|video))?$/;
 const SCENE_PATH = /^\/batches\/([^/]+)\/scenes\/([^/]+)$/;
@@ -165,6 +192,10 @@ const SCENE_PATH = /^\/batches\/([^/]+)\/scenes\/([^/]+)$/;
  * sent back. A local provider (`comfy`) has no key: its record holds `""`. An LLM on this
  * machine (a loopback base URL) needs none either — the fully local path has no key at all.
  * `/split-lazy` makes a scene plan with no LLM whatsoever.
+ *
+ * A Higgsfield account login (`/auth/*`) is the one thing held for longer than a job: its
+ * OAuth tokens, in memory only, under the same rules — never logged, never persisted, never
+ * sent back. They are gone when the process ends.
  */
 export function createServer(opts: ServerOptions = {}): http.Server {
   const providers = opts.providers ?? defaultProviders(opts.comfy, opts.higgsfield);
@@ -175,6 +206,7 @@ export function createServer(opts: ServerOptions = {}): http.Server {
   const maxBatches = Math.max(1, opts.maxBatches ?? 20);
   const log = opts.log ?? ((line: string) => console.log(line));
   const llmFetch = opts.llmFetch ?? defaultLlmFetch;
+  const oauth = createOAuthClient(opts.oauth);
   /** Insertion-ordered, so the first entry is the oldest job. */
   const jobs = new Map<string, JobRecord>();
   /** Insertion-ordered as well. */
@@ -814,6 +846,67 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     sendJson(res, 200, { ok: true, cancelled, download: loader?.snapshot() ?? null });
   }
 
+  /** What an account route says went wrong: an `OAuthError` or `McpError` is written to be shown; anything else is not trusted to be. */
+  function accountFailure(err: unknown, fallback: string): { status: number; error: string } {
+    if (err instanceof OAuthError || err instanceof McpError) {
+      return { status: err.status, error: oauth.redact(err.message) };
+    }
+    return { status: 502, error: fallback };
+  }
+
+  /** `GET /auth/start`: a new Higgsfield login — the URL to open in a tab, and the single-use state it will come back with. */
+  async function authStart(res: http.ServerResponse): Promise<void> {
+    try {
+      const { url, state } = await oauth.start();
+      sendJson(res, 200, { url, state });
+    } catch (err) {
+      const { status, error } = accountFailure(err, "the login could not be started");
+      sendJson(res, status, { error });
+    }
+  }
+
+  /**
+   * `GET /oauth/callback`: where Higgsfield sends the browser back to. The state is checked and
+   * spent, the code is traded for tokens, and the tab is told how it went — never with a token,
+   * and the query (code and state) is in no log line: only the path is logged.
+   */
+  async function oauthCallback(res: http.ServerResponse, query: string): Promise<void> {
+    try {
+      await oauth.finish(new URLSearchParams(query));
+    } catch (err) {
+      const { status, error } = accountFailure(err, "the login could not be completed");
+      return sendPage(res, status, "登入失敗", [error, "請回到 ViVid 的設定，再按一次「用 Higgsfield 登入」。"]);
+    }
+    sendPage(res, 200, "登入成功，可關閉此分頁", ["ViVid 已連結你的 Higgsfield 帳號。登入資料只放在這台機器上 ViVid server 的記憶體裡：server 重新啟動後需要重新登入。"]);
+  }
+
+  /** `GET /auth/status`: `{ authenticated, expiresAt? }` — whether a login is held, and until when its current token lasts. */
+  async function authStatus(res: http.ServerResponse): Promise<void> {
+    sendJson(res, 200, await oauth.status());
+  }
+
+  /** `POST /auth/logout`: revoke the tokens at Higgsfield and forget them here — forgotten even when the revoking fails. */
+  async function authLogout(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    req.resume(); // no body is read
+    const { revoked } = await oauth.logout();
+    sendJson(res, 200, { ok: true, revoked });
+  }
+
+  /**
+   * `GET /mcp/tools`: what Higgsfield's MCP server offers the logged-in account — the result of
+   * `initialize` and every tool of `tools/list`, as sent. Nothing is called: no generation, no spend.
+   */
+  async function mcpTools(res: http.ServerResponse): Promise<void> {
+    try {
+      const token = await oauth.accessToken();
+      const { initialize, tools } = await listMcpTools(token, opts.mcp);
+      sendJson(res, 200, { initialize, tools });
+    } catch (err) {
+      const { status, error } = accountFailure(err, "the MCP tool list could not be read");
+      sendJson(res, status, { error });
+    }
+  }
+
   async function route(
     req: http.IncomingMessage,
     res: http.ServerResponse,
@@ -829,11 +922,11 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     const batchMatch = BATCH_PATH.exec(path);
     const sceneMatch = SCENE_PATH.exec(path);
     const allowed =
-      path === "/generate" || path === "/split" || path === "/split-lazy" || path === "/batches"
+      path === "/generate" || path === "/split" || path === "/split-lazy" || path === "/batches" || ACCOUNT_POST_PATHS.includes(path)
         ? ["POST"]
         : path === "/models/download"
           ? ["POST", "DELETE"]
-          : path === "/" || path === "/health" || path === "/models" || jobMatch
+          : path === "/" || path === "/health" || path === "/models" || jobMatch || ACCOUNT_GET_PATHS.includes(path)
             ? ["GET"]
             : batchMatch
               ? [batchMatch[2] === "stitch" ? "POST" : "GET"]
@@ -846,6 +939,27 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     if (!allowed.includes(method)) {
       res.setHeader("Allow", `${allowed.join(",")},OPTIONS`);
       return sendJson(res, 405, { error: "method not allowed" });
+    }
+    if (ACCOUNT_GET_PATHS.includes(path) || ACCOUNT_POST_PATHS.includes(path)) {
+      if (!isLoopbackAddress(req.socket.remoteAddress) || !isLoopbackUrl(`http://${req.headers.host ?? ""}`)) {
+        req.resume();
+        return sendJson(res, 403, {
+          error: "the Higgsfield account login is only served on this machine: open the server as http://127.0.0.1:<port>, from the machine it runs on",
+        });
+      }
+      if (path === "/auth/start") {
+        return authStart(res);
+      }
+      if (path === "/oauth/callback") {
+        return oauthCallback(res, query);
+      }
+      if (path === "/auth/status") {
+        return authStatus(res);
+      }
+      if (path === "/auth/logout") {
+        return authLogout(req, res);
+      }
+      return mcpTools(res);
     }
     const download = new URLSearchParams(query).get("download") === "1";
     if (path === "/") {
@@ -1062,6 +1176,17 @@ function send(
 
 function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
   send(res, status, "application/json; charset=utf-8", JSON.stringify(body));
+}
+
+/** The small page a login ends on: a heading and a few lines, every one of them escaped. */
+function sendPage(res: http.ServerResponse, status: number, heading: string, lines: string[]): void {
+  const body = lines.map((line) => `<p>${escapeHtml(line)}</p>`).join("\n");
+  const page = `<!doctype html>\n<html lang="zh-Hant">\n<head>\n<meta charset="utf-8">\n<title>ViVid</title>\n</head>\n<body>\n<h1>${escapeHtml(heading)}</h1>\n${body}\n</body>\n</html>\n`;
+  send(res, status, "text/html; charset=utf-8", page, CALLBACK_HEADERS);
+}
+
+function escapeHtml(text: string): string {
+  return text.replace(/[&<>"']/g, (char) => `&#${char.charCodeAt(0)};`);
 }
 
 /** Belt and braces: a key must not reach a response even if an error message quotes it. */
