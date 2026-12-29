@@ -25,4 +25,11 @@ export {
   parseHiggsfieldCredential,
 } from "./higgsfield.ts";
 export type { HiggsfieldOptions } from "./higgsfield.ts";
+export {
+  HIGGSFIELD_MCP_DEFAULTS,
+  HIGGSFIELD_MCP_MODEL,
+  HIGGSFIELD_MCP_PROTOCOL_VERSION,
+  HiggsfieldMcpProvider,
+} from "./higgsfield-mcp.ts";
+export type { HiggsfieldMcpOptions } from "./higgsfield-mcp.ts";
 export { waitForVideo } from "./job.ts";
