@@ -1,9 +1,9 @@
 # Brief 015 run report — Higgsfield API provider (BYOK, Wan 3.0 text-to-video)
 
-**Status: built, committed locally on `main` (six commits, listed under "Commits"), not
+**Status: built, committed locally on `main` (eight commits, listed under "Commits"), not
 pushed. Gates 1–5 are green on the evidence below. Nothing is red.**
 
-Tests **310/310** (281 before, +29 new, 0 skipped). Three existing assertions were extended —
+Tests **311/311** (281 before, +30 new, 0 skipped). Three existing assertions were extended —
 all in `apps/extension/test/api.test.js`, all listed under "Existing tests touched". No other
 existing test file changed. Zero new dependencies; no `package.json` changed.
 
@@ -12,8 +12,8 @@ no spend, no download. The adapter is written from the brief's frozen decisions 
 against a stand-in on loopback. And the public docs do not list the endpoint the brief
 freezes — see "Contradictions" 1 before the first paid clip.
 
-As the brief asked: no independent reviewer round, no mutation testing. One defect was fixed
-after the first four commits, red → green — see "Fixed after the first commits".
+As the brief asked: no independent reviewer round, no mutation testing. Two defects were fixed
+after the first four commits, each red → green — see "Fixed after the first commits".
 
 ## What changed
 
@@ -37,7 +37,8 @@ after the first four commits, red → green — see "Fixed after the first commi
     or an unknown status throws.
   - `fetch()`: plain GET of `videoUrl`, no headers at all. The URL must be `https:` (or on the
     API's own host): a `completed` status with any other URL is a `failed` job, and `fetch()`
-    refuses such a URL outright.
+    refuses such a URL outright. A redirect is followed only to a URL that passes the same
+    rule, at most three times.
   - Idempotency: one UUID per `submit()`, made before the POST. A POST that got **no HTTP
     answer** is repeated with the same key and body (`submitRetries`, default 2 → three
     attempts, `retryDelayMs` 500). Any HTTP answer ends the attempts. When all fail, the error
@@ -80,13 +81,13 @@ after the first four commits, red → green — see "Fixed after the first commi
 
 | # | Gate | EXPECTED | SAW |
 |---|---|---|---|
-| 1 | `node --test packages/providers apps/server apps/extension` | green, ≥ 281, no `package.json` change | `tests 310, pass 310, fail 0, skipped 0`; `git diff --stat -- package.json` empty |
+| 1 | `node --test packages/providers apps/server apps/extension` | green, ≥ 281, no `package.json` change | `tests 311, pass 311, fail 0, skipped 0`; `git diff --stat -- package.json` empty |
 | 2 | hermetic proofs | each item below has a test | all present and green — table below |
 | 3 | popup | option present; credential field shown; local notes hidden; default `pika`; no key on the local path | three popup tests on the stub DOM + one markup test, green |
 | 4 | docs | README + decisions + this report | written |
 | 5 | no live spend | none | none: the only hosts contacted by tests are `127.0.0.1` ports the tests opened |
 
-Gate 2, item by item (`P` = `packages/providers/test/higgsfield.test.ts`, 15 tests;
+Gate 2, item by item (`P` = `packages/providers/test/higgsfield.test.ts`, 16 tests;
 `S` = `apps/server/test/higgsfield.test.ts`, 6 tests; `E` = `apps/extension/test/api.test.js`, +8):
 
 | Required proof | Where |
@@ -119,8 +120,26 @@ same shape — but the guard is small.
 - Fix: `isDownloadable()` — `https:` anywhere, or the API's own host; checked in `poll()`
   (→ `failed` job) and again in `fetch()` (→ throws, nothing requested).
 - After: that file 15/15, the gate 310/310.
-- Not done: redirects are still followed as `fetch` follows them (an https CDN that redirects
-  to plain http would be followed), and the same gap in the fal and pika adapters is untouched.
+
+The hook then flagged the fix itself, twice:
+
+1. **A redirect got around the check** — an allowed URL answering `302` to a disallowed one
+   was followed. Test first: P "a redirect of the clip download is followed only to…".
+   EXPECTED a rejection and no request at the other host; SAW, on the commit above,
+   `AssertionError: expected a rejection`. Fix: the download uses `redirect: "manual"` and
+   takes each hop itself, re-checking the target, three hops at most. After: 16/16, 311/311.
+2. **`https:` to a private address, and DNS rebinding, are not ruled out — NOT fixed; an
+   owner decision.** The check reads the URL, not the address the connection ends up at.
+   Closing that properly means checking the connected address (a custom dispatcher — that is
+   a dependency, which needs the owner's agreement) or allow-listing Higgsfield's CDN hosts
+   (unknown until a live call). What stands in the way meanwhile: the URL comes from the
+   authenticated API on a pinned host, and any other host must be `https:`, so the target has
+   to present a certificate valid for the name in the URL — which a metadata endpoint or a
+   LAN device does not. Recommendation: allow-list the CDN host once the first live clip
+   shows what it is.
+
+The same download gap in the fal and pika adapters is untouched (they fetch whatever URL
+their API names, following redirects).
 
 ## Existing tests touched
 
@@ -171,7 +190,8 @@ key is required at exactly two call sites". The pin on the default provider (`pi
   submit fails with "status_url that is not on the API's host" — loudly, and after Higgsfield
   accepted the request.
 - That the clip URL downloads without credentials, and that it is `https:`. If the CDN hands
-  out plain http, every clip ends `failed` with "video URL is not one that may be downloaded".
+  out plain http, every clip ends `failed` with "video URL is not one that may be downloaded";
+  if it redirects to plain http or more than three times, the download is a `502`.
 - The exact text of the 422 idempotency conflict: it is recognised by the word "idempotency"
   in the body. Otherwise it still throws, as a plain `HTTP 422`.
 - Stitching real Wan 3.0 clips with ffmpeg; clips of mixed resolutions in one batch.
@@ -188,8 +208,8 @@ key is required at exactly two call sites". The pin on the default provider (`pi
   the server's existing `abandonJob`.
 - **Same-key retry across "重生"** needs the server to remember the key of a failed submit.
 - **`429` + `Retry-After`** is surfaced as an error, not waited on.
-- **Clip downloads follow redirects unchecked**, and the fal and pika adapters download
-  whatever URL their API names (see "Fixed after the first commits").
+- **Clip download hardening**: the open decision above (private addresses / DNS), and the fal
+  and pika adapters, which have no check at all.
 - The server's test page (`GET /`, `testpage.ts`) does not list `higgsfield`.
 - No environment fallback for the credential, so `.env.example` has no entry.
 - For pika and fal the popup still says the text "does not leave this machine" when the LLM
@@ -223,11 +243,11 @@ Not touched: `packages/providers/src/types.ts`, `package.json`, `.env.example`, 
 
 ## Commands run
 
-- `node --test packages/providers apps/server apps/extension` — the gate, after each step; last run 310/310.
+- `node --test packages/providers apps/server apps/extension` — the gate, after each step; last run 311/311.
 - `node --test packages/providers/test/higgsfield.test.ts`, `node --test apps/server/test/higgsfield.test.ts`, `node --test apps/extension` — the new files on their own.
 - Read-only: `git log`, `git status`, `git diff`, `grep`, `sed -n`, `ls`, `wc`, `node --version`, `git config user.name` / `user.email`.
 - In-place edits with `python3` (exact-string replacements, each asserting one match).
-- `git add` / `git commit` (local), six times.
+- `git add` / `git commit` (local), eight times.
 - One docs-only web fetch of `docs.higgsfield.ai` through a fetch agent: nine page fetches, no API endpoint, nothing about this project in the request.
 - Not run: `git push`, any install, any call to `api.higgsfield.ai`, `tsc`, ffmpeg on real clips.
 
@@ -241,6 +261,8 @@ Not touched: `packages/providers/src/types.ts`, `package.json`, `.env.example`, 
 4. `docs: brief 015 run report, README Higgsfield section, decisions`
 5. `providers: higgsfield downloads a clip over https only`
 6. `docs: brief 015 report - clip URL guard`
+7. `providers: higgsfield follows a clip redirect only to an allowed URL`
+8. `docs: brief 015 report - redirect guard, open decision on address checks`
 
 ## First live run — what to check, in order
 

@@ -303,7 +303,7 @@ generation and sends it as `Idempotency-Key` (kept in `job.raw` with `status_url
 `cancel_url`); `poll()` is one GET of `status_url`; `queued` → `queued`, `in_progress` →
 `running`, `completed` → `succeeded`, `failed` / `nsfw` / `canceled` → `failed` with a reason.
 The finished clip is downloaded over `https:` only (a `completed` status naming anything else
-is a `failed` job).
+is a `failed` job), and a redirect is followed only to another such URL, three times at most.
 `createServer({ higgsfield: {} })` turns the provider on; `main.ts` always does. The server's
 test page (`GET /`) does not list it.
 
