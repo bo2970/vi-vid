@@ -8,7 +8,9 @@ import {
   COMFY_MODEL,
   ComfyProvider,
   FalProvider,
+  HIGGSFIELD_MCP_MODEL,
   HIGGSFIELD_MODEL,
+  HiggsfieldMcpProvider,
   HiggsfieldProvider,
   PikaProvider,
   parseHiggsfieldCredential,
@@ -21,7 +23,7 @@ import { McpError, listMcpTools } from "./mcp.ts";
 import type { McpOptions } from "./mcp.ts";
 import { MODEL_FAMILIES, ModelLoaderError } from "./model-loader.ts";
 import type { ModelLoader } from "./model-loader.ts";
-import { OAuthError, createOAuthClient, isLoopbackAddress } from "./oauth.ts";
+import { HIGGSFIELD_MCP_URL, OAuthError, createOAuthClient, isLoopbackAddress } from "./oauth.ts";
 import type { OAuthOptions } from "./oauth.ts";
 import { FfmpegMissingError, stitchClips } from "./stitch.ts";
 import type { FfmpegRunner } from "./stitch.ts";
@@ -43,6 +45,9 @@ export interface ServerOptions {
    * these options — `{}` for the real API. The credential is not one of them: it comes with
    * each request, as `apiKey` (`KEY_ID:KEY_SECRET`). Default: off (`main.ts` always sets it).
    * Unused when `providers` is given.
+   *
+   * With it on, a `higgsfield` request that carries no `apiKey` is generated with the Higgsfield
+   * account logged in on this server instead (`oauth`), through Higgsfield's MCP server (`mcp`).
    */
   higgsfield?: Omit<HiggsfieldOptions, "apiKey">;
   /**
@@ -78,11 +83,18 @@ export interface ServerOptions {
    * login starts — nothing is called before that. The tokens stay in this server's memory.
    */
   oauth?: OAuthOptions;
-  /** The MCP endpoint a logged-in account is shown the tools of (`GET /mcp/tools`). Default: Higgsfield's. */
+  /**
+   * The MCP endpoint of the logged-in account: shown the tools of (`GET /mcp/tools`), and
+   * generated through when a `higgsfield` request has no `apiKey`. Default: Higgsfield's.
+   */
   mcp?: McpOptions;
 }
 
-/** What the server remembers about one generation. Memory only: the key is needed to poll. */
+/**
+ * What the server remembers about one generation. Memory only: the key is needed to poll.
+ * A job generated with the account login has no key (`""`) and the provider `higgsfield-mcp`;
+ * the login's token is never part of a record — it is asked for when it is needed.
+ */
 interface JobRecord {
   job: Job;
   apiKey: string;
@@ -141,13 +153,33 @@ const DEFAULT_CREDENTIAL_CHECKS: Record<string, (apiKey: string) => unknown> = {
 
 const DEFAULT_LOCAL_PROVIDERS: readonly string[] = ["comfy"];
 
+/** The provider a request names to generate with Higgsfield — by API key, or by the account login when it has none. */
+const HIGGSFIELD_ID = "higgsfield";
+/**
+ * The provider of a generation made with the account login. Not one a request can name, and
+ * not listed by `/health`: a `higgsfield` request without an `apiKey` is given it while a login is held.
+ */
+const HIGGSFIELD_MCP_ID = "higgsfield-mcp";
+/** What a generation by login says once the login is gone (logged out, expired, the server restarted). */
+export const NEED_LOGIN_OR_KEY = "請先登入 Higgsfield，或輸入 API key（keyId:secret）";
+
 /** The model a batch uses when the request names none: the first suggestion of the test page. */
 const DEFAULT_MODELS: Record<string, string> = {
   fal: "fal-ai/kling-video/v3/pro/text-to-video",
   pika: "pika/pika-h3-flex/text-to-video",
   comfy: COMFY_MODEL,
   higgsfield: HIGGSFIELD_MODEL,
+  "higgsfield-mcp": HIGGSFIELD_MCP_MODEL,
 };
+
+/**
+ * `request` as the provider it goes to takes it. A generation with the account login names no
+ * model of the caller's: whatever the request said (the popup names the API's Wan 3.0, which
+ * the MCP tool does not know), Higgsfield chooses — `auto`.
+ */
+function forProvider(providerId: string, request: VideoRequest): VideoRequest {
+  return providerId === HIGGSFIELD_MCP_ID ? { ...request, model: HIGGSFIELD_MCP_MODEL } : request;
+}
 
 const MAX_BODY_BYTES = 1024 * 1024;
 const MAX_SPLIT_TEXT_CHARS = 100_000;
@@ -195,7 +227,8 @@ const SCENE_PATH = /^\/batches\/([^/]+)\/scenes\/([^/]+)$/;
  *
  * A Higgsfield account login (`/auth/*`) is the one thing held for longer than a job: its
  * OAuth tokens, in memory only, under the same rules — never logged, never persisted, never
- * sent back. They are gone when the process ends.
+ * sent back. They are gone when the process ends. While a login is held, a `higgsfield`
+ * request without an `apiKey` is generated with it — for a caller on this machine only.
  */
 export function createServer(opts: ServerOptions = {}): http.Server {
   const providers = opts.providers ?? defaultProviders(opts.comfy, opts.higgsfield);
@@ -207,6 +240,28 @@ export function createServer(opts: ServerOptions = {}): http.Server {
   const log = opts.log ?? ((line: string) => console.log(line));
   const llmFetch = opts.llmFetch ?? defaultLlmFetch;
   const oauth = createOAuthClient(opts.oauth);
+  /**
+   * Generation with the account login, through Higgsfield's MCP server: one adapter for the
+   * whole server (its MCP session is reused), there whenever the built-in `higgsfield` adapter
+   * is. It asks for the token before every call — refreshed when it is about to end — and
+   * holds none itself.
+   */
+  const account =
+    !opts.providers && opts.higgsfield
+      ? new HiggsfieldMcpProvider({
+          url: opts.mcp?.url ?? HIGGSFIELD_MCP_URL,
+          fetch: opts.mcp?.fetch,
+          timeoutMs: opts.mcp?.timeoutMs,
+          accessToken: async () => {
+            try {
+              return await oauth.accessToken();
+            } catch (err) {
+              // No login any more: said the way the popup says it. Anything else (the refresh could not be asked for) passes.
+              throw err instanceof OAuthError && err.status === 401 ? new Error(NEED_LOGIN_OR_KEY) : err;
+            }
+          },
+        })
+      : undefined;
   /** Insertion-ordered, so the first entry is the oldest job. */
   const jobs = new Map<string, JobRecord>();
   /** Insertion-ordered as well. */
@@ -296,9 +351,29 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     }
   }
 
+  /** The adapter of a record: one of `providers`, built with the record's key — or the account's, which has none. */
+  function adapterOf(providerId: string, apiKey: string): VideoProvider {
+    return account && providerId === HIGGSFIELD_MCP_ID ? account : providers[providerId](apiKey);
+  }
+
+  /**
+   * Whether `req` may generate with the account login: only a caller on this machine that names
+   * the server by a loopback host — the same rule as the account routes — and only while a login
+   * is held. A server opened to a LAN does not lend the account out: there, a key is needed.
+   */
+  async function loginServes(req: http.IncomingMessage): Promise<boolean> {
+    if (!account || !isLoopbackAddress(req.socket.remoteAddress) || !isLoopbackUrl(`http://${req.headers.host ?? ""}`)) {
+      return false;
+    }
+    if (req.headers["sec-fetch-site"] === "cross-site" && req.headers.origin === undefined) {
+      return false;
+    }
+    return (await oauth.status()).authenticated;
+  }
+
   /** Hand `request` to the provider. Throws on a transport error; a rejected job is a result. */
   async function submitJob(providerId: string, apiKey: string, request: VideoRequest): Promise<JobRecord> {
-    const job = await providers[providerId](apiKey).submit(request);
+    const job = await adapterOf(providerId, apiKey).submit(request);
     return { job, apiKey, providerId };
   }
 
@@ -326,7 +401,7 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     // Dropping it below only works for a job the provider has not started; one it has runs on.
     keepWatching(record);
     try {
-      const provider = providers[record.providerId](record.apiKey) as VideoProvider & {
+      const provider = adapterOf(record.providerId, record.apiKey) as VideoProvider & {
         cancel?: (job: Job) => unknown;
       };
       if (typeof provider.cancel === "function") {
@@ -343,7 +418,7 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     // exception is a job the provider rejected at submit without an id: there is nothing to ask.
     const pollable = !(record.job.status === "failed" && record.job.jobId === "");
     if (pollable) {
-      record.job = await providers[record.providerId](record.apiKey).poll(record.job);
+      record.job = await adapterOf(record.providerId, record.apiKey).poll(record.job);
     }
   }
 
@@ -351,11 +426,16 @@ export function createServer(opts: ServerOptions = {}): http.Server {
    * The `provider` and `apiKey` of a request body, or `undefined` after answering 400.
    * A local provider needs no key, and one that came along is dropped here. A key with a shape
    * of its own (Higgsfield's `KEY_ID:KEY_SECRET`) is refused here when it does not have it.
+   *
+   * Higgsfield without a key: generated with the account login when this server holds one
+   * (`loginServes`) — the answer then names `higgsfield-mcp`, with no key. A key that is sent
+   * always wins: it is the caller saying which of the two to use.
    */
-  function readCredentials(
+  async function readCredentials(
     input: Record<string, unknown>,
+    req: http.IncomingMessage,
     res: http.ServerResponse,
-  ): { providerId: string; apiKey: string } | undefined {
+  ): Promise<{ providerId: string; apiKey: string } | undefined> {
     const providerId = input.provider;
     if (typeof providerId !== "string" || !Object.hasOwn(providers, providerId)) {
       sendJson(res, 400, { error: `unknown provider (expected one of: ${Object.keys(providers).join(", ")})` });
@@ -366,6 +446,9 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     }
     const apiKey = typeof input.apiKey === "string" ? input.apiKey.trim() : "";
     if (apiKey === "") {
+      if (providerId === HIGGSFIELD_ID && (await loginServes(req))) {
+        return { providerId: HIGGSFIELD_MCP_ID, apiKey: "" };
+      }
       sendJson(res, 400, { error: "apiKey must be a non-empty string" });
       return undefined;
     }
@@ -385,7 +468,7 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     if (!input) {
       return;
     }
-    const credentials = readCredentials(input, res);
+    const credentials = await readCredentials(input, req, res);
     if (!credentials) {
       return;
     }
@@ -408,7 +491,7 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     let record: JobRecord;
     const id = randomUUID();
     try {
-      record = await submitJob(providerId, apiKey, request as unknown as VideoRequest);
+      record = await submitJob(providerId, apiKey, forProvider(providerId, request as unknown as VideoRequest));
       storeJob(id, record);
     } catch (err) {
       return sendJson(res, 502, { error: redact(errorMessage(err), apiKey) });
@@ -444,7 +527,7 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     }
     let bytes: Uint8Array;
     try {
-      bytes = await providers[record.providerId](record.apiKey).fetch(record.job);
+      bytes = await adapterOf(record.providerId, record.apiKey).fetch(record.job);
     } catch (err) {
       return sendJson(res, 502, { error: redact(errorMessage(err), record.apiKey) });
     }
@@ -543,7 +626,7 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     if (!input) {
       return;
     }
-    const credentials = readCredentials(input, res);
+    const credentials = await readCredentials(input, req, res);
     if (!credentials) {
       return;
     }
@@ -563,7 +646,7 @@ export function createServer(opts: ServerOptions = {}): http.Server {
       if (!scene || !isNonEmptyString(scene.prompt)) {
         return sendJson(res, 400, { error: `scenes[${i}].prompt must be a non-empty string` });
       }
-      const request: VideoRequest = { model: model.trim(), prompt: scene.prompt };
+      const request: VideoRequest = forProvider(providerId, { model: model.trim(), prompt: scene.prompt });
       if (scene.durationSec !== undefined) {
         if (typeof scene.durationSec !== "number" || !Number.isFinite(scene.durationSec) || scene.durationSec <= 0) {
           return sendJson(res, 400, { error: `scenes[${i}].durationSec must be a positive number of seconds` });
@@ -625,7 +708,7 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     if (!batch) {
       return sendJson(res, 404, { error: "unknown batch" });
     }
-    const reportsCost = providers[batch.providerId](batch.apiKey).capabilities.reportsCost;
+    const reportsCost = adapterOf(batch.providerId, batch.apiKey).capabilities.reportsCost;
     const due = batch.scenes.filter((scene) => {
       const { job } = scene.record;
       if (!isTerminal(job.status)) {
@@ -676,7 +759,7 @@ export function createServer(opts: ServerOptions = {}): http.Server {
 
     const clips: Uint8Array[] = [];
     try {
-      const provider = providers[batch.providerId](batch.apiKey);
+      const provider = adapterOf(batch.providerId, batch.apiKey);
       for (const scene of finished) {
         clips.push(await provider.fetch(scene.record.job));
       }

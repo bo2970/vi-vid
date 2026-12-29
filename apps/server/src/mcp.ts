@@ -2,8 +2,9 @@ import { HIGGSFIELD_MCP_URL } from "./oauth.ts";
 
 /**
  * The least of an MCP client that shows what a server offers: `initialize`, then `tools/list`,
- * over streamable HTTP with a bearer token. Nothing is called — no `tools/call` — so nothing
- * is generated and nothing is spent. (Video generation through MCP is brief 018.)
+ * over streamable HTTP with a bearer token. Nothing is called here — no `tools/call` — so
+ * nothing is generated and nothing is spent. (Generation through MCP is the `higgsfield-mcp`
+ * adapter's, `packages/providers/src/higgsfield-mcp.ts`: brief 019.)
  */
 
 /** The protocol revision this client asks for; the server answers with the one it will speak. */
