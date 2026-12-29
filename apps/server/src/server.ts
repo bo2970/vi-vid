@@ -8,6 +8,7 @@ import {
   COMFY_MODEL,
   ComfyProvider,
   FalProvider,
+  HIGGSFIELD_MCP_MAX_IMAGE_BYTES,
   HIGGSFIELD_MCP_MODEL,
   HIGGSFIELD_MODEL,
   HiggsfieldMcpProvider,
@@ -15,7 +16,7 @@ import {
   PikaProvider,
   parseHiggsfieldCredential,
 } from "../../../packages/providers/src/index.ts";
-import type { ComfyOptions, HiggsfieldOptions, Job, VideoProvider, VideoRequest } from "../../../packages/providers/src/index.ts";
+import type { ComfyOptions, HiggsfieldMcpModel, HiggsfieldOptions, Job, VideoProvider, VideoRequest } from "../../../packages/providers/src/index.ts";
 import { LAZY_CHARS_PER_SCENE_RANGE, lazySplit } from "./lazy-split.ts";
 import { isLoopbackUrl, llmFetch as defaultLlmFetch, splitScenes } from "./llm.ts";
 import type { LlmConfig, LlmUnloader, LocalLlmHint, MatureMode, ScenePlan } from "./llm.ts";
@@ -88,6 +89,12 @@ export interface ServerOptions {
    * generated through when a `higgsfield` request has no `apiKey`. Default: Higgsfield's.
    */
   mcp?: McpOptions;
+  /**
+   * How long the list of video models read from the account (`models_explore`) is trusted before
+   * it is read again. A model a generation by login names is checked against that list.
+   * Default: 5 minutes; `0` reads it every time.
+   */
+  modelListTtlMs?: number;
 }
 
 /**
@@ -119,6 +126,8 @@ interface BatchRecord {
   stitched?: Uint8Array;
   /** Bumped whenever a scene is replaced or removed; a stitch that raced with that is discarded. */
   revision: number;
+  /** A batch by login: which login it was made with (`accountEpoch`). The reference image of its scenes is that login's. */
+  accountEpoch?: number;
 }
 
 /**
@@ -173,24 +182,48 @@ const DEFAULT_MODELS: Record<string, string> = {
 };
 
 /**
- * `request` as the provider it goes to takes it. A generation with the account login names no
- * model of the caller's: whatever the request said (the popup names the API's Wan 3.0, which
- * the MCP tool does not know), Higgsfield chooses — `auto`.
+ * What a generation by login is told besides the clip itself — the `account` of a request body,
+ * after the server has checked it (`accountChoice`): never the caller's words passed along.
  */
-function forProvider(providerId: string, request: VideoRequest): VideoRequest {
-  return providerId === HIGGSFIELD_MCP_ID ? { ...request, model: HIGGSFIELD_MCP_MODEL } : request;
+interface AccountChoice {
+  /** The model `generate_video` is given: `auto`, or an id of the account's own video list. */
+  model: string;
+  /** `params.medias` for the character reference image, when the request asked for it: its media id, never a URL. */
+  medias?: { value: string; role: "image" }[];
+}
+
+/** The character reference image of the login that is held: what Higgsfield calls it. The bytes are not kept. */
+interface CharacterImage {
+  mediaId: string;
+  type: string;
+  bytes: number;
+}
+
+/**
+ * `request` as the provider it goes to takes it. A generation with the account login names no
+ * model through `model`: whatever the request said there (the popup names the API's Wan 3.0,
+ * which the MCP tool does not know), the model is the checked `choice` — `auto` without one.
+ * The reference image goes along as `providerOptions.medias`: made here, by the server, from
+ * the media id it holds.
+ */
+function forProvider(providerId: string, request: VideoRequest, choice?: AccountChoice): VideoRequest {
+  if (providerId !== HIGGSFIELD_MCP_ID) {
+    return request;
+  }
+  return { ...request, model: choice?.model ?? HIGGSFIELD_MCP_MODEL, ...(choice?.medias ? { providerOptions: { medias: choice.medias } } : {}) };
 }
 
 /**
  * The `request` of a `/generate` that goes out with the account login, built field by field:
- * the model is `auto`, and of what the caller sent only the prompt, the clip length and the
- * aspect ratio are taken. Nothing else reaches the tool — no other model, no `providerOptions`
+ * the model is the checked `choice` (`auto` unless the body's `account` named another), and of
+ * what the caller sent in `request` only the prompt, the clip length and the aspect ratio are
+ * taken. Nothing else reaches the tool — no other model, none of the caller's `providerOptions`
  * (the escape hatch belongs to a caller who brings a key, and pays with it). A resolution, a
  * seed and an audio flag have no field there and are dropped. Returns what is wrong, as a
  * string, for a field that is not what it has to be.
  */
-function loginRequest(request: Record<string, unknown>): VideoRequest | string {
-  const video: VideoRequest = { model: HIGGSFIELD_MCP_MODEL, prompt: request.prompt as string };
+function loginRequest(request: Record<string, unknown>, choice: AccountChoice): VideoRequest | string {
+  const video: VideoRequest = forProvider(HIGGSFIELD_MCP_ID, { model: HIGGSFIELD_MCP_MODEL, prompt: request.prompt as string }, choice);
   if (request.imageUrl !== undefined) {
     return "request.imageUrl is not supported when generating with the Higgsfield login (text-to-video only)";
   }
@@ -208,6 +241,15 @@ function loginRequest(request: Record<string, unknown>): VideoRequest | string {
   }
   return video;
 }
+
+/** A model the account's list does not have. */
+const UNKNOWN_MODEL = (model: string): string =>
+  `未知的 Higgsfield 模型 ${JSON.stringify(model).slice(0, 120)}：不在 models_explore 的影片模型清單裡。請在設定重新選擇模型，或改用 auto`;
+/** A generation that asks for the character reference image when none is held. */
+export const NO_CHARACTER_IMAGE = "沒有角色參考圖：請先在設定上傳一張，或取消「生成時使用角色參考圖」";
+/** What the account's tools say to a caller when no login is held. */
+export const NEED_LOGIN = "請先登入 Higgsfield";
+const DEFAULT_MODEL_LIST_TTL_MS = 5 * 60 * 1000;
 
 const MAX_BODY_BYTES = 1024 * 1024;
 const MAX_SPLIT_TEXT_CHARS = 100_000;
@@ -231,6 +273,18 @@ const MAX_LOCAL_REFRESH = 40;
  */
 const ACCOUNT_GET_PATHS: readonly string[] = ["/auth/start", "/auth/status", "/oauth/callback", "/mcp/tools"];
 const ACCOUNT_POST_PATHS: readonly string[] = ["/auth/logout"];
+/**
+ * The tools of the logged-in account (brief 020): its video models, a quote in credits, the
+ * credits it has left, and its character reference image. They read — and `/character` writes —
+ * through the login, so they are served as a generation by login is (`accountCaller`): to the
+ * extension or this server's own page, on this machine, and only while a login is held.
+ */
+const TOOL_ROUTES: Record<string, readonly string[]> = {
+  "/mcp/models": ["GET"],
+  "/credits": ["GET"],
+  "/quote": ["POST"],
+  "/character": ["GET", "POST", "DELETE"],
+};
 /** The page the browser lands on after the login: nothing may be loaded by it, kept of it, or told by it to another site. */
 const CALLBACK_HEADERS: Record<string, string> = {
   "Cache-Control": "no-store",
@@ -290,6 +344,91 @@ export function createServer(opts: ServerOptions = {}): http.Server {
           },
         })
       : undefined;
+  const modelListTtlMs = Math.max(0, opts.modelListTtlMs ?? DEFAULT_MODEL_LIST_TTL_MS);
+  /** The video models of the login that is held, and when they were read: gone with the login. */
+  let accountModels: { at: number; models: HiggsfieldMcpModel[] } | undefined;
+  /** The character reference image of the login that is held: gone with the login. Memory only. */
+  let character: CharacterImage | undefined;
+  /** Bumped whenever a login ends or a new one begins: what was asked of the old one is not kept for the new. */
+  let accountEpoch = 0;
+
+  /** A login ended, or another began: nothing read from, or uploaded to, the account before is used after. */
+  function forgetAccount(): void {
+    accountEpoch += 1;
+    accountModels = undefined;
+    character = undefined;
+  }
+
+  /**
+   * The video models the account can generate with (`models_explore`), read through the login
+   * and kept for `modelListTtlMs` — one list per login. Throws when it cannot be read.
+   */
+  async function modelList(tools: HiggsfieldMcpProvider): Promise<HiggsfieldMcpModel[]> {
+    if (accountModels && Date.now() - accountModels.at < modelListTtlMs) {
+      return accountModels.models;
+    }
+    const epoch = accountEpoch;
+    const models = await tools.listModels();
+    if (epoch === accountEpoch) {
+      accountModels = { at: Date.now(), models };
+    }
+    return models;
+  }
+
+  /**
+   * The `account` of a body that generates (or quotes) with the login: `{ model?, image? }`,
+   * checked. The model is `auto`, or an id of the account's own list — anything else is refused,
+   * so no caller's text reaches the tool as a model. `image: true` asks for the character
+   * reference image the server holds. Resolves to `undefined` after answering `400` (or `502`
+   * when the list could not be read).
+   */
+  async function accountChoice(input: Record<string, unknown>, tools: HiggsfieldMcpProvider, res: http.ServerResponse): Promise<AccountChoice | undefined> {
+    const refuse = (error: string, status = 400): undefined => void sendJson(res, status, { error });
+    if (input.account === undefined) {
+      return { model: HIGGSFIELD_MCP_MODEL };
+    }
+    const asked = asRecord(input.account);
+    if (!asked) {
+      return refuse("account must be an object: { model?, image? }");
+    }
+    const unknown = Object.keys(asked).find((key) => key !== "model" && key !== "image");
+    if (unknown !== undefined) {
+      return refuse(`account has no field ${JSON.stringify(unknown).slice(0, 60)}: it takes model and image`);
+    }
+    if (asked.model !== undefined && !isNonEmptyString(asked.model)) {
+      return refuse("account.model must be a non-empty string");
+    }
+    if (asked.image !== undefined && typeof asked.image !== "boolean") {
+      return refuse("account.image must be true or false");
+    }
+    const choice: AccountChoice = { model: typeof asked.model === "string" ? asked.model.trim() : HIGGSFIELD_MCP_MODEL };
+    if (choice.model !== HIGGSFIELD_MCP_MODEL) {
+      let models: HiggsfieldMcpModel[];
+      try {
+        models = await modelList(tools);
+      } catch (err) {
+        const failure = toolFailure(err, "the model list could not be read");
+        return refuse(`the model could not be checked against the account's list: ${failure.error}`, failure.status);
+      }
+      if (!models.some((model) => model.id === choice.model)) {
+        return refuse(UNKNOWN_MODEL(choice.model));
+      }
+    }
+    if (asked.image === true) {
+      if (!character) {
+        return refuse(NO_CHARACTER_IMAGE);
+      }
+      choice.medias = [{ value: character.mediaId, role: "image" }];
+    }
+    return choice;
+  }
+
+  /** What a tool of the account says went wrong: free of the tokens, and `401` when it is the login that is gone. */
+  function toolFailure(err: unknown, fallback: string): { status: number; error: string } {
+    const error = oauth.redact(errorMessage(err, fallback));
+    return error === NEED_LOGIN_OR_KEY ? { status: 401, error: NEED_LOGIN } : { status: 502, error };
+  }
+
   /** Insertion-ordered, so the first entry is the oldest job. */
   const jobs = new Map<string, JobRecord>();
   /** Insertion-ordered as well. */
@@ -385,25 +524,75 @@ export function createServer(opts: ServerOptions = {}): http.Server {
   }
 
   /**
-   * Whether `req` may generate with the account login: only a caller on this machine that names
-   * the server by a loopback host — the same rule as the account routes — and only while a login
-   * is held. A server opened to a LAN does not lend the account out: there, a key is needed.
+   * Whether `req` comes from someone the account is lent to: only a caller on this machine that
+   * names the server by a loopback host — the same rule as the account routes. A server opened
+   * to a LAN does not lend the account out: there, a key is needed.
    *
-   * A keyless request spends the account's credits, so a browser caller is held to more than
-   * the rest of the server asks: the extension, or a page of this server itself (the test page).
-   * A page served by anything else on this machine — another port — is not lent the account.
-   * (A caller that is no browser sends no `Origin`: it is a program on this machine, like `curl`.)
+   * What goes through the login spends, or shows, the account's credits, so a browser caller is
+   * held to more than the rest of the server asks: the extension, or a page of this server
+   * itself (the test page). A page served by anything else on this machine — another port — is
+   * not lent the account. (A caller that is no browser sends no `Origin`: it is a program on
+   * this machine, like `curl`.)
    */
-  async function loginServes(req: http.IncomingMessage): Promise<boolean> {
+  function accountCaller(req: http.IncomingMessage): boolean {
     const host = req.headers.host ?? "";
-    if (!account || !isLoopbackAddress(req.socket.remoteAddress) || !isLoopbackUrl(`http://${host}`)) {
+    if (!isLoopbackAddress(req.socket.remoteAddress) || !isLoopbackUrl(`http://${host}`)) {
       return false;
     }
     const { origin } = req.headers;
-    if (origin === undefined ? req.headers["sec-fetch-site"] === "cross-site" : !origin.startsWith("chrome-extension://") && origin !== `http://${host}`) {
+    return origin === undefined ? req.headers["sec-fetch-site"] !== "cross-site" : origin.startsWith("chrome-extension://") || origin === `http://${host}`;
+  }
+
+  /** Whether `req` may generate with the account login: an `accountCaller`, and only while a login is held. */
+  async function loginServes(req: http.IncomingMessage): Promise<boolean> {
+    if (!account || !accountCaller(req)) {
       return false;
     }
-    return (await oauth.status()).authenticated;
+    if (!(await oauth.status()).authenticated) {
+      forgetAccount(); // the login ended on its own (expired, refused): what was kept for it goes too
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * The gate of the account's tools (`TOOL_ROUTES`): resolves to the account's adapter for a
+   * caller the account is lent to while a login is held — and to `undefined` after answering
+   * `403` (not such a caller), `401` (no login) or `501` (a server without the account path).
+   * Nothing of the request is read before it has passed.
+   */
+  async function accountTools(req: http.IncomingMessage, res: http.ServerResponse): Promise<HiggsfieldMcpProvider | undefined> {
+    const refuse = (status: number, error: string): undefined => {
+      req.resume(); // the body is not wanted; drain it so the client can read the answer
+      sendJson(res, status, { error });
+      return undefined;
+    };
+    if (!account) {
+      return refuse(501, "this server has no Higgsfield account path (its built-in higgsfield adapter is off)");
+    }
+    if (!accountCaller(req)) {
+      return refuse(403, "the tools of the Higgsfield account are only served to the ViVid extension and to this server's own page, on this machine");
+    }
+    if (!(await oauth.status()).authenticated) {
+      forgetAccount();
+      return refuse(401, NEED_LOGIN);
+    }
+    return account;
+  }
+
+  /**
+   * A batch by login, submitted together (`generate_video_batch`, in groups of twelve): one job
+   * per request, in order — a request the adapter gave no job for is a failed one, never a gap.
+   */
+  async function submitTogether(tools: HiggsfieldMcpProvider, requests: VideoRequest[]): Promise<Job[]> {
+    let made: Job[] = [];
+    let failure = "the provider returned no job for this scene";
+    try {
+      made = await tools.submitBatch(requests);
+    } catch (err) {
+      failure = errorMessage(err);
+    }
+    return requests.map((_, at) => made[at] ?? { provider: HIGGSFIELD_MCP_ID, jobId: "", status: "failed", error: failure });
   }
 
   /** Hand `request` to the provider. Throws on a transport error; a rejected job is a result. */
@@ -519,7 +708,14 @@ export function createServer(opts: ServerOptions = {}): http.Server {
       return sendJson(res, 400, { error: "request.prompt must be a non-empty string" });
     }
     // With a key the request is the caller's own to shape. With the login it is the account's: only what the mapping names.
-    const video = providerId === HIGGSFIELD_MCP_ID ? loginRequest(request) : (request as unknown as VideoRequest);
+    let video: VideoRequest | string = request as unknown as VideoRequest;
+    if (account && providerId === HIGGSFIELD_MCP_ID) {
+      const choice = await accountChoice(input, account, res);
+      if (!choice) {
+        return;
+      }
+      video = loginRequest(request, choice);
+    }
     if (typeof video === "string") {
       return sendJson(res, 400, { error: video });
     }
@@ -676,30 +872,19 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     if (!isNonEmptyString(model)) {
       return sendJson(res, 400, { error: "model must be a non-empty string" });
     }
-    const list = input.scenes;
-    if (!Array.isArray(list) || list.length < 1 || list.length > MAX_BATCH_SCENES) {
-      return sendJson(res, 400, { error: `scenes must be an array of 1 to ${MAX_BATCH_SCENES} scenes` });
+    let requests = readScenes(input, res, model.trim());
+    if (!requests) {
+      return;
     }
-    const requests: VideoRequest[] = [];
-    for (const [i, entry] of list.entries()) {
-      const scene = asRecord(entry);
-      if (!scene || !isNonEmptyString(scene.prompt)) {
-        return sendJson(res, 400, { error: `scenes[${i}].prompt must be a non-empty string` });
+    // By login: the model and the reference image are the account's — checked, then put on every scene.
+    const together = account && providerId === HIGGSFIELD_MCP_ID ? account : undefined;
+    const epoch = accountEpoch;
+    if (together) {
+      const choice = await accountChoice(input, together, res);
+      if (!choice) {
+        return;
       }
-      const request: VideoRequest = forProvider(providerId, { model: model.trim(), prompt: scene.prompt });
-      if (scene.durationSec !== undefined) {
-        if (typeof scene.durationSec !== "number" || !Number.isFinite(scene.durationSec) || scene.durationSec <= 0) {
-          return sendJson(res, 400, { error: `scenes[${i}].durationSec must be a positive number of seconds` });
-        }
-        request.durationSec = scene.durationSec;
-      }
-      if (scene.resolution !== undefined) {
-        if (!isNonEmptyString(scene.resolution)) {
-          return sendJson(res, 400, { error: `scenes[${i}].resolution must be a non-empty string` });
-        }
-        request.resolution = scene.resolution;
-      }
-      requests.push(request);
+      requests = requests.map((request) => forProvider(providerId, request, choice));
     }
 
     // The whole batch or none of it: without the LLM out of memory, no scene is queued.
@@ -709,14 +894,20 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     }
     const scenes: SceneRecord[] = [];
     try {
-      for (const request of requests) {
+      // By login the scenes go out together, twelve to a call; every other provider takes them one by one.
+      const made = together ? await submitTogether(together, requests) : undefined;
+      for (const [at, request] of requests.entries()) {
         let record: JobRecord;
-        try {
-          record = await submitJob(providerId, apiKey, request);
-        } catch (err) {
-          // A transport failure costs this scene only: it is failed (and can be regenerated later).
-          const job: Job = { provider: providerId, jobId: "", status: "failed", error: errorMessage(err) };
-          record = { job, apiKey, providerId };
+        if (made) {
+          record = { job: made[at], apiKey, providerId };
+        } else {
+          try {
+            record = await submitJob(providerId, apiKey, request);
+          } catch (err) {
+            // A transport failure costs this scene only: it is failed (and can be regenerated later).
+            const job: Job = { provider: providerId, jobId: "", status: "failed", error: errorMessage(err) };
+            record = { job, apiKey, providerId };
+          }
         }
         const scene: SceneRecord = { id: randomUUID(), request, record, costPolls: 0 };
         storeJob(scene.id, record);
@@ -727,7 +918,7 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     }
 
     const id = randomUUID();
-    batches.set(id, { providerId, apiKey, scenes, revision: 0 });
+    batches.set(id, { providerId, apiKey, scenes, revision: 0, ...(together ? { accountEpoch: epoch } : {}) });
     while (batches.size > maxBatches) {
       const oldest = batches.entries().next().value;
       if (oldest === undefined) {
@@ -868,6 +1059,10 @@ export function createServer(opts: ServerOptions = {}): http.Server {
       return sendJson(res, 400, { error: "prompt must be a non-empty string" });
     }
     const request: VideoRequest = { ...scene.request, prompt };
+    if (batch.accountEpoch !== undefined && batch.accountEpoch !== accountEpoch) {
+      // The login this batch was made with is gone, and its reference image with it: the media id is not sent for another login.
+      delete request.providerOptions;
+    }
 
     const started = await readyForLocal(batch.providerId, res);
     if (!started) {
@@ -969,6 +1164,106 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     sendJson(res, 200, { ok: true, cancelled, download: loader?.snapshot() ?? null });
   }
 
+  /** `GET /mcp/models`: the video models the account can generate with, as `{ id, purpose }` — and the default, `auto`. */
+  async function accountModelList(tools: HiggsfieldMcpProvider, res: http.ServerResponse): Promise<void> {
+    try {
+      sendJson(res, 200, { default: HIGGSFIELD_MCP_MODEL, models: await modelList(tools) });
+    } catch (err) {
+      const { status, error } = toolFailure(err, "the model list could not be read");
+      sendJson(res, status, { error });
+    }
+  }
+
+  /**
+   * `POST /quote` `{ scenes, account? }`: what generating these scenes with the login would cost,
+   * in Higgsfield credits (`estimate_video_cost`) — never USD, and no price is made of it.
+   * Nothing is submitted. The scenes and `account` are read as `/batches` reads them; one
+   * estimate is asked per distinct clip length (a scene's cost is taken not to depend on its words).
+   */
+  async function quote(req: http.IncomingMessage, res: http.ServerResponse, tools: HiggsfieldMcpProvider): Promise<void> {
+    const input = await readJsonObject(req, res);
+    if (!input) {
+      return;
+    }
+    const scenes = readScenes(input, res, HIGGSFIELD_MCP_MODEL);
+    if (!scenes) {
+      return;
+    }
+    const choice = await accountChoice(input, tools, res);
+    if (!choice) {
+      return;
+    }
+    const lengths = new Map<number | undefined, { request: VideoRequest; count: number }>();
+    for (const scene of scenes) {
+      const entry = lengths.get(scene.durationSec);
+      if (entry) {
+        entry.count += 1;
+      } else {
+        lengths.set(scene.durationSec, { request: forProvider(HIGGSFIELD_MCP_ID, scene, choice), count: 1 });
+      }
+    }
+    let credits = 0;
+    try {
+      for (const { request, count } of lengths.values()) {
+        credits += (await tools.estimateCredits(request)) * count;
+      }
+    } catch (err) {
+      const { status, error } = toolFailure(err, "the quote could not be read");
+      return sendJson(res, status, { error });
+    }
+    sendJson(res, 200, { credits: Math.round(credits * 10_000) / 10_000, scenes: scenes.length });
+  }
+
+  /** `GET /credits`: the credits the account has left (`balance`). */
+  async function credits(tools: HiggsfieldMcpProvider, res: http.ServerResponse): Promise<void> {
+    try {
+      sendJson(res, 200, { credits: await tools.balance() });
+    } catch (err) {
+      const { status, error } = toolFailure(err, "the balance could not be read");
+      sendJson(res, status, { error });
+    }
+  }
+
+  /** What the browser is told of the character reference image: that there is one, its type and size — not its media id. */
+  function characterView(): Record<string, unknown> {
+    return character ? { present: true, type: character.type, bytes: character.bytes } : { present: false };
+  }
+
+  /**
+   * `POST /character`: the request body is the image — `Content-Type: image/*`, at most 10 MB.
+   * It is handed to Higgsfield (`media_upload`, a PUT of the bytes, `media_confirm`) and what is
+   * kept is the media id it answers with, for as long as the login lasts. The bytes are in
+   * memory for the upload only, and never on disk.
+   */
+  async function uploadCharacter(req: http.IncomingMessage, res: http.ServerResponse, tools: HiggsfieldMcpProvider): Promise<void> {
+    const type = String(req.headers["content-type"] ?? "").split(";")[0].trim().toLowerCase();
+    if (!/^image\/[a-z0-9][a-z0-9.+-]*$/.test(type)) {
+      req.resume();
+      return sendJson(res, 415, { error: "the character reference must be an image: send its bytes with Content-Type: image/*" });
+    }
+    const bytes = await readBytes(req, HIGGSFIELD_MCP_MAX_IMAGE_BYTES);
+    if (bytes === undefined) {
+      return sendJson(res, 413, { error: `the character reference image is too large (limit ${HIGGSFIELD_MCP_MAX_IMAGE_BYTES / (1024 * 1024)} MB)` });
+    }
+    if (bytes.byteLength === 0) {
+      return sendJson(res, 400, { error: "the character reference image is empty" });
+    }
+    const epoch = accountEpoch;
+    let mediaId: string;
+    try {
+      mediaId = await tools.uploadImage(bytes, type, `character.${type.slice("image/".length).replace(/[^a-z0-9]/g, "").slice(0, 8) || "img"}`);
+    } catch (err) {
+      const { status, error } = toolFailure(err, "the image could not be uploaded");
+      return sendJson(res, status, { error });
+    }
+    if (epoch !== accountEpoch) {
+      // Uploaded to the account that was logged in when it began: not this one's to use.
+      return sendJson(res, 409, { error: "the Higgsfield login changed while the image was uploading: upload it again" });
+    }
+    character = { mediaId, type, bytes: bytes.byteLength };
+    sendJson(res, 201, characterView());
+  }
+
   /** What an account route says went wrong: an `OAuthError` or `McpError` is written to be shown; anything else is not trusted to be. */
   function accountFailure(err: unknown, fallback: string): { status: number; error: string } {
     if (err instanceof OAuthError || err instanceof McpError) {
@@ -996,6 +1291,7 @@ export function createServer(opts: ServerOptions = {}): http.Server {
   async function oauthCallback(res: http.ServerResponse, query: string): Promise<void> {
     try {
       await oauth.finish(new URLSearchParams(query));
+      forgetAccount(); // a new login: the models and the reference image of the one before are not its
     } catch (err) {
       const { status, error } = accountFailure(err, "the login could not be completed");
       return sendPage(res, status, "登入失敗", [error, "請回到 ViVid 的設定，再按一次「用 Higgsfield 登入」。"]);
@@ -1011,6 +1307,7 @@ export function createServer(opts: ServerOptions = {}): http.Server {
   /** `POST /auth/logout`: revoke the tokens at Higgsfield and forget them here — forgotten even when the revoking fails. */
   async function authLogout(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     req.resume(); // no body is read
+    forgetAccount(); // the model list and the character reference image go with the login
     const { revoked } = await oauth.logout();
     sendJson(res, 200, { ok: true, revoked });
   }
@@ -1044,8 +1341,9 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     const jobMatch = JOB_PATH.exec(path);
     const batchMatch = BATCH_PATH.exec(path);
     const sceneMatch = SCENE_PATH.exec(path);
-    const allowed =
-      path === "/generate" || path === "/split" || path === "/split-lazy" || path === "/batches" || ACCOUNT_POST_PATHS.includes(path)
+    const allowed = Object.hasOwn(TOOL_ROUTES, path)
+      ? TOOL_ROUTES[path]
+      : path === "/generate" || path === "/split" || path === "/split-lazy" || path === "/batches" || ACCOUNT_POST_PATHS.includes(path)
         ? ["POST"]
         : path === "/models/download"
           ? ["POST", "DELETE"]
@@ -1062,6 +1360,30 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     if (!allowed.includes(method)) {
       res.setHeader("Allow", `${allowed.join(",")},OPTIONS`);
       return sendJson(res, 405, { error: "method not allowed" });
+    }
+    if (Object.hasOwn(TOOL_ROUTES, path)) {
+      const tools = await accountTools(req, res);
+      if (!tools) {
+        return;
+      }
+      if (path === "/mcp/models") {
+        return accountModelList(tools, res);
+      }
+      if (path === "/credits") {
+        return credits(tools, res);
+      }
+      if (path === "/quote") {
+        return quote(req, res, tools);
+      }
+      if (method === "POST") {
+        return uploadCharacter(req, res, tools);
+      }
+      req.resume(); // no body is read
+      if (method === "DELETE") {
+        character = undefined;
+        return sendJson(res, 200, { ok: true, ...characterView() });
+      }
+      return sendJson(res, 200, characterView());
     }
     if (ACCOUNT_GET_PATHS.includes(path) || ACCOUNT_POST_PATHS.includes(path)) {
       if (!isLoopbackAddress(req.socket.remoteAddress) || !isLoopbackUrl(`http://${req.headers.host ?? ""}`)) {
@@ -1272,6 +1594,58 @@ async function readJsonObject(
     sendJson(res, 400, { error: "body must be a JSON object" });
   }
   return input;
+}
+
+/**
+ * The `scenes` of a body — 1 to `MAX_BATCH_SCENES` of `{ prompt, durationSec?, resolution? }` —
+ * as one request each, all naming `model`. Returns `undefined` after answering 400.
+ */
+function readScenes(input: Record<string, unknown>, res: http.ServerResponse, model: string): VideoRequest[] | undefined {
+  const refuse = (error: string): undefined => void sendJson(res, 400, { error });
+  const list = input.scenes;
+  if (!Array.isArray(list) || list.length < 1 || list.length > MAX_BATCH_SCENES) {
+    return refuse(`scenes must be an array of 1 to ${MAX_BATCH_SCENES} scenes`);
+  }
+  const requests: VideoRequest[] = [];
+  for (const [i, entry] of list.entries()) {
+    const scene = asRecord(entry);
+    if (!scene || !isNonEmptyString(scene.prompt)) {
+      return refuse(`scenes[${i}].prompt must be a non-empty string`);
+    }
+    const request: VideoRequest = { model, prompt: scene.prompt };
+    if (scene.durationSec !== undefined) {
+      if (typeof scene.durationSec !== "number" || !Number.isFinite(scene.durationSec) || scene.durationSec <= 0) {
+        return refuse(`scenes[${i}].durationSec must be a positive number of seconds`);
+      }
+      request.durationSec = scene.durationSec;
+    }
+    if (scene.resolution !== undefined) {
+      if (!isNonEmptyString(scene.resolution)) {
+        return refuse(`scenes[${i}].resolution must be a non-empty string`);
+      }
+      request.resolution = scene.resolution;
+    }
+    requests.push(request);
+  }
+  return requests;
+}
+
+/**
+ * Read the request body as bytes, into memory. Returns `undefined` when it exceeds `limit`; the
+ * rest of an oversized body is drained unbuffered so the client can still read the 413.
+ */
+async function readBytes(req: http.IncomingMessage, limit: number): Promise<Uint8Array | undefined> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > limit) {
+      chunks.length = 0;
+    } else {
+      chunks.push(chunk);
+    }
+  }
+  return size > limit ? undefined : new Uint8Array(Buffer.concat(chunks));
 }
 
 /**
