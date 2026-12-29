@@ -157,14 +157,15 @@ key is required at exactly two call sites". The pin on the default provider (`pi
 
 ## Contradictions in the brief
 
-1. **The frozen endpoint is not in the public docs I could read.** A docs-only fetch (no API
-   call) found no `alibaba/wan-3.0/text-to-video`. The nearest documented model is
-   `alibaba/happy-wan/text-to-video`: duration **2–45** s (integer), **no `seed` field**,
-   `additionalProperties: false`, defaults `1080p` / `auto` / audio **on**. The brief's values
-   are implemented exactly as frozen (`wan-3.0`, 2–30 s, `seed?`). If the docs are the whole
-   truth, the first live submit is a `404`; if Wan 3.0 shares that schema, a non-zero `seed`
-   is a `422` (the popup never sends one). I read those docs through a fetch agent, not first
-   hand — treat this as a lead to check in the console, not a finding.
+1. **RESOLVED by the orchestrator — the endpoint IS documented.** A docs-only WebFetch did not
+   surface it, but a direct `web_extract` of
+   `https://docs.higgsfield.ai/docs/models/wan-3/text-to-video` shows
+   `POST https://api.higgsfield.ai/alibaba/wan-3.0/text-to-video` with `seed` 0–2147483647,
+   `duration` 2–30 s (default 5), `resolution` 480p/720p/1080p, `aspect_ratio`
+   16:9/4:3/1:1/3:4/9:16/adaptive, `generate_audio` default true, and a completed response
+   carrying `video.url`. The adapter's frozen values match that page; no code change needed.
+   The WebFetch view was incomplete, not the documentation. Live behaviour is still unverified
+   (no key was used in this run).
 2. **Turning the provider on by default changes `/health`, which `apps/server/test/server.test.ts`
    pins twice — and that file is not on the list I may touch.** So `createServer()` without
    options is unchanged, the provider is behind `ServerOptions.higgsfield`, and `main.ts`
