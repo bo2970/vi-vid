@@ -6408,7 +6408,7 @@ test("brief 026, popup: when the browser engine gives no storyboard the panel sa
   // The model answers, and what it wrote is no plan.
   const rambling = fakeWebLlm({ reply: () => "I am sorry, I cannot write a storyboard for this text." });
   const useless = await press("webgpu-no-plan", browserOf({ gpu: GPU, create: rambling.create }));
-  assert.equal(useless.$("chapterStatus").textContent, `錯誤：沒有產生分鏡：模型的回覆裡沒有可用的分鏡\n可以再按一次「製作影片」重試；也可以${TO_THE_OTHER_ENGINE}。ViVid 不會改用機械切段。`);
+  assert.equal(useless.$("chapterStatus").textContent, `錯誤：沒有產生分鏡：模型的回覆裡沒有可用的分鏡；模型回覆片段：I am sorry, I cannot write a storyboard for this text.\n可以再按一次「製作影片」重試；也可以${TO_THE_OTHER_ENGINE}。ViVid 不會改用機械切段。`);
   noFallback(useless, "no plan");
 
   // A text too long for the model's largest window: said before anything is loaded.
@@ -6432,7 +6432,7 @@ test("brief 026, popup: when the browser engine gives no storyboard the panel sa
   fail = true;
   await kept.$("makeVideo").fire("click");
   await kept.settle();
-  assert.match(kept.$("chapterStatus").textContent, /^錯誤：沒有產生分鏡：模型的回覆裡沒有可用的分鏡\n/);
+  assert.match(kept.$("chapterStatus").textContent, /^錯誤：沒有產生分鏡：模型的回覆裡沒有可用的分鏡；模型回覆片段：no\.\n/);
   assert.deepEqual(kept.storage.chapterDraft, draft);
   assert.equal(kept.$("planHeader").textContent, "3 段・費用以 Higgsfield 帳單為準");
   assert.equal(kept.$("planStyle").textContent, BIBLE);

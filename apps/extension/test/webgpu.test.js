@@ -34,6 +34,7 @@ import {
   WEBGPU_CONTEXT_WINDOWS,
   WEBGPU_MODEL,
   WEBGPU_NOTE,
+  WEBGPU_REPAIR_SYSTEM,
   WEBGPU_TEMPERATURE,
   WEBGPU_WAITING,
   createStoryboardHost,
@@ -438,7 +439,18 @@ test("brief 026, the engine: a model that does not load, an answer that is no pl
   // Loaded, and the generation fails.
   assert.deepEqual(await hostWith(fakeWebLlm({ reply: () => new Error("GPU device lost") })).ask(TEXT), { ok: false, code: "generation-failed", error: "GPU device lost" });
   // Loaded, and what it wrote is no plan — or stopped at the length limit before it was one.
-  assert.deepEqual(await hostWith(fakeWebLlm({ reply: () => "I cannot help with that." })).ask(TEXT), { ok: false, code: "no-plan", error: "模型的回覆裡沒有可用的分鏡" });
+  // A prose answer now gets one repair turn; when that also fails, the诊断 error quotes a short excerpt.
+  const prose = await hostWith(fakeWebLlm({ reply: () => "I cannot help with that." })).ask(TEXT);
+  assert.equal(prose.code, "no-plan");
+  assert.match(prose.error, /模型的回覆裡沒有可用的分鏡；模型回覆片段：I cannot help with that\./);
+  // The repair turn turns a prose answer into a usable plan without a second model download.
+  const repaired = fakeWebLlm({
+    reply: (request) => (request.messages?.[0]?.content?.includes(WEBGPU_REPAIR_SYSTEM) ? JSON.stringify(PLAN) : "Here is the story: a woman visits a doctor."),
+  });
+  const host = hostWith(repaired);
+  assert.deepEqual(await host.ask(TEXT), { ok: true, plan: PARSED });
+  assert.equal(repaired.calls.requests.length, 2);
+  assert.equal(repaired.calls.loaded, 1);
   assert.deepEqual(await hostWith(fakeWebLlm({ reply: () => JSON.stringify(PLAN).slice(0, 200), finish: "length" })).ask(TEXT), { ok: false, code: "no-plan", error: "模型的回覆寫到長度上限就停了，分鏡不完整" });
   // A complete plan that happens to end at the limit is still a plan.
   assert.deepEqual(await hostWith(fakeWebLlm({ finish: "length" })).ask(TEXT), { ok: true, plan: PARSED });

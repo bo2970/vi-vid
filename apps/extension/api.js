@@ -318,6 +318,13 @@ export const WEBGPU_MODEL = "Qwen2.5-1.5B-Instruct-q4f16_1-MLC";
 export const WEBGPU_CONTEXT_WINDOWS = [4096, 8192, 16384, 32768];
 /** The same temperature the server asks an LLM for a scene plan with. */
 export const WEBGPU_TEMPERATURE = 0.4;
+/** A second, short turn for models that answered in prose: turn their own reply into the plan JSON. */
+export const WEBGPU_REPAIR_SYSTEM =
+  "Convert the assistant reply below into ONLY the requested JSON object. " +
+  "Keep the storyboard it describes; do not refuse, do not explain, no code fences. " +
+  "Use exactly these keys: style (string), characters (array of {name, description}), " +
+  "scenes (array of {title, prompt, characters}):";
+
 /** Characters written between two "still writing" notes to the panel. */
 const WRITE_PROGRESS_CHARS = 80;
 /** How much of an engine's own message is passed on. */
@@ -698,8 +705,9 @@ export function createStoryboardHost({ gpu, loadFactory, send }) {
       throw tooLong();
     }
     let reply;
+    let activeEngine;
     for (;;) {
-      const engine = await engineWith(size, id);
+      const engine = activeEngine = await engineWith(size, id);
       tell(id, { phase: "read" });
       try {
         reply = await write(engine, id, budget);
@@ -718,8 +726,27 @@ export function createStoryboardHost({ gpu, loadFactory, send }) {
     }
     try {
       return parseStoryboard(reply.content);
-    } catch (err) {
-      throw engineFailure("no-plan", reply.finish === "length" ? "模型的回覆寫到長度上限就停了，分鏡不完整" : engineReason(err));
+    } catch (first) {
+      if (reply.finish === "length") {
+        throw engineFailure("no-plan", "模型的回覆寫到長度上限就停了，分鏡不完整");
+      }
+      // A small model often answers in prose despite the JSON instruction. Ask it once, with its
+      // own words in hand, to turn that answer into the plan object — no install, no key, no cost.
+      if (reply.content.trim() !== "") {
+        try {
+          tell(id, { phase: "write", chars: reply.content.length });
+          const fixed = await write(activeEngine, id, {
+            system: WEBGPU_REPAIR_SYSTEM,
+            user: reply.content.slice(0, 3000),
+            replyTokens: budget.replyTokens,
+          });
+          return parseStoryboard(fixed.content);
+        } catch {
+          // The repair did not help; fall through to the diagnostic error below.
+        }
+      }
+      const excerpt = reply.content.replace(/\s+/g, " ").trim().slice(0, 240);
+      throw engineFailure("no-plan", `${engineReason(first)}${excerpt === "" ? "" : `；模型回覆片段：${excerpt}`}`);
     }
   }
 
