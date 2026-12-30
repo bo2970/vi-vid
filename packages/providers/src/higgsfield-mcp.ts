@@ -92,10 +92,15 @@ interface HiggsfieldMcpHandle {
   status?: unknown;
 }
 
-/** One video model of `models_explore`: its id, and what Higgsfield says it is for (`""` when it says nothing). */
+/**
+ * One video model of `models_explore`: its id, what Higgsfield says it is for (`""` when it says
+ * nothing), and the longest prompt it takes, in characters — there only when the model says so.
+ */
 export interface HiggsfieldMcpModel {
   id: string;
   purpose: string;
+  /** `max` of the model's `prompt` parameter: a whole number of characters, 1 or more. Not there when the model reports none. */
+  promptMax?: number;
 }
 
 /** What every request of a session carries besides the token. */
@@ -774,8 +779,10 @@ function creditsOf(value: unknown, keys: readonly string[], depth = 0): number |
  * The models in an answer of `models_explore`: the first list found under `models`, `items`,
  * `results`, `data` or `list` (or the answer itself, when its text is a JSON list). An entry is
  * an id, or an object with one (`id`, else `model`, `name`, `slug`) and what it is for
- * (`purpose`, else `description`, `summary`, `title`). An entry without a usable id is left
- * out; an id is listed once. `undefined` when the answer holds no list at all.
+ * (`purpose`, else `description`, `summary`, `title`). The longest prompt it takes is the `max`
+ * of the entry of its `parameters` list that is named `prompt` (`promptMaxOf`); a model that
+ * reports none has no `promptMax`. An entry without a usable id is left out; an id is listed
+ * once. `undefined` when the answer holds no list at all.
  */
 function modelsOf(output: Record<string, unknown> | undefined, text: string, token: string): HiggsfieldMcpModel[] | undefined {
   let list: unknown[] | undefined;
@@ -800,9 +807,27 @@ function modelsOf(output: Record<string, unknown> | undefined, text: string, tok
       continue;
     }
     const purpose = [record?.purpose, record?.description, record?.summary, record?.title].find((value) => typeof value === "string" && value.trim() !== "");
-    models.push({ id: id.trim(), purpose: typeof purpose === "string" ? redact(purpose, token).replace(/\s+/g, " ").trim().slice(0, 200) : "" });
+    const promptMax = promptMaxOf(record?.parameters);
+    models.push({
+      id: id.trim(),
+      purpose: typeof purpose === "string" ? redact(purpose, token).replace(/\s+/g, " ").trim().slice(0, 200) : "",
+      ...(promptMax === undefined ? {} : { promptMax }),
+    });
   }
   return models;
+}
+
+/**
+ * The longest prompt a model of `models_explore` takes: the `max` of the first entry of its
+ * `parameters` list whose `name` is `"prompt"`, rounded down. `undefined` when the model lists
+ * no such parameter, or a `max` that is not a number of at least 1 — never a guess.
+ */
+function promptMaxOf(parameters: unknown): number | undefined {
+  if (!Array.isArray(parameters)) {
+    return undefined;
+  }
+  const max = parameters.map(asRecord).find((parameter) => parameter?.name === "prompt")?.max;
+  return typeof max === "number" && Number.isFinite(max) && max >= 1 ? Math.floor(max) : undefined;
 }
 
 /** A model id as a request may name it: visible ASCII, no spaces, at most 100 characters. */

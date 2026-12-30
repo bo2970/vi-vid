@@ -1060,6 +1060,63 @@ test("listModels: models_explore is asked for the video list, and the answer is 
   assert.equal(fake.calls("generate_video").length + fake.calls("generate_video_batch").length, 0, "listing generates nothing");
 });
 
+test("brief 022, listModels: a model's promptMax is the max of its `prompt` parameter — and is simply not there for a model that reports none", async (t) => {
+  let answer: ToolAnswer = structured({});
+  const fake = await withTools(t, { models_explore: () => answer });
+  const p = provider(fake);
+  const prompt = (max: unknown, extra: Record<string, unknown> = {}) => ({ name: "prompt", type: "string", required: true, max, ...extra });
+
+  // The shape of the live list: every model carries `parameters`, and the one named `prompt` has `max`.
+  answer = structured({
+    models: [
+      { id: "cinema-studio-4.0", purpose: "film look", type: "video", parameters: [{ name: "duration", type: "integer", min: 3, max: 15 }, prompt(10000), { name: "aspect_ratio", options: ["16:9"] }] },
+      { id: "happy-wan", purpose: "", parameters: [prompt(25000)] },
+      { id: "short-prompt", parameters: [prompt(800)] },
+      // Wan 3.0 documents no limit: the parameter is there, its `max` is not.
+      { id: "wan-3.0", purpose: "text to video", parameters: [{ name: "prompt", type: "string", required: true }] },
+      { id: "no-parameters" },
+    ],
+  });
+  assert.deepEqual(await p.listModels(), [
+    { id: "cinema-studio-4.0", purpose: "film look", promptMax: 10000 },
+    { id: "happy-wan", purpose: "", promptMax: 25000 },
+    { id: "short-prompt", purpose: "", promptMax: 800 },
+    { id: "wan-3.0", purpose: "text to video" },
+    { id: "no-parameters", purpose: "" },
+  ]);
+  // The duration's `max` (15) is not a prompt limit: only the entry named `prompt` is read.
+  assert.equal((await p.listModels())[0].promptMax, 10000);
+  assert.deepEqual(fake.calls("models_explore"), [{ action: "list", type: "video" }, { action: "list", type: "video" }], "one tool call per list — none added for the limits");
+
+  // Never a guess: a `max` that is not a number of at least 1, a parameter under another name, a list that is not one.
+  const none: unknown[] = [
+    [prompt("10000")],
+    [prompt(null)],
+    [prompt(0)],
+    [prompt(-5)],
+    [prompt(Number.NaN)],
+    [{ name: "negative_prompt", max: 500 }],
+    [{ name: "Prompt", max: 500 }],
+    [{ max: 500 }],
+    ["prompt", 500, null],
+    [],
+    { prompt: { max: 500 } },
+    "prompt",
+    undefined,
+  ];
+  for (const parameters of none) {
+    answer = structured({ models: [{ id: "m-1", purpose: "p", parameters }] });
+    assert.deepEqual(await p.listModels(), [{ id: "m-1", purpose: "p" }], JSON.stringify(parameters));
+  }
+  // A fraction is rounded down (a prompt of 800.9 characters does not exist); the first `prompt` entry is the one read.
+  answer = structured({ models: [{ id: "m-1", parameters: [prompt(800.9), prompt(9000)] }, { id: "m-2", parameters: [prompt(1)] }] });
+  assert.deepEqual(await p.listModels(), [{ id: "m-1", purpose: "", promptMax: 800 }, { id: "m-2", purpose: "", promptMax: 1 }]);
+  // A bare id has no metadata at all.
+  answer = structured({ data: ["a-1"] });
+  assert.deepEqual(await p.listModels(), [{ id: "a-1", purpose: "" }]);
+  assert.equal(fake.calls("generate_video").length + fake.calls("generate_video_batch").length, 0, "listing generates nothing");
+});
+
 test("estimateCredits and balance: a number of credits wherever the tool keeps it — never USD, never a job", async (t) => {
   let answer: ToolAnswer = structured({});
   const fake = await withTools(t, { estimate_video_cost: () => answer, balance: () => answer });
