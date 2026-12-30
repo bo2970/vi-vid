@@ -130,7 +130,8 @@ The full-chapter pipeline — split the text into scenes, generate one clip per 
   scene order. `409` while a scene is still generating or when none succeeded.
 - `GET /batches/{id}/video` → the stitched mp4 (`409` until stitched); `?download=1` → as a
   download (`Content-Disposition: attachment; filename="vivid-batch-{id}.mp4"`).
-- `POST /batches/{id}/scenes/{sceneId}` `{prompt?}` → generates that scene again (same
+- `POST /batches/{id}/scenes/{sceneId}` `{prompt?}` (the panel also sends `durationSec` since
+  brief 023; it is not read here yet) → generates that scene again (same
   provider, key and settings; the new prompt if given); `DELETE` on the same path removes
   the scene. Both discard the stitched video — stitch again afterwards. With `comfy`, a
   scene that was still waiting its turn is dropped from the queue by either (and when its
@@ -316,8 +317,9 @@ Setting it up:
    - a note on how scenes are cut and what happens to 18+ text (it goes to Higgsfield as
      written; a clip its moderation refuses is not billed; ViVid does not rewrite it) — see
      "Scene plans" below;
-   - under "進階（秒數與解析度）": seconds per clip (2–30, starts at 5) and the resolution
-     (480p / 720p / 1080p).
+   - under "進階（秒數與解析度）": **每段秒數（自動）**, a read-only display — a clip's
+     length is measured from its scene's text (brief 023, see "Clip length follows the text"
+     below) — and the resolution (480p / 720p / 1080p), which is still yours to choose.
 
    An action that needs the credential opens the settings on that field.
 
@@ -389,8 +391,10 @@ What that means in practice:
   text that is depends on the scene size: about the first 4 800 characters at 240 a scene
   (no login, or a model that reports no prompt limit), and 20 × (limit − 185) when the chosen
   model reports one — a whole chapter in a handful of scenes for a model that takes 2 000
-  characters or more. The clip length is not changed by any of this: it stays the 每段秒數 of
-  the settings (5 s by default), so a fuller scene is more text behind the same seconds.
+  characters or more. Since brief 023 the clip length follows: one second per 48 characters
+  of the scene's prompt, between 2 and 30 s — a 240-character scene is a 9 s clip (its prompt
+  is 425 characters with the shot description), a scene filled to a 2 000-character limit a
+  30 s one. See "Clip length follows the text" below.
   When the text goes on after the 20th scene the popup says so
   (`一次最多 20 段：…後面的部分沒有排進分鏡`); paste the rest as a second run. The
   route itself allows 24 (`maxScenes`), which is more than `POST /batches` accepts in one
@@ -608,8 +612,9 @@ that, and nothing else does.
   `ip_detect`) → `queued` / `running`.
 - **The model is Higgsfield's choice** (`auto`) unless you pick one of the account's models in
   the settings (brief 020, next section): the Wan 3.0 model the popup names is the
-  API's, and is not passed on. **解析度 does not apply** — the tool has no such field. 每段秒數
-  is sent as a whole number of seconds. The 2–30 s limit the popup enforces is Wan 3.0's; what
+  API's, and is not passed on. **解析度 does not apply** — the tool has no such field. The clip
+  length (since brief 023 measured per scene from its text) is sent as a whole number of
+  seconds. The 2–30 s range it is kept inside is Wan 3.0's; what
   `auto` accepts is Higgsfield's to say, and a duration it refuses comes back as that scene's error.
 - **Cost**: the tool answers in Higgsfield credits, not USD. ViVid makes no price of it —
   `費用以 Higgsfield 帳單為準`, as with the API key; since brief 020 the confirm step adds what
@@ -798,8 +803,58 @@ text as the chosen Higgsfield model's prompt takes.**
 - The settings say what applies under the model select
   (`這個模型的 prompt 上限是 2000 字：分鏡每段會盡量排滿 1815 字…`), and so does the plan
   (`每段依模型的 prompt 上限（2000 字）盡量排滿…`).
-- Unchanged: 每段秒數 (5 s by default), the 20-scene plan and its
-  `一次最多 20 段…` warning, `/batches`, credits, 重生 and 全部重生.
+- Unchanged: the 20-scene plan and its
+  `一次最多 20 段…` warning, `/batches`, credits, 重生 and 全部重生. (每段秒數 was unchanged
+  here — 5 s by default — until brief 023 made it follow the text: next section.)
+
+## Clip length follows the text (brief 023)
+
+**每段秒數 is no longer typed. Each clip is as long as its scene's text asks for: one second
+per 48 characters of the prompt, rounded up, never under 2 s or over 30 s.**
+
+> **Not run in a real Chrome, and not against the real service.** The tests drive `popup.js`
+> on a stand-in for the DOM; no browser was opened and no credit was spent. Two things in
+> particular are not what the tests can show — see the run report
+> (`docs/briefs/023-auto-duration-report.md`): **clips are longer than before, so a plan
+> costs more**, and **a retried scene keeps its first length on today's server**.
+
+- **The rule** — `durationForChars(chars)` in `apps/extension/api.js`:
+  `min(30, max(2, ceil(chars / 48)))`. 48 is the old default as a rate (a 240-character
+  scene, 5 s). 2 and 30 are `HIGGSFIELD_LIMITS`. Whole seconds; what is not a count
+  (a string, `NaN`, a negative number) gives no duration at all.
+
+  | prompt | clip |
+  |---|---|
+  | up to 96 characters | 2 s |
+  | 240 | 5 s |
+  | 425 — a default lazy scene: 240 of text + the 185 of the shot description | 9 s |
+  | 1 000 | 21 s |
+  | 1 393 and more — e.g. a scene filled to a 2 000-character model limit | 30 s |
+
+- **Per scene, not one value.** What is measured is the scene's whole prompt, shot
+  description included. A plan's scenes each carry their own length: `POST /quote` and
+  `POST /batches` send one `durationSec` per scene (the server already took that; nothing in
+  the server changed). The length is not stored with the plan — it is measured again from the
+  prompt whenever the plan is brought back, edited, quoted or sent, so a prompt you rewrite
+  before "開始生成" gets the length of what it now says.
+- **快速單支** is measured the same way, from the text that is sent (the first 2 000
+  characters) plus 補充說明.
+- **重生／全部重生** measure the textarea again and send `durationSec` with the prompt.
+  **Today's server ignores it there**: `POST /batches/{id}/scenes/{sceneId}` reads `prompt`
+  only and generates the new clip at the length the scene was first sent with. Until the
+  server takes the field, a scene whose rewrite should change its length needs
+  "重新生成全部" (a new batch) to get it.
+- **The settings.** Under "進階（秒數與解析度）" the field is now 「每段秒數（自動）」: it reads
+  `自動`, cannot be typed in, and under it stands 「依每段字數決定，2–30 秒」 — followed, once
+  there is a plan, by that plan's own range: 「目前的分鏡：每段 5–9 秒」. Nothing typed there
+  is read, saved or sent. The element keeps its id (`duration`), and what an earlier version
+  stored under that key is left in `chrome.storage.local`, unread. 解析度 is unchanged.
+- **Cost.** Longer clips are more seconds billed. At the default scene size a clip goes from
+  5 s to 9 s; a scene filled to a model's prompt limit (brief 022) is a 30 s clip whenever
+  that limit is 1 393 characters or more (17 s for an 800-character model). The
+  confirm step's `預計 X credits` is quoted at the new lengths — read it before "開始生成".
+  The server asks Higgsfield for one estimate per distinct clip length, so a quote for a
+  plan of mixed lengths is several requests where it was one.
 
 ## Zero keys: everything on one DGX Spark
 
