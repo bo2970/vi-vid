@@ -3,8 +3,9 @@
 // app.html — the side panel (brief 022): the toolbar icon opens it beside the page being read,
 // and it stays there while that page is scrolled, changed or switched away from. One flow, two
 // cards sharing one text: ① 抓出文本 → ② 製作影片. One provider, Higgsfield: the account, its
-// model and character reference image, the API credential and the two knobs of a clip live in
-// the settings view, which is this same document with the main view hidden — so nothing typed
+// model and character reference image, the API credential and the resolution of a clip live in
+// the settings view (a clip's length is not set there: it is measured from the text of each
+// scene — brief 023), which is this same document with the main view hidden — so nothing typed
 // or running is lost by opening it (`app.html#settings` opens on it; Chrome's options entry
 // still opens that in a tab). A generation uses the account login when the server holds one,
 // and the credential otherwise. The panel stays open, so a long generation is followed to its end.
@@ -39,6 +40,8 @@ import {
   describeAccount,
   describeCharacter,
   describeCredits,
+  describeDurations,
+  durationForChars,
   generate,
   generationAuth,
   getBatch,
@@ -90,6 +93,12 @@ const SINGLE_KEY = "singleJob";
 const KEY_ID = "higgsfieldKey";
 /** The model a generation by login asks for: `auto`, or one of the account's own list. */
 const MODEL_ID = "higgsfieldModel";
+/**
+ * 每段秒數（自動）: since brief 023 a read-only display. A clip's length is measured from its
+ * text (`durationForChars`), per scene, so nothing is restored into this element and nothing
+ * typed into it is saved or sent. What an earlier version stored under this key is left alone.
+ */
+const DURATION_ID = "duration";
 /**
  * The tab the launcher was last opened on, kept in `chrome.storage.local` as a tab id and
  * nothing else. Since the side panel (brief 022) the page to grab from is the tab beside the
@@ -159,8 +168,9 @@ function flushSave(name) {
 
 /**
  * Fill the fields from storage. Resolves to everything read, the drafts included. What an
- * earlier version stored for a provider, a model or an LLM is not read at all, and a clip
- * length or resolution Higgsfield does not take leaves the default (`usableSettings`).
+ * earlier version stored for a provider, a model or an LLM is not read at all, and a
+ * resolution Higgsfield does not take leaves the default (`usableSettings`). A stored clip
+ * length is not shown: the length is no longer a setting (`DURATION_ID`).
  */
 async function restore() {
   let saved = {};
@@ -171,6 +181,9 @@ async function restore() {
   }
   for (const [key, value] of Object.entries(usableSettings(saved))) {
     const input = $(key);
+    if (key === DURATION_ID) {
+      continue;
+    }
     if (key === MODEL_ID) {
       showModels([], value); // the list is the account's and comes later: what was chosen is an option until then
     } else if (input.type === "checkbox") {
@@ -208,7 +221,7 @@ function showMain() {
   $("settingsView").hidden = true;
   $("mainView").hidden = false;
   refreshMain();
-  refreshCredits(); // the model, the clip length or the login may have changed
+  refreshCredits(); // the model or the login may have changed
   if (serverUrl() !== checkedUrl) {
     checkHealth();
   }
@@ -777,9 +790,11 @@ async function startSingle() {
   if (!auth) {
     return;
   }
+  const prompt = composePrompt(clipText($("mainText").value.trim(), SINGLE_CHARS), $("notes").value);
   const body = buildBodyFor(auth, {
-    prompt: composePrompt(clipText($("mainText").value.trim(), SINGLE_CHARS), $("notes").value),
-    duration: $("duration").value,
+    prompt,
+    // The one clip is as long as its prompt asks for, like a scene of a plan.
+    duration: durationForChars(prompt.length),
     resolution: $("resolution").value,
     ...accountFields(),
   });
@@ -869,7 +884,8 @@ async function resumeSingle(saved) {
 
 const chapter = {
   /**
-   * The plan, in order: `{ title, prompt, view }`, where `view` holds the scene's elements.
+   * The plan, in order: `{ title, prompt, duration, view }`, where `view` holds the scene's
+   * elements and `duration` is the clip length measured from the prompt as it is now (`measure`).
    * Once a batch exists each scene also has the server's `{ id, status, error, costUsd }`.
    */
   scenes: [],
@@ -886,6 +902,21 @@ const chapter = {
 
 function isTerminal(scene) {
   return scene.status === "succeeded" || scene.status === "failed";
+}
+
+/**
+ * A scene's clip is as long as its prompt asks for (brief 023): `scene.duration`, in whole
+ * seconds, from the prompt as it stands — the shot description at its end counts. Measured when
+ * the plan is made or brought back, and again whenever the prompt may have been edited.
+ */
+function measure(scene) {
+  scene.duration = durationForChars(scene.prompt.length);
+  return scene;
+}
+
+/** Under 每段秒數（自動）: the rule, and the shortest and longest clip of the plan there is. */
+function showDurationNote() {
+  show($(`${DURATION_ID}Note`), describeDurations(chapter.planned ? chapter.scenes : []));
 }
 
 /** The plan and its batch survive the popup closing: the prompts, the batch id, each scene's id. */
@@ -908,7 +939,8 @@ function restoreChapter(saved) {
   const scenes = [];
   for (const scene of saved.scenes) {
     if (scene && typeof scene.title === "string" && typeof scene.prompt === "string") {
-      scenes.push({ title: scene.title, prompt: scene.prompt, id: typeof scene.id === "string" ? scene.id : "" });
+      // The length is not stored with the plan: it is what the prompt measures, now as then.
+      scenes.push(measure({ title: scene.title, prompt: scene.prompt, id: typeof scene.id === "string" ? scene.id : "" }));
     }
   }
   chapter.scenes = scenes;
@@ -918,12 +950,13 @@ function restoreChapter(saved) {
   chapter.base = hasBatch ? saved.base : "";
 }
 
-/** Typed text lives in the textareas: take it into the plan before anything re-renders. */
+/** Typed text lives in the textareas: take it into the plan — and measure it again — before anything re-renders or is sent. */
 function syncPrompts() {
   for (const scene of chapter.scenes) {
     if (scene.view) {
       scene.prompt = scene.view.prompt.value;
     }
+    measure(scene);
   }
 }
 
@@ -971,7 +1004,8 @@ async function refreshCredits() {
   let failed = false;
   try {
     syncPrompts();
-    const body = buildQuoteBody(chapter.scenes, { duration: $("duration").value, ...accountFields() });
+    // Each scene is quoted at its own length (`scene.duration`): there is no one length for the plan.
+    const body = buildQuoteBody(chapter.scenes, accountFields());
     const [quote, balance] = await Promise.all([quoteCredits(base, body), creditBalance(base).catch(() => undefined)]);
     line = describeCredits(quote.credits, balance);
   } catch (err) {
@@ -1019,6 +1053,7 @@ function updateChapter() {
     }
   }
   updatePlanHeader();
+  showDurationNote();
   $("confirm").hidden = !chapter.planned || chapter.scenes.length === 0;
   $("planDetails").hidden = !chapter.planned;
   const start = $("startBatch");
@@ -1059,6 +1094,8 @@ function renderPlan() {
     prompt.value = scene.prompt;
     prompt.addEventListener("input", () => {
       scene.prompt = prompt.value;
+      measure(scene);
+      showDurationNote();
       saveSoon(CHAPTER_KEY, saveChapter);
     });
     const status = document.createElement("div");
@@ -1134,7 +1171,7 @@ async function makePlan() {
   for (const scene of plan.scenes) {
     if (scene && typeof scene.prompt === "string" && scene.prompt.trim() !== "") {
       const title = typeof scene.title === "string" && scene.title !== "" ? scene.title : `Scene ${scenes.length + 1}`;
-      scenes.push({ title, prompt: scene.prompt });
+      scenes.push(measure({ title, prompt: scene.prompt }));
     }
   }
   if (scenes.length === 0) {
@@ -1166,7 +1203,7 @@ async function startBatch() {
     $("planDetails").open = true;
     throw new Error(`第 ${empty + 1} 段的 prompt 是空的`);
   }
-  // The login or the credential, the duration and the resolution: validated like a single clip's.
+  // The login or the credential, each scene's own length and the resolution: validated like a single clip's.
   const auth = await credentialNow();
   if (!auth) {
     return;
@@ -1174,7 +1211,7 @@ async function startBatch() {
   const built = chapter.scenes.map((scene) =>
     buildBodyFor(auth, {
       prompt: scene.prompt,
-      duration: $("duration").value,
+      duration: scene.duration,
       resolution: $("resolution").value,
       ...accountFields(),
     }),
@@ -1211,7 +1248,15 @@ async function startBatch() {
   await watchBatch();
 }
 
-/** 重生: generate one finished scene again with whatever its textarea says now. */
+/**
+ * What a retry sends for a scene: its prompt as it is now and the clip length measured from it
+ * (the server of v16 reads the prompt only — see `regenerateScene`).
+ */
+function retryBody(prompt) {
+  return { prompt, durationSec: durationForChars(prompt.length) };
+}
+
+/** 重生: generate one finished scene again with whatever its textarea says now, at the length that text measures. */
 async function regenerate(scene) {
   const { base, batchId: id } = chapter;
   const prompt = scene.view.prompt.value;
@@ -1219,8 +1264,9 @@ async function regenerate(scene) {
     throw new Error(`第 ${chapter.scenes.indexOf(scene) + 1} 段的 prompt 是空的`);
   }
   show($("chapterStatus"), "重新送出中…");
-  const fresh = await regenerateScene(base, id, scene.id, { prompt });
+  const fresh = await regenerateScene(base, id, scene.id, retryBody(prompt));
   scene.prompt = prompt;
+  measure(scene);
   scene.status = typeof fresh.status === "string" ? fresh.status : "queued";
   scene.error = fresh.error;
   scene.costUsd = undefined;
@@ -1237,7 +1283,8 @@ function failedScenes() {
 }
 
 /**
- * 全部重生: every failed scene again, in order, each with what its textarea says now. The scenes
+ * 全部重生: every failed scene again, in order, each with what its textarea says now and at the
+ * length that text measures (`syncPrompts` measures them all before the first is sent). The scenes
  * that succeeded are not touched and the batch stays the one it was. A scene that cannot be sent
  * — an empty prompt, a request the server refuses — stays failed and says why under its own
  * prompt; the others still go. The batch is watched once, after the last of them.
@@ -1257,7 +1304,7 @@ async function regenerateAll() {
       if (scene.prompt.trim() === "") {
         throw new Error("prompt 是空的");
       }
-      const fresh = await regenerateScene(base, id, scene.id, { prompt: scene.prompt });
+      const fresh = await regenerateScene(base, id, scene.id, retryBody(scene.prompt));
       scene.status = typeof fresh.status === "string" ? fresh.status : "queued";
       scene.error = fresh.error;
       scene.costUsd = undefined;
@@ -1442,6 +1489,9 @@ function refreshMain() {
 /** app.html, the side panel: wire the two cards and the settings, bring back what was saved, pick up what was running. */
 async function startApp() {
   for (const key of PERSISTED) {
+    if (key === DURATION_ID) {
+      continue; // a display: nothing in it is the owner's to save
+    }
     const input = $(key);
     // A long text is not written to storage on every keystroke.
     const save = input.tagName === "TEXTAREA" ? () => saveSoon(key, () => saveField(key)) : () => saveField(key);

@@ -67,6 +67,47 @@ export const HIGGSFIELD_COST_NOTE = "費用以 Higgsfield 帳單為準";
 /** What a generation says when there is nothing to generate with: no login on the server, no credential in the settings. */
 export const NEED_LOGIN_OR_KEY = "請先登入 Higgsfield，或輸入 API key（keyId:secret）";
 
+// ---- Clip length: measured from the text, per scene (brief 023) ----------------------------------
+
+/**
+ * Characters of prompt per second of clip. The rate of the setting this replaces: a scene of 240
+ * characters at the old default of 5 s (a test keeps the three numbers in step).
+ */
+export const CHARS_PER_SECOND = 48;
+
+/**
+ * How long the clip of a prompt of `chars` characters is, in whole seconds: one second per
+ * `CHARS_PER_SECOND` characters, rounded up, and never outside what Higgsfield takes
+ * (`HIGGSFIELD_LIMITS`: 2–30 s) — a short line still gets 2 s, a long scene stops at 30.
+ * `undefined` when `chars` is no count at all (not a number, not finite, negative): nothing is
+ * made up, and a request built with it leaves the length to the adapter's default.
+ */
+export function durationForChars(chars) {
+  if (typeof chars !== "number" || !Number.isFinite(chars) || chars < 0) {
+    return undefined;
+  }
+  const { minDurationSec, maxDurationSec } = HIGGSFIELD_LIMITS;
+  return Math.min(maxDurationSec, Math.max(minDurationSec, Math.ceil(chars / CHARS_PER_SECOND)));
+}
+
+/** What stands under 每段秒數（自動） while there is no plan to go by — the same words as app.html (a test keeps the two in step). */
+export const DURATION_NOTE = `依每段字數決定，${HIGGSFIELD_LIMITS.minDurationSec}–${HIGGSFIELD_LIMITS.maxDurationSec} 秒`;
+
+/**
+ * The note under 每段秒數（自動）: `DURATION_NOTE`, and — once `scenes` carry a `duration` each
+ * (a plan was made) — the shortest and the longest of them, 「目前的分鏡：每段 4–9 秒」, or the
+ * one length when they are all the same. Scenes without a measured duration are not counted.
+ */
+export function describeDurations(scenes) {
+  const seconds = (Array.isArray(scenes) ? scenes : []).map((scene) => scene?.duration).filter((value) => typeof value === "number" && Number.isFinite(value));
+  if (seconds.length === 0) {
+    return DURATION_NOTE;
+  }
+  const shortest = Math.min(...seconds);
+  const longest = Math.max(...seconds);
+  return `${DURATION_NOTE}。目前的分鏡：每段 ${shortest === longest ? shortest : `${shortest}–${longest}`} 秒`;
+}
+
 /**
  * The settings field (and storage key) that holds a provider's credential: Higgsfield has its
  * own, one string `keyId:secret`; the other cloud providers share `apiKey`; a local one has none (`""`).
@@ -245,6 +286,9 @@ const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
  * id in these lists is never renamed. The settings are the server, the Higgsfield credential,
  * the two things a clip can be asked for and — for a generation by login — the model and
  * whether the character reference image goes along.
+ * Since brief 023 `duration` is a setting in name only: the clip length is measured from each
+ * scene's text (`durationForChars`), the element of that id is a read-only display, and the
+ * popup neither restores nor saves it. The id and the key keep their place in this list.
  */
 export const SETTINGS_FIELDS = ["serverUrl", "higgsfieldKey", "duration", "resolution", "higgsfieldModel", "useCharacter"];
 /** The draft in the main view: the text, 補充說明 and the 快速單支 switch. */
@@ -582,8 +626,11 @@ export async function stitchBatch(baseUrl, id, fetchImpl = fetch) {
 }
 
 /**
- * `POST {baseUrl}/batches/{id}/scenes/{sceneId}` with `{ prompt? }`: generate that scene again.
- * Resolves to the scene, `{ id, status, error? }`. The server drops the stitched video.
+ * `POST {baseUrl}/batches/{id}/scenes/{sceneId}` with `{ prompt?, durationSec? }`: generate that
+ * scene again. Resolves to the scene, `{ id, status, error? }`. The server drops the stitched video.
+ * `durationSec` is what the popup measured from the prompt as it is now (brief 023). The server
+ * of v16 reads the prompt only and gives the new clip the length the scene was first sent with:
+ * the field is there for a server that takes it.
  */
 export async function regenerateScene(baseUrl, id, sceneId, body, fetchImpl = fetch) {
   return call(fetchImpl, `${batchUrl(baseUrl, id)}/scenes/${encodeURIComponent(sceneId)}`, {
@@ -1024,7 +1071,9 @@ export function modelOptions(models, chosen) {
 /**
  * The body of `POST /quote` for a plan: `{ scenes: [{ prompt, durationSec? }], account? }` —
  * the scenes as `POST /batches` would get them (validated the same way), and no credential:
- * a quote is the login's. `fields` is `{ duration, accountModel, characterImage }`.
+ * a quote is the login's. `fields` is `{ duration, accountModel, characterImage }`. A scene
+ * that carries a `duration` of its own (brief 023: measured from its text) is quoted at that
+ * length; `fields.duration` is only for a scene that has none.
  */
 export function buildQuoteBody(scenes, fields) {
   const list = Array.isArray(scenes) ? scenes : [];
@@ -1033,7 +1082,7 @@ export function buildQuoteBody(scenes, fields) {
   }
   const body = {
     scenes: list.map((scene) => {
-      const { prompt, durationSec } = buildRequest({ prompt: scene?.prompt, duration: fields?.duration });
+      const { prompt, durationSec } = buildRequest({ prompt: scene?.prompt, duration: scene?.duration ?? fields?.duration });
       return durationSec === undefined ? { prompt } : { prompt, durationSec };
     }),
   };

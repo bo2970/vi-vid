@@ -67,6 +67,12 @@ const HF_CREDENTIAL = "hf-test-key-id-0001:hf-test-SECRET-not-a-real-one-9f3c";
 /** The one model the popup asks for. */
 const WAN = "alibaba/wan-3.0/text-to-video";
 const FIELDS = { prompt: "a cat walks in", duration: "5", resolution: "480p" };
+// Brief 023: the popup measures a clip's length from its prompt — one second per 48 characters, within 2–30 s
+// (`durationForChars`, held to literal numbers by its own tests at the end of this file). "a cat walks in" is
+// 14 characters: 2 s, the shortest clip there is.
+import { durationForChars } from "../api.js";
+/** The seconds the popup gives the clip of `prompt`. */
+const secondsOf = (prompt) => durationForChars(prompt.length);
 
 test("composePrompt: 本文 stays primary, 補充說明 is appended, either may be empty", () => {
   assert.equal(composePrompt("本文文字", "風格：水墨"), "本文文字\n\n【補充說明】風格：水墨");
@@ -940,10 +946,10 @@ test("the text-LLM presets are kept in api.js — Ollama on this machine, OpenRo
     assert.equal(/11434|ollama|openrouter|deepseek|qwen|gguf|Base URL/i.test(source), false);
     assert.equal(/\$\("llm|llmDefaults|buildLlm|LLM_BASE_URL|LLM_MODEL/.test(source), false);
   }
-  // The 進階 fold holds what is left to tune: seconds per clip and the resolution.
+  // The 進階 fold holds what is left to tune: the resolution — and, since brief 023, the clip length as a read-only display with its note.
   const fold = APP_HTML.match(/<details id="settingsAdvanced">([\s\S]*?)<\/details>/);
   assert.ok(fold);
-  assert.deepEqual([...fold[1].matchAll(/ id="([^"]+)"/g)].map(([, id]) => id), ["duration", "resolution"]);
+  assert.deepEqual([...fold[1].matchAll(/ id="([^"]+)"/g)].map(([, id]) => id), ["duration", "durationNote", "resolution"]);
   // No uncensored model is named anywhere in the extension: the model id is the user's to fill in.
   for (const source of [APP_HTML, POPUP_JS, readFileSync(new URL("../api.js", import.meta.url), "utf8")]) {
     assert.equal(/uncensored|abliterat|nsfw/i.test(source), false);
@@ -1380,12 +1386,12 @@ test("popup, fresh install: one path — nothing of a provider, a model or an LL
   for (const id of ["provider", "model", "apiKey", "useLocal", "localModels", "hfLink", "splitMode", "llmBaseUrl", "llmModel", "llmApiKey", "llmMature", "planNote"]) {
     assert.equal($(id), undefined, id);
   }
-  // What does: the server, the account, the credential, seconds and resolution.
+  // What does: the server, the account, the credential, the resolution — and the clip length, which is automatic (brief 023).
   assert.equal($("serverUrl").value, BASE);
   assert.equal($("higgsfieldKey").value, "");
   assert.equal($("higgsfieldKeySaved").textContent, "尚未設定");
   assert.equal($("higgsfieldKeyField").hidden, false, "the credential field is not behind a provider choice");
-  assert.equal($("duration").value, "5");
+  assert.equal($("duration").value, "自動");
   assert.equal($("resolution").value, "480p");
   assert.equal($("accountLogin").hidden, false);
 
@@ -1474,7 +1480,7 @@ test("popup, an install left on 全本機模式 (comfy, the local LLM, 智慧): 
   await $("startBatch").fire("click");
   await popup.settle();
   assert.deepEqual(popup.requests.filter((request) => request.path === "/batches").map((request) => request.body), [
-    { provider: "higgsfield", apiKey: HF_CREDENTIAL, model: WAN, scenes: scenes.map(({ prompt }) => ({ prompt, durationSec: 5, resolution: "480p" })) },
+    { provider: "higgsfield", apiKey: HF_CREDENTIAL, model: WAN, scenes: scenes.map(({ prompt }) => ({ prompt, durationSec: secondsOf(prompt), resolution: "480p" })) },
   ]);
   assert.deepEqual(strayRequests(popup), []);
   // Nothing the session stored brings the local path back on the next open.
@@ -1491,8 +1497,8 @@ test("popup, an install with a pika key and an OpenRouter key: neither is read, 
   assert.deepEqual(popup.storage, { duration: "3", serverUrl: BASE });
   assert.equal(JSON.stringify(popup.storage).includes(KEY), false);
   assert.equal(JSON.stringify(popup.storage).includes(LLM_KEY), false);
-  // The clip length the user chose is one Wan 3.0 takes, so it is kept.
-  assert.equal($("duration").value, "3");
+  // Brief 023: the clip length the user once chose is still in storage (above), but it is no longer a setting — the field says 自動.
+  assert.equal($("duration").value, "自動");
   assert.equal($("higgsfieldKey").value, "", "the pika key was not moved into the Higgsfield field");
   assert.equal($("higgsfieldKeySaved").textContent, "尚未設定");
 
@@ -1506,14 +1512,14 @@ test("popup, an install with a pika key and an OpenRouter key: neither is read, 
   assert.equal($("settingsNotice").textContent, "請先登入 Higgsfield，或輸入 API key（keyId:secret）");
   assert.equal(popup.requests.some((request) => request.path === "/generate"), false);
 
-  // With one, the clip is Higgsfield's, at the length that was kept.
+  // With one, the clip is Higgsfield's, at the length its text measures (14 characters: 2 s) — not the 3 s that was stored.
   $("higgsfieldKey").value = HF_CREDENTIAL;
   await $("higgsfieldKey").fire("input");
   await $("closeSettings").fire("click");
   await $("makeVideo").fire("click");
   await popup.settle();
   assert.deepEqual(popup.requests.filter((request) => request.path === "/generate").map((request) => request.body), [
-    { provider: "higgsfield", apiKey: HF_CREDENTIAL, request: { model: WAN, prompt: "a cat walks in", durationSec: 3, resolution: "480p" } },
+    { provider: "higgsfield", apiKey: HF_CREDENTIAL, request: { model: WAN, prompt: "a cat walks in", durationSec: 2, resolution: "480p" } },
   ]);
   for (const request of popup.requests) {
     assert.equal(JSON.stringify(request).includes(KEY), false, `${request.method} ${request.path}`);
@@ -1715,16 +1721,18 @@ test("the settings are Higgsfield's: one credential field, the limits and whose 
   for (const part of ["備用", "已登入 Higgsfield 帳號時不需要填", "填了也不會使用", "請先登出"]) {
     assert.ok(note.includes(part), part);
   }
-  // Resolution stays a choice of the three; the clip length starts at the adapter's default, inside its limits.
+  // Resolution stays a choice of the three; the clip length is not typed (brief 023): a read-only display, whose note names the adapter's limits.
   const resolutions = [...APP_HTML.slice(APP_HTML.indexOf('<select id="resolution">')).split("</select>")[0].matchAll(/<option value="([^"]*)"/g)];
   assert.deepEqual(resolutions.map(([, value]) => value), [...HIGGSFIELD_LIMITS.resolutions]);
   assert.deepEqual(resolutions.map(([, value]) => value), ["480p", "720p", "1080p"]);
+  assert.ok(APP_HTML.includes('<input id="duration" type="text" value="自動" readonly>'));
   assert.ok(
     APP_HTML.includes(
-      `<input id="duration" type="number" min="${HIGGSFIELD_LIMITS.minDurationSec}" max="${HIGGSFIELD_LIMITS.maxDurationSec}" step="1" value="${HIGGSFIELD_DEFAULTS.durationSec}">`,
+      `<div id="durationNote" class="note">依每段字數決定，${HIGGSFIELD_LIMITS.minDurationSec}–${HIGGSFIELD_LIMITS.maxDurationSec} 秒</div>`,
     ),
   );
-  assert.ok(APP_HTML.includes('<input id="duration" type="number" min="2" max="30" step="1" value="5">'));
+  assert.ok(APP_HTML.includes('<div id="durationNote" class="note">依每段字數決定，2–30 秒</div>'));
+  assert.equal(APP_HTML.includes('type="number"'), false, "no number is typed anywhere in the page");
 
   // The wiring: the login or the credential is asked for in both paths, and the note stands where a price would.
   assert.equal(POPUP_JS.split("const auth = await credentialNow();").length - 1, 2, "asked for in both paths: single clip and batch");
@@ -1746,10 +1754,10 @@ test("popup, Higgsfield from the first open: the credential field is there, and 
   t.after(popup.close);
   const { $ } = popup;
 
-  // As installed: nothing to choose. The credential field, 5 s by default, the resolution a choice of three.
+  // As installed: nothing to choose. The credential field, the clip length automatic (brief 023), the resolution a choice of three.
   assert.equal($("provider"), undefined);
   assert.equal($("higgsfieldKeyField").hidden, false);
-  assert.equal($("duration").value, "5");
+  assert.equal($("duration").value, "自動");
   assert.deepEqual($("resolution").options.map((option) => option.value), ["480p", "720p", "1080p"]);
   assert.equal($("higgsfieldKeySaved").textContent, "尚未設定");
   assert.equal(Object.hasOwn(popup.storage, "apiKey"), false, "the shared video key of before is deleted, not kept out of sight");
@@ -1786,7 +1794,7 @@ test("popup, Higgsfield from the first open: the credential field is there, and 
     body: {
       provider: "higgsfield",
       apiKey: HF_CREDENTIAL,
-      request: { model: "alibaba/wan-3.0/text-to-video", prompt: "a cat walks in", durationSec: 5, resolution: "480p" },
+      request: { model: "alibaba/wan-3.0/text-to-video", prompt: "a cat walks in", durationSec: 2, resolution: "480p" },
     },
   }]);
   // A job the provider failed is shown as that, with its reason.
@@ -1814,7 +1822,7 @@ test("popup, Higgsfield from the first open: the credential field is there, and 
       provider: "higgsfield",
       apiKey: HF_CREDENTIAL,
       model: "alibaba/wan-3.0/text-to-video",
-      scenes: lazyScenes(text).map(({ prompt }) => ({ prompt, durationSec: 5, resolution: "1080p" })),
+      scenes: lazyScenes(text).map(({ prompt }) => ({ prompt, durationSec: secondsOf(prompt), resolution: "1080p" })),
     },
   }]);
   assert.equal(batches[0].body.scenes.length, 2);
@@ -1844,7 +1852,7 @@ test("popup, Higgsfield from the first open: the credential field is there, and 
   assert.equal(Object.hasOwn(popup.storage, "higgsfieldKey"), false);
 });
 
-test("popup, a Higgsfield install reopened: credential, clip length and resolution come back, and a finished clip shows whose bill it is", async (t) => {
+test("popup, a Higgsfield install reopened: credential and resolution come back (the stored clip length is kept but, since brief 023, not shown), and a finished clip shows whose bill it is", async (t) => {
   // As the popup of before brief 018 stored a Higgsfield setup: with the provider and the model it had chosen.
   const stored = {
     provider: "higgsfield",
@@ -1866,8 +1874,8 @@ test("popup, a Higgsfield install reopened: credential, clip length and resoluti
 
   assert.equal($("higgsfieldKey").value, HF_CREDENTIAL);
   assert.equal($("higgsfieldKeySaved").textContent, "已儲存 ••••9f3c");
-  // The length the user chose is kept: 5 s is where a fresh install starts, not a rule.
-  assert.equal($("duration").value, "12");
+  // Brief 023: the length the user once chose is still in storage (below), but the field says 自動 — a clip's length follows its text.
+  assert.equal($("duration").value, "自動");
   assert.equal($("resolution").value, "720p");
   // The provider and the model are no longer settings: their entries are deleted, everything else is as it was.
   assert.deepEqual(popup.storage, { duration: "12", resolution: "720p", higgsfieldKey: HF_CREDENTIAL, singleJob: stored.singleJob });
@@ -1900,7 +1908,7 @@ test("popup, a saved comfy provider is ignored: with a Higgsfield credential sto
   await popup.settle();
   assert.equal($("settingsView").hidden, true, "the credential is there: nothing to ask for");
   assert.deepEqual(popup.requests.filter((request) => request.path === "/generate").map((request) => request.body), [
-    { provider: "higgsfield", apiKey: HF_CREDENTIAL, request: { model: WAN, prompt: "a cat walks in", durationSec: 5, resolution: "480p" } },
+    { provider: "higgsfield", apiKey: HF_CREDENTIAL, request: { model: WAN, prompt: "a cat walks in", durationSec: 2, resolution: "480p" } },
   ]);
   assert.equal($("status").textContent, "failed：stopped by the test");
 
@@ -1914,7 +1922,7 @@ test("popup, a saved comfy provider is ignored: with a Higgsfield credential sto
   await $("startBatch").fire("click");
   await popup.settle();
   assert.deepEqual(popup.requests.filter((request) => request.path === "/batches").map((request) => request.body), [
-    { provider: "higgsfield", apiKey: HF_CREDENTIAL, model: WAN, scenes: lazyScenes(text).map(({ prompt }) => ({ prompt, durationSec: 5, resolution: "480p" })) },
+    { provider: "higgsfield", apiKey: HF_CREDENTIAL, model: WAN, scenes: lazyScenes(text).map(({ prompt }) => ({ prompt, durationSec: secondsOf(prompt), resolution: "480p" })) },
   ]);
 
   // Every request that generates names Higgsfield and carries its credential; the pika key went nowhere;
@@ -2116,7 +2124,7 @@ test("popup, fresh install: 製作影片 makes a plan with no key and no LLM, an
       provider: "higgsfield",
       apiKey: HF_CREDENTIAL,
       model: "alibaba/wan-3.0/text-to-video",
-      scenes: plan.scenes.map(({ prompt }) => ({ prompt, durationSec: 5, resolution: "480p" })),
+      scenes: plan.scenes.map(({ prompt }) => ({ prompt, durationSec: secondsOf(prompt), resolution: "480p" })),
     },
   }]);
   // No LLM was ever asked, and nothing that looks like an LLM setting went anywhere.
@@ -2584,7 +2592,7 @@ test("popup, Higgsfield 帳號: closing the settings stops the polling; Higgsfie
   await popup.settle();
   assert.equal($("settingsView").hidden, true, "nothing is asked for");
   assert.equal($("settingsNotice").textContent, "");
-  assert.deepEqual(generated, [{ provider: "higgsfield", request: { model: WAN, prompt: "a cat walks in", durationSec: 5, resolution: "480p" } }]);
+  assert.deepEqual(generated, [{ provider: "higgsfield", request: { model: WAN, prompt: "a cat walks in", durationSec: 2, resolution: "480p" } }]);
   assert.equal($("status").textContent, "failed：stop here", "the job's own outcome is what is shown");
   // A credential typed in while logged in is kept — and stays home: the login is still what generates.
   await $("openSettings").fire("click");
@@ -2729,17 +2737,17 @@ test("brief 018: usableSettings — a saved comfy provider, a local model, an LL
   assert.deepEqual(Object.keys(usableSettings(everything)), PERSISTED);
 });
 
-test("brief 018, popup: a clip length and a resolution left from another provider fall back to Higgsfield's defaults instead of failing every request", async (t) => {
+test("brief 018, popup: a clip length and a resolution left from another provider do not fail every request — the resolution falls back to Higgsfield's default, and the clip length is measured from the text (brief 023)", async (t) => {
   // pika allowed 1 s clips; a hand-edited or older install may hold a resolution Wan 3.0 does not have.
   const popup = await openPopup("stale-limits", { provider: "pika", duration: "1", resolution: "4k", higgsfieldKey: HF_CREDENTIAL, quickSingle: "1", mainText: "a cat walks in" }, failingServer());
   t.after(popup.close);
   const { $ } = popup;
-  assert.equal($("duration").value, "5");
+  assert.equal($("duration").value, "自動");
   assert.equal($("resolution").value, "480p");
   await $("makeVideo").fire("click");
   await popup.settle();
   assert.deepEqual(popup.requests.filter((request) => request.path === "/generate").map((request) => request.body), [
-    { provider: "higgsfield", apiKey: HF_CREDENTIAL, request: { model: WAN, prompt: "a cat walks in", durationSec: 5, resolution: "480p" } },
+    { provider: "higgsfield", apiKey: HF_CREDENTIAL, request: { model: WAN, prompt: "a cat walks in", durationSec: 2, resolution: "480p" } },
   ]);
   assert.equal($("status").textContent, "failed：stopped by the test", "the request went out: it was not stopped by a stale 1 s");
   assert.deepEqual(strayRequests(popup), []);
@@ -2765,7 +2773,7 @@ test("brief 018, popup: a plan and a batch saved by a local run are picked up as
   await $("startBatch").fire("click");
   await popup.settle();
   assert.deepEqual(popup.requests.filter((request) => request.path === "/batches").map((request) => request.body), [
-    { provider: "higgsfield", apiKey: HF_CREDENTIAL, model: WAN, scenes: scenes.map(({ prompt }) => ({ prompt, durationSec: 5, resolution: "480p" })) },
+    { provider: "higgsfield", apiKey: HF_CREDENTIAL, model: WAN, scenes: scenes.map(({ prompt }) => ({ prompt, durationSec: secondsOf(prompt), resolution: "480p" })) },
   ]);
   assert.equal(popup.requests.some((request) => request.method === "DELETE"), false);
   assert.deepEqual(strayRequests(popup), []);
@@ -2871,7 +2879,7 @@ test("popup, logged in and no credential anywhere: 製作影片 generates a clip
   // The server was asked, just before, whether it holds a login — and the clip went out without a credential.
   assert.deepEqual(popup.requests.slice(1), [
     { method: "GET", path: "/auth/status", body: undefined },
-    { method: "POST", path: "/generate", body: { provider: "higgsfield", request: { model: WAN, prompt: "a cat walks in", durationSec: 5, resolution: "480p" } } },
+    { method: "POST", path: "/generate", body: { provider: "higgsfield", request: { model: WAN, prompt: "a cat walks in", durationSec: 2, resolution: "480p" } } },
   ]);
   assert.equal(Object.hasOwn(generated[0], "apiKey"), false);
   assert.equal($("settingsView").hidden, true, "the settings did not open");
@@ -2904,7 +2912,7 @@ test("popup, logged in and no credential anywhere: 製作影片 generates a clip
     {
       method: "POST",
       path: "/batches",
-      body: { provider: "higgsfield", model: WAN, scenes: lazyScenes(text).map(({ prompt }) => ({ prompt, durationSec: 5, resolution: "480p" })) },
+      body: { provider: "higgsfield", model: WAN, scenes: lazyScenes(text).map(({ prompt }) => ({ prompt, durationSec: secondsOf(prompt), resolution: "480p" })) },
     },
   ]);
   assert.equal(Object.hasOwn(generated[1], "apiKey"), false);
@@ -2937,7 +2945,7 @@ test("popup, a credential saved from before and a login: the login generates and
   const popup = await openPopup("login-over-saved-key", stored, server, handTimers().globals);
   t.after(popup.close);
   const { $ } = popup;
-  const request = { model: WAN, prompt: "a cat walks in", durationSec: 5, resolution: "480p" };
+  const request = { model: WAN, prompt: "a cat walks in", durationSec: 2, resolution: "480p" };
   const make = async () => {
     await $("makeVideo").fire("click");
     await popup.settle();
@@ -3026,7 +3034,7 @@ test("popup, a server that cannot be asked about a login (an older one, another 
   await $("closeSettings").fire("click");
   await $("makeVideo").fire("click");
   await popup.settle();
-  assert.deepEqual(generated, [{ provider: "higgsfield", apiKey: HF_CREDENTIAL, request: { model: WAN, prompt: "a cat walks in", durationSec: 5, resolution: "480p" } }]);
+  assert.deepEqual(generated, [{ provider: "higgsfield", apiKey: HF_CREDENTIAL, request: { model: WAN, prompt: "a cat walks in", durationSec: 2, resolution: "480p" } }]);
   assert.equal($("settingsView").hidden, true, "with the credential there, the settings stay closed: nothing more is asked for");
   assert.deepEqual(strayRequests(popup), []);
 });
@@ -3341,7 +3349,7 @@ test("brief 020, popup: logged in, the settings load the account's models into t
   await $("closeSettings").fire("click");
   await $("makeVideo").fire("click");
   await popup.settle();
-  assert.deepEqual(generated, [{ provider: "higgsfield", request: { model: WAN, prompt: "a cat walks in", durationSec: 5, resolution: "480p" } }]);
+  assert.deepEqual(generated, [{ provider: "higgsfield", request: { model: WAN, prompt: "a cat walks in", durationSec: 2, resolution: "480p" } }]);
 
   // Choose one: stored under its own key, and sent — as the account's model, beside the request.
   $("higgsfieldModel").value = "kling-3.0";
@@ -3349,7 +3357,7 @@ test("brief 020, popup: logged in, the settings load the account's models into t
   assert.equal(popup.storage.higgsfieldModel, "kling-3.0");
   await $("makeVideo").fire("click");
   await popup.settle();
-  assert.deepEqual(generated[1], { provider: "higgsfield", request: { model: WAN, prompt: "a cat walks in", durationSec: 5, resolution: "480p" }, account: { model: "kling-3.0" } });
+  assert.deepEqual(generated[1], { provider: "higgsfield", request: { model: WAN, prompt: "a cat walks in", durationSec: 2, resolution: "480p" }, account: { model: "kling-3.0" } });
 
   // A chapter: the same choice, once, on the batch.
   $("quickSingle").checked = false;
@@ -3364,7 +3372,7 @@ test("brief 020, popup: logged in, the settings load the account's models into t
     provider: "higgsfield",
     model: WAN,
     account: { model: "kling-3.0" },
-    scenes: lazyScenes(text).map(({ prompt }) => ({ prompt, durationSec: 5, resolution: "480p" })),
+    scenes: lazyScenes(text).map(({ prompt }) => ({ prompt, durationSec: secondsOf(prompt), resolution: "480p" })),
   });
   for (const body of generated) {
     assert.equal(Object.hasOwn(body, "apiKey"), false);
@@ -3403,7 +3411,7 @@ test("brief 020, popup: not logged in, the model and the character image are not
   await $("closeSettings").fire("click");
   await $("makeVideo").fire("click");
   await popup.settle();
-  assert.deepEqual(generated, [{ provider: "higgsfield", apiKey: HF_CREDENTIAL, request: { model: WAN, prompt: "a cat walks in", durationSec: 5, resolution: "480p" } }]);
+  assert.deepEqual(generated, [{ provider: "higgsfield", apiKey: HF_CREDENTIAL, request: { model: WAN, prompt: "a cat walks in", durationSec: 2, resolution: "480p" } }]);
   assert.deepEqual(strayRequests(popup), []);
 
   // Logged in on a server from before brief 020: no such routes — said, in the settings, and nothing else breaks.
@@ -3485,7 +3493,7 @@ test("brief 020, popup: logged in, the confirm step shows 預計 X credits／剩
     { method: "GET", path: "/mcp/models", body: undefined },
     { method: "POST", path: "/split-lazy", body: { text, maxScenes: 21 } },
     { method: "GET", path: "/auth/status", body: undefined },
-    { method: "POST", path: "/quote", body: { scenes: scenes.map(({ prompt }) => ({ prompt, durationSec: 5 })) } },
+    { method: "POST", path: "/quote", body: { scenes: scenes.map(({ prompt }) => ({ prompt, durationSec: secondsOf(prompt) })) } },
     { method: "GET", path: "/credits", body: undefined },
   ]);
   assert.equal($("creditsNote").textContent, "預計 40 credits／剩餘 100");
@@ -3495,11 +3503,13 @@ test("brief 020, popup: logged in, the confirm step shows 預計 X credits／剩
   assert.deepEqual(generated, []);
   assert.equal(popup.requests.some((request) => request.path === "/batches" || request.path === "/generate"), false);
 
-  // Another clip length, another model: back from the settings the plan is quoted again, for what it now is.
+  // Another model: back from the settings the plan is quoted again, for what it now is. Brief 023: a clip length
+  // typed into the display (a browser does not allow it; the stub does) changes nothing — not the quote, not storage.
   await $("openSettings").fire("click");
   await popup.settle();
   $("duration").value = "8";
   await $("duration").fire("change");
+  assert.equal(Object.hasOwn(popup.storage, "duration"), false, "nothing typed there is saved");
   $("higgsfieldModel").value = "kling-3.0";
   await $("higgsfieldModel").fire("change");
   tools.quote = 96;
@@ -3509,7 +3519,7 @@ test("brief 020, popup: logged in, the confirm step shows 預計 X credits／剩
   await popup.settle();
   assert.deepEqual(popup.requests.slice(before), [
     { method: "GET", path: "/auth/status", body: undefined },
-    { method: "POST", path: "/quote", body: { scenes: scenes.map(({ prompt }) => ({ prompt, durationSec: 8 })), account: { model: "kling-3.0" } } },
+    { method: "POST", path: "/quote", body: { scenes: scenes.map(({ prompt }) => ({ prompt, durationSec: secondsOf(prompt) })), account: { model: "kling-3.0" } } },
     { method: "GET", path: "/credits", body: undefined },
   ]);
   // Not enough: a warning, in words — and 開始生成 is as free as it was.
@@ -3606,7 +3616,7 @@ test("brief 020, popup: a character image is uploaded from the settings, turns i
   const popup = await openPopup("character", { quickSingle: "1", mainText: "a cat walks in" }, toolServer(account, tools, generated), handTimers().globals);
   t.after(popup.close);
   const { $ } = popup;
-  const request = { model: WAN, prompt: "a cat walks in", durationSec: 5, resolution: "480p" };
+  const request = { model: WAN, prompt: "a cat walks in", durationSec: 2, resolution: "480p" };
 
   await $("openSettings").fire("click");
   await popup.settle();
@@ -3689,7 +3699,7 @@ test("brief 020, popup: a character image is uploaded from the settings, turns i
 
 test("brief 020, the wiring: what the login is told goes through accountFields in both places a request is built, and the quote reads the same fields", () => {
   assert.equal(POPUP_JS.split("...accountFields(),").length - 1, 2, "single clip and batch");
-  assert.match(POPUP_JS, /buildQuoteBody\(chapter\.scenes, \{ duration: \$\("duration"\)\.value, \.\.\.accountFields\(\) \}\)/);
+  assert.match(POPUP_JS, /buildQuoteBody\(chapter\.scenes, accountFields\(\)\)/);
   assert.match(POPUP_JS, /return \{ accountModel: \$\(MODEL_ID\)\.value, characterImage: \$\("useCharacter"\)\.checked \};/);
   assert.match(POPUP_JS, /\.\.\.\(built\[0\]\.account \? \{ account: built\[0\]\.account \} : \{\}\),/);
   // The page never names a route of the account's tools itself, and never builds `account` by hand.
@@ -3793,8 +3803,8 @@ test("brief 021, the markup and the wiring: 全部重生 sits next to 開始生�
   // One operation at a time, through batchOp — like 開始生成, which still starts from its one place.
   assert.equal(POPUP_JS.split("batchOp(regenerateAll)").length - 1, 1);
   assert.equal(POPUP_JS.split("batchOp(startBatch)").length - 1, 1);
-  // The existing client call, in two places — one scene's 重生, and the loop: no new route, no new call.
-  assert.equal(POPUP_JS.split("await regenerateScene(base, id, scene.id, { prompt").length - 1, 2);
+  // The existing client call, in two places — one scene's 重生, and the loop: no new route, no new call. (Brief 023: both send `retryBody` — the prompt and the length it measures.)
+  assert.equal(POPUP_JS.split("await regenerateScene(base, id, scene.id, retryBody(").length - 1, 2);
   assert.equal(POPUP_JS.split("regenerateScene(").length - 1, 2);
   assert.equal(API_JS_SOURCE.includes("regenerateAll"), false, "api.js is as it was");
 
@@ -3910,11 +3920,11 @@ test("brief 021, popup: one click sends every failed scene again with what its t
   const before = popup.requests.length;
   const clicked = $("regenerateAll").fire("click");
   await popup.settle();
-  // One request per failed scene, in the order of the plan, each with the current text and nothing else.
+  // One request per failed scene, in the order of the plan, each with the current text and the clip length that text measures (brief 023) — nothing else.
   assert.deepEqual(popup.requests.slice(before), [
-    { method: "POST", path: "/batches/batch-r/scenes/s2", body: { prompt: rewritten } },
-    { method: "POST", path: "/batches/batch-r/scenes/s4", body: { prompt: "Prompt 4, as first written." } },
-    { method: "POST", path: "/batches/batch-r/scenes/s5", body: { prompt: "Prompt 5, as first written." } },
+    { method: "POST", path: "/batches/batch-r/scenes/s2", body: { prompt: rewritten, durationSec: 2 } },
+    { method: "POST", path: "/batches/batch-r/scenes/s4", body: { prompt: "Prompt 4, as first written.", durationSec: 2 } },
+    { method: "POST", path: "/batches/batch-r/scenes/s5", body: { prompt: "Prompt 5, as first written.", durationSec: 2 } },
   ]);
   // While they went out: progress k/N, every button of the batch held, and the label counting down.
   assert.deepEqual(during, [
@@ -3955,7 +3965,7 @@ test("brief 021, popup: one click sends every failed scene again with what its t
   // Again: now it is that one scene only.
   const second = $("regenerateAll").fire("click");
   await popup.settle();
-  assert.deepEqual(popup.requests.slice(before + 5), [{ method: "POST", path: "/batches/batch-r/scenes/s4", body: { prompt: "Prompt 4, as first written." } }]);
+  assert.deepEqual(popup.requests.slice(before + 5), [{ method: "POST", path: "/batches/batch-r/scenes/s4", body: { prompt: "Prompt 4, as first written.", durationSec: 2 } }]);
   assert.equal(during.at(-1).progress, "重生 1/1…");
   Object.assign(state.scenes[3], done("s4"), { error: undefined });
   await timers.fire();
@@ -3997,8 +4007,8 @@ test("brief 021, popup: a scene that cannot be sent again — refused by the ser
   await popup.settle();
   // The first is refused; the second still goes; the third has nothing to send, and is not sent.
   assert.deepEqual(popup.requests.slice(before), [
-    { method: "POST", path: "/batches/batch-r/scenes/s2", body: { prompt: "Prompt 2, as first written." } },
-    { method: "POST", path: "/batches/batch-r/scenes/s4", body: { prompt: "Prompt 4, as first written." } },
+    { method: "POST", path: "/batches/batch-r/scenes/s2", body: { prompt: "Prompt 2, as first written.", durationSec: 2 } },
+    { method: "POST", path: "/batches/batch-r/scenes/s4", body: { prompt: "Prompt 4, as first written.", durationSec: 2 } },
   ]);
   const unsent2 = `failed：${IP_REJECTED}\n重生沒有送出：HTTP 429: the account's queue is full`;
   const unsent5 = `failed：${NSFW_REJECTED}\n重生沒有送出：prompt 是空的`;
@@ -4023,7 +4033,7 @@ test("brief 021, popup: a scene that cannot be sent again — refused by the ser
   sceneRow(popup, 2).prompt.value = "A rewritten second scene.";
   const single = sceneRow(popup, 2).action.fire("click");
   await popup.settle();
-  assert.deepEqual(popup.requests.slice(before + 4), [{ method: "POST", path: "/batches/batch-r/scenes/s2", body: { prompt: "A rewritten second scene." } }]);
+  assert.deepEqual(popup.requests.slice(before + 4), [{ method: "POST", path: "/batches/batch-r/scenes/s2", body: { prompt: "A rewritten second scene.", durationSec: 2 } }]);
   assert.deepEqual([2, 5].map((n) => sceneRow(popup, n).status.textContent), ["queued", `failed：${NSFW_REJECTED}`]);
   Object.assign(state.scenes[1], done("s2"));
   await timers.fire();
@@ -4035,7 +4045,7 @@ test("brief 021, popup: a scene that cannot be sent again — refused by the ser
   sceneRow(popup, 5).prompt.value = "A fifth scene, written anew.";
   const last = $("regenerateAll").fire("click");
   await popup.settle();
-  assert.deepEqual(popup.requests.at(-1), { method: "POST", path: "/batches/batch-r/scenes/s5", body: { prompt: "A fifth scene, written anew." } });
+  assert.deepEqual(popup.requests.at(-1), { method: "POST", path: "/batches/batch-r/scenes/s5", body: { prompt: "A fifth scene, written anew.", durationSec: 2 } });
   Object.assign(state.scenes[4], done("s5"), { error: undefined });
   await timers.fire();
   await last;
@@ -4052,7 +4062,7 @@ import { LAZY_CHARS_PER_SCENE_RANGE as SERVER_LAZY_RANGE, LAZY_PROMPT_OVERHEAD a
 
 const BACKGROUND_JS = readFileSync(new URL("../background.js", import.meta.url), "utf8");
 
-/** Every id app.html declared as the full page of brief 020 (v15), in document order. The side panel is the same document. */
+/** Every id app.html declared as the full page of brief 020 (v15), in document order. The side panel is the same document. Brief 023 added one: `durationNote`. */
 const APP_IDS = [
   "openSettings", "mainView", "serverDown", "serverDownText", "serverDownSettings", "serverHost", "mainText", "grabFull", "grab", "textCount",
   "grabStatus", "quickSingle", "modeNote", "videoAdvanced", "notes", "estimate", "makeVideo", "singleArea", "status", "cost", "result",
@@ -4060,21 +4070,21 @@ const APP_IDS = [
   "chapterStatus", "chapterResult", "settingsView", "closeSettings", "settingsNotice", "serverUrl", "checkHealth", "healthResult",
   "higgsfieldAccount", "accountStatus", "accountLogin", "accountLogout", "accountNote", "higgsfieldTools", "higgsfieldModel",
   "higgsfieldModelNote", "characterFile", "characterRemove", "characterStatus", "useCharacter", "higgsfieldKeyField", "higgsfieldKey",
-  "higgsfieldKeySaved", "higgsfieldKeyClear", "higgsfieldNote", "lazyNote", "settingsAdvanced", "duration", "resolution",
+  "higgsfieldKeySaved", "higgsfieldKeyClear", "higgsfieldNote", "lazyNote", "settingsAdvanced", "duration", "durationNote", "resolution",
 ];
 
-test("brief 022, app.html is the side panel's document: the ids and storage keys of the full page, unchanged, and CSS that fits a panel about 400 px wide", () => {
-  assert.deepEqual([...APP_HTML.matchAll(/ id="([^"]+)"/g)].map(([, id]) => id), APP_IDS, "no id added, removed, renamed or moved");
+test("brief 022, app.html is the side panel's document: the ids and storage keys of the full page, unchanged (but for the one note brief 023 added), and CSS that fits a panel about 400 px wide", () => {
+  assert.deepEqual([...APP_HTML.matchAll(/ id="([^"]+)"/g)].map(([, id]) => id), APP_IDS, "no id removed, renamed or moved — and none added but durationNote");
   assert.equal(new Set(APP_IDS).size, APP_IDS.length);
   // What is kept in chrome.storage.local goes by the same names: the fields, the plan, the last clip, the noted tab.
   assert.deepEqual(PERSISTED, ["serverUrl", "higgsfieldKey", "duration", "resolution", "higgsfieldModel", "useCharacter", "mainText", "notes", "quickSingle"]);
   assert.match(POPUP_JS, /\nconst CHAPTER_KEY = "chapterDraft";\nconst SINGLE_KEY = "singleJob";\n/);
   assert.match(POPUP_JS, /\nconst SOURCE_TAB_KEY = "sourceTab";\n/);
-  // No field was added for the scene size (it is read from the model, never typed) and the clip is 5 s by default, as before.
+  // No field was added for the scene size (it is read from the model, never typed) and none for the clip length (brief 023: measured from the text — its element is a read-only display).
   assert.equal(APP_HTML.split("<input").length - 1, 6);
   assert.equal(APP_HTML.split("<textarea").length - 1, 2);
   assert.equal(APP_HTML.split("<select").length - 1, 2);
-  assert.match(APP_HTML, /<input id="duration" type="number" min="2" max="30" step="1" value="5">/);
+  assert.match(APP_HTML, /<input id="duration" type="text" value="自動" readonly>/);
 
   const [, style] = APP_HTML.match(/<style>([\s\S]*?)<\/style>/);
   // One rule for the narrow panel — it applies at 400 px and well under it.
@@ -4373,7 +4383,7 @@ test("brief 022, accountModels and promptMaxFor: a model's own prompt limit is k
   assert.deepEqual(buildLazySplitBody("夜色很深。", promptMaxFor(models, "kling-3.0")), { text: "夜色很深。", maxScenes: 21, charsPerScene: 1815 });
 });
 
-test("brief 022, popup: a plan is sized by the chosen model's prompt limit — fewer, fuller scenes; no limit or no login leaves the body as it was; 20 scenes is still the most; the clip stays 5 s", async (t) => {
+test("brief 022, popup: a plan is sized by the chosen model's prompt limit — fewer, fuller scenes; no limit or no login leaves the body as it was; 20 scenes is still the most; the clip length follows each scene's text (brief 023)", async (t) => {
   const account = { authenticated: true };
   const tools = {
     models: [
@@ -4414,9 +4424,12 @@ test("brief 022, popup: a plan is sized by the chosen model's prompt limit — f
   for (const n of [1, 15, 30]) {
     assert.ok(kling.prompts.join("\n").includes(`第${n}幕。`), `第${n}幕`);
   }
-  // The clip length is not what changed: 5 s in the field, and 5 s in what is quoted for the plan.
-  assert.equal($("duration").value, "5");
-  assert.deepEqual(kling.asked.find((request) => request.path === "/quote").body, { scenes: kling.prompts.map((prompt) => ({ prompt, durationSec: 5 })), account: { model: "kling-3.0" } });
+  // Brief 023: the clip length follows the size. Scenes filled to a 2000-character limit are 30 s clips (the last,
+  // 782 characters, 17 s) — said under the field, which itself only says 自動 — and that is what is quoted for the plan.
+  assert.equal($("duration").value, "自動");
+  assert.deepEqual(kling.prompts.map(secondsOf), [30, 30, 30, 17]);
+  assert.equal($("durationNote").textContent, "依每段字數決定，2–30 秒。目前的分鏡：每段 17–30 秒");
+  assert.deepEqual(kling.asked.find((request) => request.path === "/quote").body, { scenes: kling.prompts.map((prompt) => ({ prompt, durationSec: secondsOf(prompt) })), account: { model: "kling-3.0" } });
 
   // A model that reports no limit: nothing about size goes out, and the plan is the one of before — 20 scenes, the rest left out.
   const wan = await planWith("wan-3.0", text);
@@ -4480,6 +4493,297 @@ test("brief 022, popup: a plan is sized by the chosen model's prompt limit — f
       assert.ok(Number.isInteger(body.charsPerScene) && body.charsPerScene >= SERVER_LAZY_RANGE.min && body.charsPerScene <= SERVER_LAZY_RANGE.max, String(body.charsPerScene));
     }
   }
+});
+
+// ---- Brief 023: a clip is as long as its scene's text asks for ---------------------------------------
+
+import { CHARS_PER_SECOND, DURATION_NOTE, LAZY_CHARS_PER_SCENE as POPUP_LAZY_CHARS, describeDurations } from "../api.js";
+
+/** One paragraph of `count` characters, starting with `lead` and ending in a full stop. */
+const paragraphOf = (count, lead) => lead + "景".repeat(count - lead.length - 1) + "。";
+
+test("brief 023, durationForChars: one second per 48 characters, rounded up to whole seconds, never under 2 or over 30 — and no duration from what is not a count", () => {
+  // The rate is the setting this replaces: 240 characters a scene, 5 s a clip.
+  assert.equal(CHARS_PER_SECOND, 48);
+  assert.equal(CHARS_PER_SECOND, POPUP_LAZY_CHARS / POPUP_HIGGSFIELD_LIMITS.defaultDurationSec);
+  assert.equal(POPUP_LAZY_CHARS / POPUP_HIGGSFIELD_LIMITS.defaultDurationSec, 240 / 5);
+  assert.equal(durationForChars(240), 5);
+  // Rounded up, in whole seconds.
+  for (const [chars, seconds] of [[97, 3], [144, 3], [145, 4], [192, 4], [193, 5], [239, 5], [241, 6], [480, 10], [481, 11], [1000, 21], [240.5, 6]]) {
+    assert.equal(durationForChars(chars), seconds, String(chars));
+  }
+  // A short text is still a clip: 2 s, the shortest Higgsfield makes.
+  for (const chars of [0, 1, 14, 47, 48, 49, 95, 96]) {
+    assert.equal(durationForChars(chars), 2, String(chars));
+  }
+  // A long one stops at 30 s, the longest.
+  for (const [chars, seconds] of [[1392, 29], [1393, 30], [1440, 30], [1441, 30], [2000, 30], [52_000, 30], [Number.MAX_SAFE_INTEGER, 30]]) {
+    assert.equal(durationForChars(chars), seconds, String(chars));
+  }
+  // A lazy scene of the default size: 240 characters of text and the shot description — 425 in all, 9 s.
+  assert.equal(durationForChars(POPUP_LAZY_CHARS + LAZY_PROMPT_OVERHEAD), 9);
+  // Every length is a whole number of seconds Higgsfield takes, and a longer text never gets a shorter clip.
+  let last = 0;
+  for (let chars = 0; chars <= 3000; chars += 1) {
+    const seconds = durationForChars(chars);
+    assert.ok(Number.isInteger(seconds) && seconds >= HIGGSFIELD_LIMITS.minDurationSec && seconds <= HIGGSFIELD_LIMITS.maxDurationSec, `${chars} → ${seconds}`);
+    assert.ok(seconds >= last, `${chars} → ${seconds} after ${last}`);
+    last = seconds;
+  }
+  // What is not a count gives no duration — nothing is made up, not even the default.
+  for (const bad of ["240", "", "abc", Number.NaN, Infinity, -Infinity, -1, -0.5, null, undefined, {}, [], [240], true, 240n]) {
+    assert.equal(durationForChars(bad), undefined, String(bad));
+  }
+  assert.equal(durationForChars(), undefined);
+  // A request built with a measured length carries it; one built with no length carries none (the adapter's default applies).
+  assert.equal(buildLoginGenerateBody({ prompt: "rain", duration: durationForChars(240) }).request.durationSec, 5);
+  assert.equal(Object.hasOwn(buildLoginGenerateBody({ prompt: "rain", duration: durationForChars("240") }).request, "durationSec"), false);
+});
+
+test("brief 023, the note under 每段秒數（自動）: the rule while there is no plan, and the shortest and longest clip of the plan once there is one", () => {
+  assert.equal(DURATION_NOTE, "依每段字數決定，2–30 秒");
+  assert.equal(DURATION_NOTE, `依每段字數決定，${HIGGSFIELD_LIMITS.minDurationSec}–${HIGGSFIELD_LIMITS.maxDurationSec} 秒`);
+  // The same words as the markup starts with.
+  assert.ok(APP_HTML.includes(`<div id="durationNote" class="note">${DURATION_NOTE}</div>`));
+  for (const none of [[], undefined, null, "scenes", [{ prompt: "no length" }], [{ duration: "5" }, { duration: Number.NaN }, null]]) {
+    assert.equal(describeDurations(none), DURATION_NOTE, JSON.stringify(none));
+  }
+  assert.equal(describeDurations([{ duration: 9 }, { duration: 4 }, { duration: 30 }]), "依每段字數決定，2–30 秒。目前的分鏡：每段 4–30 秒");
+  assert.equal(describeDurations([{ duration: 9 }, { duration: 9 }]), "依每段字數決定，2–30 秒。目前的分鏡：每段 9 秒", "one length is said once");
+  assert.equal(describeDurations([{ duration: 2 }]), "依每段字數決定，2–30 秒。目前的分鏡：每段 2 秒");
+  // A scene that was not measured is not counted, and does not hide the others.
+  assert.equal(describeDurations([{ duration: 7 }, { prompt: "no length" }, { duration: 3 }]), "依每段字數決定，2–30 秒。目前的分鏡：每段 3–7 秒");
+});
+
+test("brief 023, buildQuoteBody: a scene is quoted at its own length; the one length of the fields is only for a scene that has none", () => {
+  const scenes = [{ prompt: "rain at dusk", duration: 4 }, { prompt: "a stone bridge", duration: 30 }, { prompt: "no length of its own" }];
+  assert.deepEqual(buildQuoteBody(scenes, { duration: "8" }), {
+    scenes: [{ prompt: "rain at dusk", durationSec: 4 }, { prompt: "a stone bridge", durationSec: 30 }, { prompt: "no length of its own", durationSec: 8 }],
+  });
+  // As the popup calls it: no length in the fields at all.
+  assert.deepEqual(buildQuoteBody(scenes, { accountModel: "kling-3.0" }), {
+    scenes: [{ prompt: "rain at dusk", durationSec: 4 }, { prompt: "a stone bridge", durationSec: 30 }, { prompt: "no length of its own" }],
+    account: { model: "kling-3.0" },
+  });
+  assert.deepEqual(buildQuoteBody(scenes.slice(0, 2), undefined).scenes.map((scene) => scene.durationSec), [4, 30]);
+  // A scene's own length is validated like any other: nothing Higgsfield would refuse is quoted.
+  assert.throws(() => buildQuoteBody([{ prompt: "rain", duration: 45 }], {}), /每段秒數必須在 2 到 30 秒之間/);
+  assert.throws(() => buildQuoteBody([{ prompt: "rain", duration: 1 }], { duration: "5" }), /每段秒數必須在 2 到 30 秒之間/);
+});
+
+test("brief 023, the markup and the wiring: 每段秒數（自動） is a read-only display — popup.js never reads it, restores it or saves it; 解析度 is as it was", () => {
+  const fold = APP_HTML.match(/<details id="settingsAdvanced">([\s\S]*?)<\/details>/)[1];
+  // The label says it is automatic; the field cannot be typed in; the note under it says the rule.
+  assert.match(fold, /<label for="duration">每段秒數（自動）<\/label>\s*<input id="duration" type="text" value="自動" readonly>\s*<div id="durationNote" class="note">依每段字數決定，2–30 秒<\/div>/);
+  assert.equal(/每段秒數(?!（自動）)/.test(fold), false, "the label is never without （自動）");
+  // No field was added in its place: the fold holds that one input and the resolution's select, as before.
+  assert.equal(fold.split("<input").length - 1, 1);
+  assert.equal(fold.split("<select").length - 1, 1);
+  assert.equal(fold.split("<textarea").length - 1, 0);
+  assert.equal(APP_HTML.split(" readonly").length - 1, 1);
+  // 解析度: unchanged, and still the owner's to choose.
+  assert.match(fold, /<label>解析度\s*<select id="resolution">\s*<option value="480p" selected>480p<\/option>\s*<option value="720p">720p<\/option>\s*<option value="1080p">1080p<\/option>\s*<\/select>\s*<\/label>/);
+  assert.equal(/<select id="resolution"[^>]*(disabled|readonly)/.test(APP_HTML), false);
+  assert.equal(POPUP_JS.split('resolution: $("resolution").value,').length - 1, 2, "single clip and batch still send the chosen resolution");
+
+  // popup.js: the element is only ever written to through its note. Its value is never read — not for a request, not for a quote.
+  assert.equal(/\$\("duration"\)/.test(POPUP_JS), false);
+  assert.equal(/\$\(DURATION_ID\)/.test(POPUP_JS), false);
+  assert.equal(POPUP_JS.split("DURATION_ID").length - 1, 5, "its declaration, one comment, the two places it is skipped (restore, save), and its note");
+  assert.equal(POPUP_JS.split("if (key === DURATION_ID) {\n").length - 1, 2);
+  assert.match(POPUP_JS, /\nconst DURATION_ID = "duration";\n/);
+  assert.match(POPUP_JS, /show\(\$\(`\$\{DURATION_ID\}Note`\), describeDurations\(chapter\.planned \? chapter\.scenes : \[\]\)\);/);
+  // The three places a length goes out, each measured from a prompt: the single clip, a scene of a batch, a retry.
+  assert.match(POPUP_JS, /duration: durationForChars\(prompt\.length\),/);
+  assert.match(POPUP_JS, /duration: scene\.duration,/);
+  assert.match(POPUP_JS, /return \{ prompt, durationSec: durationForChars\(prompt\.length\) \};/);
+  assert.equal(POPUP_JS.split("scene.duration = ").length - 1, 1, "a scene's length is set in one place: measure()");
+  assert.match(POPUP_JS, /scene\.duration = durationForChars\(scene\.prompt\.length\);/);
+  // The key keeps its place in the list of stored fields (an id in it is never renamed), and is not retired either.
+  assert.ok(PERSISTED.includes("duration"));
+  assert.equal(RETIRED_KEYS.includes("duration"), false);
+});
+
+test("brief 023, popup: each scene of a plan carries its own length — in the quote, in the batch, and in the note under the field; an edited prompt is measured again; the field itself cannot change anything", async (t) => {
+  const account = { authenticated: true };
+  const tools = { models: [], quote: 40, balance: 100 };
+  const generated = [];
+  const popup = await openPopup("auto-duration", { duration: "12" }, toolServer(account, tools, generated), handTimers().globals);
+  t.after(popup.close);
+  const { $ } = popup;
+
+  // Before any plan: the field says 自動 — not the 12 s an earlier version stored — and the note says the rule.
+  assert.equal($("duration").value, "自動");
+  assert.equal($("durationNote").textContent, "依每段字數決定，2–30 秒");
+  assert.deepEqual(popup.storage, { duration: "12" }, "what was stored is left alone");
+
+  // Three scenes of three sizes: the chunker's own cut of this text.
+  const text = [paragraphOf(230, "第一幕。"), paragraphOf(30, "第二幕。"), paragraphOf(230, "第三幕。")].join("\n\n");
+  const scenes = lazyScenes(text);
+  assert.deepEqual(scenes.map(({ prompt }) => prompt.length), [420, 216, 411]);
+  $("mainText").value = text;
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  assert.equal($("planHeader").textContent, "3 段・費用以 Higgsfield 帳單為準");
+  // The quote: one length per scene, each from its own prompt — 420 characters are 9 s, 216 are 5 s, 411 are 9 s.
+  const quoted = popup.requests.filter((request) => request.path === "/quote");
+  assert.deepEqual(quoted.map((request) => request.body), [
+    { scenes: [{ prompt: scenes[0].prompt, durationSec: 9 }, { prompt: scenes[1].prompt, durationSec: 5 }, { prompt: scenes[2].prompt, durationSec: 9 }] },
+  ]);
+  // The note under the field now says what this plan's clips are.
+  assert.equal($("durationNote").textContent, "依每段字數決定，2–30 秒。目前的分鏡：每段 5–9 秒");
+  assert.equal($("duration").value, "自動");
+  // The length is not stored with the plan (it is what the prompt measures), and the old setting is not written over.
+  assert.deepEqual(popup.storage.chapterDraft.scenes.map((scene) => Object.keys(scene)), [["title", "prompt", "id"], ["title", "prompt", "id"], ["title", "prompt", "id"]]);
+  assert.equal(popup.storage.duration, "12");
+
+  // The owner tries the field anyway (a browser does not let them; the stub does): nothing is saved, nothing changes.
+  $("duration").value = "8";
+  await $("duration").fire("input");
+  await $("duration").fire("change");
+  assert.equal(popup.storage.duration, "12", "not written over");
+  assert.equal($("durationNote").textContent, "依每段字數決定，2–30 秒。目前的分鏡：每段 5–9 秒");
+
+  // The owner rewrites the short scene into a long one, and trims the first: the note follows as they type.
+  const long = "雨".repeat(1000);
+  sceneRow(popup, 2).prompt.value = long;
+  await sceneRow(popup, 2).prompt.fire("input");
+  assert.equal($("durationNote").textContent, "依每段字數決定，2–30 秒。目前的分鏡：每段 9–21 秒");
+  sceneRow(popup, 1).prompt.value = "A lantern keeper walks into heavy rain.";
+  await sceneRow(popup, 1).prompt.fire("input");
+  assert.equal($("durationNote").textContent, "依每段字數決定，2–30 秒。目前的分鏡：每段 2–21 秒");
+
+  // 開始生成: the batch carries each scene's own length, measured from the prompt as it is now — and the chosen resolution.
+  $("resolution").value = "720p";
+  await $("resolution").fire("change");
+  await $("startBatch").fire("click");
+  await popup.settle();
+  assert.deepEqual(generated, [{
+    provider: "higgsfield",
+    model: WAN,
+    scenes: [
+      { prompt: "A lantern keeper walks into heavy rain.", durationSec: 2, resolution: "720p" },
+      { prompt: long, durationSec: 21, resolution: "720p" },
+      { prompt: scenes[2].prompt, durationSec: 9, resolution: "720p" },
+    ],
+  }]);
+  // Not one global value: nothing that went out carried the 8 that was typed, or the 12 that was stored.
+  for (const { path, body } of popup.requests) {
+    for (const scene of body?.scenes ?? []) {
+      assert.equal(scene.durationSec, secondsOf(scene.prompt), `${path}: ${scene.prompt.length} characters`);
+      assert.equal(scene.durationSec === 8 || scene.durationSec === 12, false, path);
+    }
+  }
+  assert.equal(popup.storage.duration, "12");
+  assert.deepEqual(strayRequests(popup), []);
+});
+
+test("brief 023, popup: a plan edited through its textareas without an input event (pasted by a script, restored by the browser) is still measured when it is sent", async (t) => {
+  const generated = [];
+  const popup = await openPopup("auto-duration-sync", { higgsfieldKey: HF_CREDENTIAL }, toolServer({ authenticated: false }, {}, generated), handTimers().globals);
+  t.after(popup.close);
+  const { $ } = popup;
+  $("mainText").value = chapterOf(2);
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  assert.equal($("durationNote").textContent, "依每段字數決定，2–30 秒。目前的分鏡：每段 8–9 秒", "390 characters and 381: 9 s and 8 s");
+  const long = "雪".repeat(1393);
+  sceneRow(popup, 2).prompt.value = long; // no input event
+  await $("startBatch").fire("click");
+  await popup.settle();
+  assert.deepEqual(generated[0].scenes.map((scene) => [scene.prompt.length, scene.durationSec]), [[390, 9], [1393, 30]]);
+  assert.equal($("durationNote").textContent, "依每段字數決定，2–30 秒。目前的分鏡：每段 9–30 秒");
+});
+
+test("brief 023, popup: 重生 and 全部重生 measure the prompt again — an edited scene is sent with the length its new text asks for", async (t) => {
+  const timers = handTimers();
+  const state = { scenes: [failed("s1"), done("s2"), failed("s3", NSFW_REJECTED), failed("s4")], stitched: true };
+  const popup = await openPopup("retry-measured", { higgsfieldKey: HF_CREDENTIAL, chapterDraft: savedBatch(4) }, serverWith(retryRoutes(state)), timers.globals);
+  t.after(popup.close);
+  const { $ } = popup;
+  const retries = () => popup.requests.filter((request) => request.method === "POST" && request.path.startsWith("/batches/batch-r/scenes/"));
+
+  // A plan brought back from storage has no lengths in it: they are measured from its prompts (27 characters each: 2 s).
+  assert.equal($("chapterStatus").textContent, "完成：已合併 1/4 段");
+  assert.equal($("durationNote").textContent, "依每段字數決定，2–30 秒。目前的分鏡：每段 2 秒");
+
+  // 重生, one scene, its prompt rewritten at length: 500 characters are 11 s — not the 2 s of the text it replaces.
+  const longer = "A lantern keeper of my own invention. ".repeat(14).slice(0, 500);
+  assert.equal(longer.length, 500);
+  sceneRow(popup, 1).prompt.value = longer;
+  const one = sceneRow(popup, 1).action.fire("click");
+  await popup.settle();
+  assert.deepEqual(retries(), [{ method: "POST", path: "/batches/batch-r/scenes/s1", body: { prompt: longer, durationSec: 11 } }]);
+  assert.equal($("durationNote").textContent, "依每段字數決定，2–30 秒。目前的分鏡：每段 2–11 秒");
+  Object.assign(state.scenes[0], done("s1"), { error: undefined });
+  await timers.fire();
+  await one;
+  await popup.settle();
+  assert.equal($("chapterStatus").textContent, "完成：已合併 2/4 段");
+
+  // 全部重生: the two that are still failed, each with what its textarea says now — one rewritten past the 30 s a clip can be, one as it was.
+  const longest = "雨".repeat(2000);
+  sceneRow(popup, 3).prompt.value = longest;
+  const all = $("regenerateAll").fire("click");
+  await popup.settle();
+  assert.deepEqual(retries().slice(1), [
+    { method: "POST", path: "/batches/batch-r/scenes/s3", body: { prompt: longest, durationSec: 30 } },
+    { method: "POST", path: "/batches/batch-r/scenes/s4", body: { prompt: "Prompt 4, as first written.", durationSec: 2 } },
+  ]);
+  assert.equal($("durationNote").textContent, "依每段字數決定，2–30 秒。目前的分鏡：每段 2–30 秒");
+  Object.assign(state.scenes[2], done("s3"), { error: undefined });
+  Object.assign(state.scenes[3], done("s4"), { error: undefined });
+  await timers.fire();
+  await all;
+  await popup.settle();
+  assert.equal($("chapterStatus").textContent, "完成：已合併 4/4 段");
+  // Shortened again and sent once more: the length goes down with the text.
+  sceneRow(popup, 3).prompt.value = "雨".repeat(100);
+  const again = sceneRow(popup, 3).action.fire("click");
+  await popup.settle();
+  assert.deepEqual(retries().at(-1), { method: "POST", path: "/batches/batch-r/scenes/s3", body: { prompt: "雨".repeat(100), durationSec: 3 } });
+  Object.assign(state.scenes[2], done("s3"));
+  await timers.fire();
+  await again;
+  await popup.settle();
+  // Every retry named a whole number of seconds Higgsfield takes, and no retry made a new batch.
+  for (const { body } of retries()) {
+    assert.ok(Number.isInteger(body.durationSec) && body.durationSec >= 2 && body.durationSec <= 30, String(body.durationSec));
+  }
+  assert.equal(popup.requests.some((request) => line(request) === "POST /batches"), false);
+  assert.deepEqual(strayRequests(popup), []);
+});
+
+test("brief 023, popup: the single clip is measured too — the text that is sent (its first 2000 characters) and 補充說明 both count", async (t) => {
+  const generated = [];
+  const popup = await openPopup("single-measured", { higgsfieldKey: HF_CREDENTIAL, quickSingle: "1", duration: "12" }, toolServer({ authenticated: false }, {}, generated), handTimers().globals);
+  t.after(popup.close);
+  const { $ } = popup;
+  const make = async (text, notes = "") => {
+    $("mainText").value = text;
+    $("notes").value = notes;
+    await $("makeVideo").fire("click");
+    await popup.settle();
+    return generated.at(-1).request;
+  };
+  // 240 characters: 5 s — the old default, now because of the text and not because of a setting (12 s is what storage holds).
+  const scene = paragraphOf(240, "夜色很深。");
+  assert.deepEqual(await make(scene), { model: WAN, prompt: scene, durationSec: 5, resolution: "480p" });
+  // A line: the shortest clip.
+  assert.equal((await make("a cat walks in")).durationSec, 2);
+  // 補充說明 is part of the prompt, and of its length: 240 + a blank line + 【補充說明】雨夜 is 250 characters, 6 s.
+  const withNotes = await make(scene, "雨夜");
+  assert.equal(withNotes.prompt.length, 250);
+  assert.equal(withNotes.durationSec, 6);
+  // A chapter's worth of text: only its first 2000 characters are sent, and they are a 30 s clip.
+  const clipped = await make("雪".repeat(5000));
+  assert.equal(clipped.prompt.length, 2000);
+  assert.equal(clipped.durationSec, 30);
+  for (const body of generated) {
+    assert.equal(body.request.durationSec, secondsOf(body.request.prompt));
+  }
+  assert.equal(generated.length, 4);
+  assert.deepEqual(strayRequests(popup), []);
 });
 
 test("these tests never used the real fetch", () => {

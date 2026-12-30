@@ -21,7 +21,9 @@
   .row input, .row select, .grow { flex: 1; min-width: 0; }
   .row button { white-space: nowrap; }
   .pair { display: flex; gap: 8px; }
-  .pair label { flex: 1; }
+  .pair > label, .pair > div { flex: 1; min-width: 0; }
+  /* A display, not a field to type in (brief 023: the clip length follows each scene's text). */
+  input[readonly] { background: #f4f4f4; color: #555; cursor: default; }
   .note { color: #666; font-size: 12px; margin-top: 4px; }
   .error { color: #b00020; }
   .bar { margin-top: 8px; padding: 6px 8px; border-radius: 6px; overflow-wrap: anywhere; }
@@ -188,9 +190,11 @@
   <details id="settingsAdvanced">
     <summary>進階（秒數與解析度）</summary>
     <div class="pair">
-      <label>每段秒數
-        <input id="duration" type="number" min="2" max="30" step="1" value="5">
-      </label>
+      <div>
+        <label for="duration">每段秒數（自動）</label>
+        <input id="duration" type="text" value="自動" readonly>
+        <div id="durationNote" class="note">依每段字數決定，2–30 秒</div>
+      </div>
       <label>解析度
         <select id="resolution">
           <option value="480p" selected>480p</option>
