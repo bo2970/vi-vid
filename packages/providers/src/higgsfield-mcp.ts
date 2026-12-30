@@ -532,7 +532,13 @@ export class HiggsfieldMcpProvider implements VideoProvider {
     }
     const first = Array.isArray(output?.results) ? asRecord(output.results[0]) : undefined;
     const image = Array.isArray(first?.results) ? asRecord(first.results[0]) : undefined;
-    const url = image?.rawUrl;
+    let url = image?.rawUrl;
+    // A submitted image is often still `pending` (nano_banana_3 was): the answer carries its job
+    // id, and `jobs_wait` is the tool that reports its result URL when it is finished.
+    const status = typeof first?.status === "string" ? first.status : "";
+    if ((typeof url !== "string" || url === "") && (QUEUED_STATUSES.includes(status) || RUNNING_STATUSES.includes(status)) && typeof first?.id === "string" && first.id !== "") {
+      return await this.#waitImage(token, first.id);
+    }
     if (typeof url !== "string" || url === "") {
       if (!first && isPresent(output?.error)) {
         throw new Error(`higgsfield-mcp: generate_image failed: ${quote(describe(output?.error), token)}`);
@@ -547,6 +553,41 @@ export class HiggsfieldMcpProvider implements VideoProvider {
       throw new Error("higgsfield-mcp: generate_image gave an image URL that may not be used (https only, no credentials)");
     }
     return url;
+  }
+
+  /** Long-poll one pending image job through `jobs_wait` (15 s a call, at most 20 calls). */
+  async #waitImage(token: string, jobId: string): Promise<string> {
+    for (let waits = 0; waits < 20; waits += 1) {
+      const { output, isError, text } = await this.#callTool(
+        "jobs_wait",
+        { jobs: [{ index: 0, job_id: jobId }], timeout_seconds: 15 },
+        this.#timeoutMs,
+      );
+      if (isError || !output) {
+        throw new Error(`higgsfield-mcp: jobs_wait failed for image ${jobId}: ${quote(describe(output?.error) || text.trim(), token) || "no reason given"}`);
+      }
+      const entry = (Array.isArray(output.jobs) ? output.jobs : []).map(asRecord).find((candidate) => candidate?.job_id === jobId);
+      if (!entry) {
+        throw new Error(`higgsfield-mcp: jobs_wait did not report image ${jobId}: ${quote(JSON.stringify(output), token)}`);
+      }
+      const status = typeof entry.status === "string" ? entry.status : "";
+      if (QUEUED_STATUSES.includes(status) || RUNNING_STATUSES.includes(status)) {
+        continue;
+      }
+      if (status === "completed") {
+        const results = Array.isArray(entry.results) ? asRecord(entry.results[0]) : undefined;
+        const url = typeof entry.result_url === "string" && entry.result_url !== "" ? entry.result_url : results?.rawUrl;
+        if (typeof url !== "string" || url === "") {
+          throw new Error(`higgsfield-mcp: image ${jobId} completed without a URL`);
+        }
+        if (!isImageUrl(url)) {
+          throw new Error("higgsfield-mcp: generate_image gave an image URL that may not be used (https only, no credentials)");
+        }
+        return url;
+      }
+      throw new Error(`higgsfield-mcp: image ${jobId} ended as ${status}: ${quote(describe(entry.error), token) || "no reason given"}`);
+    }
+    throw new Error(`higgsfield-mcp: image ${jobId} was still not finished after 20 waits`);
   }
 
   /**

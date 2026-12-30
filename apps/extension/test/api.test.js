@@ -4091,7 +4091,10 @@ function retryRoutes(state, { refuse = {}, seen = () => {} } = {}) {
 
 /** Scene `n` of the plan on screen: its textarea, its status line, its own 重生 button. */
 function sceneRow(popup, n) {
-  const [head, prompt, status] = popup.$("plan").children[n - 1].children;
+  const row = popup.$("plan").children[n - 1];
+  const [head] = row.children;
+  const prompt = row.children.find((child) => child.tagName === "TEXTAREA");
+  const status = row.children.find((child) => child.className === "scene-status");
   return { prompt, status, action: head.children[1] };
 }
 

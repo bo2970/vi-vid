@@ -1264,6 +1264,34 @@ import { HIGGSFIELD_MCP_MAX_IMAGE_PROMPT_CHARS } from "../src/higgsfield-mcp.ts"
 const imageAnswer = (rawUrl: unknown, extra: Record<string, unknown> = {}): ToolResult =>
   structured({ results: [{ id: "img-1", status: "completed", results: [{ rawUrl, type: "image" }] }], cost: 2, request_id: "req-img-1", ...extra });
 
+test("generateImage: a pending image is long-polled through jobs_wait until its result URL arrives", async (t) => {
+  const pending: ToolResult = structured({ results: [{ id: "img-9", status: "pending" }] });
+  const fake = await withTools(t, {
+    generate_image: () => pending,
+    jobs_wait: () => structured({ jobs: [{ index: 0, job_id: "img-9", status: "completed", result_url: "https://cdn.example.test/images/img9.png" }] }),
+  });
+  assert.equal(await provider(fake).generateImage("Character reference sheet: a woman"), "https://cdn.example.test/images/img9.png");
+  assert.deepEqual(fake.calls("generate_image"), [{ params: { model: "auto", prompt: "Character reference sheet: a woman" } }]);
+  assert.deepEqual(fake.calls("jobs_wait"), [{ jobs: [{ index: 0, job_id: "img-9" }], timeout_seconds: 15 }]);
+});
+
+test("generateImage: a running image is waited out; a failed or endless one is an error with no invented URL", async (t) => {
+  const pending: ToolResult = structured({ results: [{ id: "img-10", status: "queued" }] });
+  const steps = [
+    structured({ jobs: [{ index: 0, job_id: "img-10", status: "visuals" }] }),
+    structured({ jobs: [{ index: 0, job_id: "img-10", status: "completed", results: [{ rawUrl: "https://cdn.example.test/images/img10.png" }] }] }),
+  ];
+  const fake = await withTools(t, { generate_image: () => pending, jobs_wait: () => steps.shift() ?? steps[0] });
+  assert.equal(await provider(fake).generateImage("x"), "https://cdn.example.test/images/img10.png");
+  assert.equal(fake.calls("jobs_wait").length, 2);
+
+  const failed = await withTools(t, {
+    generate_image: () => structured({ results: [{ id: "img-11", status: "pending" }] }),
+    jobs_wait: () => structured({ jobs: [{ index: 0, job_id: "img-11", status: "ip_detected", error: "blocked" }] }),
+  });
+  await assert.rejects(provider(failed).generateImage("x"), /image img-11 ended as ip_detected: blocked/);
+});
+
 test("generateImage: one generate_image call with model auto and the prompt — and its answer's results[0].results[0].rawUrl, an https URL, is what comes back", async (t) => {
   let answer: ToolAnswer = imageAnswer("https://cdn.example.test/images/lin.png?sig=abc");
   const fake = await withTools(t, { generate_image: () => answer });
@@ -1282,7 +1310,6 @@ test("generateImage: one generate_image call with model auto and the prompt — 
   for (const output of [
     {},
     { results: [] },
-    { results: [{ id: "img-4", status: "queued", results: [] }] },
     { results: [{ id: "img-5", url: "https://cdn.example.test/elsewhere.png", results: [{ url: "https://cdn.example.test/other-field.png" }] }] },
     { results: [{ results: [{ rawUrl: "" }] }] },
     { results: [{ results: [{ rawUrl: 7 }] }] },
@@ -1336,7 +1363,7 @@ test("generateImage: one generate_image call with model auto and the prompt — 
   await assert.rejects(p.generateImage("a".repeat(HIGGSFIELD_MCP_MAX_IMAGE_PROMPT_CHARS + 1)), /^Error: higgsfield-mcp: the image prompt is longer than 4000 characters$/);
   assert.equal(fake.requests.length, asked);
   // One call per image, every time: nothing above was sent twice, and no video was generated.
-  assert.equal(fake.calls("generate_image").length, 2 + 10 + odd.length + 2);
+  assert.equal(fake.calls("generate_image").length, 2 + 9 + odd.length + 2);
   assert.equal(fake.calls("generate_video").length + fake.calls("generate_video_batch").length + fake.calls("media_import_url").length, 0);
 });
 

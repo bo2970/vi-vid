@@ -1164,7 +1164,6 @@ test("brief 025, an image that fails is one character without an image — no id
   const imports = (): number => fake.calls("media_import_url").length;
   const before = imports();
   const answers: (Record<string, unknown> | string)[] = [
-    { results: [{ id: "img-x", status: "queued", results: [] }] },
     { results: [] },
     {},
     { results: [{ id: "img-x", url: "https://cdn.higgsfield.invalid/elsewhere.png", results: [{ url: "https://cdn.higgsfield.invalid/other-field.png" }] }] },

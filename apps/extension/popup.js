@@ -1301,11 +1301,15 @@ function renderPlan() {
       showDurationNote();
       saveSoon(CHAPTER_KEY, saveChapter);
     });
+    const source = document.createElement("div");
+    source.className = "scene-source";
+    source.textContent = scene.source ?? "";
+    source.hidden = source.textContent === "";
     const status = document.createElement("div");
     status.className = "scene-status";
     const row = document.createElement("div");
     row.className = "scene";
-    row.append(head, prompt, status);
+    row.append(head, prompt, source, status);
     scene.view = { prompt, action, status };
     return row;
   });

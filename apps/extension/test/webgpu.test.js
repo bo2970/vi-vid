@@ -125,7 +125,7 @@ test("brief 026, the prompt: the server's own rules word for word — the charac
   assert.deepEqual(browser.slice(0, -1), server.slice(0, -1));
   // The last: the same example, with the scene's `characters` array shown (the server's leaves it to a rule).
   assert.equal(server.at(-1), ' "scenes": [{"title": "...", "prompt": "..."}, ...]}');
-  assert.equal(browser.at(-1), ' "scenes": [{"title": "...", "prompt": "...", "characters": ["<name>", ...]}, ...]}');
+  assert.equal(browser.at(-1), ' "scenes": [{"title": "...", "prompt": "...", "characters": ["<name>", ...], "source": "<a short verbatim excerpt from the text>"}, ...]}');
   const prompt = webgpuSystemPrompt();
   // The character-bible rules, by their own words.
   assert.match(prompt, /describe each one's key look once in "style"/);
@@ -208,6 +208,11 @@ test("brief 026, parseStoryboard: the plan shape of briefs 024 and 025 out of wh
     assert.ok(PLAN.scenes.some((written) => written.prompt === scene.prompt));
     assert.equal(scene.prompt.includes(LAZY_SHOT_SUFFIX), false);
   }
+
+  // A scene's verbatim source excerpt is kept for the panel but is never part of its generation prompt.
+  const withSource = JSON.stringify({ style: BIBLE, characters: [LIN], scenes: [{ title: "A", prompt: "A visual shot", source: "原文片段" }] });
+  assert.equal(parseStoryboard(withSource).scenes[0].source, "原文片段");
+  assert.equal(parseStoryboard(withSource).scenes[0].prompt, "A visual shot");
 
   // No plan to be found: both parsers throw.
   for (const reply of ["", "I cannot help with that.", "{}", '{"scenes": []}', '{"scenes": [{"title": "No prompt"}]}', '{"style": "x"}', "[1, 2, 3]", '{"scenes": [{"prompt": "cut off', "```json\n{broken\n```", undefined, null, 7]) {

@@ -333,8 +333,9 @@ export const WEBGPU_ENRICH_SYSTEM =
   "detail), and no two people may share a name. Each scene's `prompt` must be ONE concrete " +
   "visual shot written in the SAME language as the source text: who is present, what they do, " +
   "the place, the light and the camera. Repeat the exact character descriptions for everyone " +
-  "seen in the scene, and list their names in `characters`. Never write dialogue, never just " +
-  "summarize the plot, no code fences:";
+  "seen in the scene, and list their names in `characters`. Every scene must also carry " +
+  "`source`: a short verbatim excerpt from the original text that this shot covers. " +
+  "Never write dialogue, never just summarize the plot, no code fences:";
 
 /** A parsed plan needs another pass when the character bible the image flow needs is missing. */
 export function storyboardNeedsEnrichment(plan) {
@@ -383,7 +384,7 @@ Read the text and produce a scene plan for a short video adaptation. Rules:
   write sexual acts, arousal, or nudity into a scene; keep every scene filmable.
 Return ONLY a JSON object, no code fences, no commentary:
 {"style": "<one paragraph: overall look + recurring character descriptors>", "characters": [{"name": "...", "description": "..."}, ...],
- "scenes": [{"title": "...", "prompt": "...", "characters": ["<name>", ...]}, ...]}`;
+ "scenes": [{"title": "...", "prompt": "...", "characters": ["<name>", ...], "source": "<a short verbatim excerpt from the text>"}, ...]}`;
 }
 
 /** The user message: the text, then the requested scene count — as the server writes it (`splitUserMessage`). */
@@ -452,7 +453,8 @@ export function parseStoryboard(reply) {
       const title = typeof scene.title === "string" ? scene.title.trim() : "";
       const prompt = scene.prompt.trim();
       const seen = seenCharacters(scene.characters, prompt, characters);
-      scenes.push({ title: title === "" ? `Scene ${scenes.length + 1}` : title, prompt, ...(seen.length > 0 ? { characters: seen } : {}) });
+      const source = typeof scene.source === "string" ? scene.source.trim().slice(0, 2000) : "";
+      scenes.push({ title: title === "" ? `Scene ${scenes.length + 1}` : title, prompt, ...(source === "" ? {} : { source }), ...(seen.length > 0 ? { characters: seen } : {}) });
     }
     if (scenes.length > 0) {
       return { style: typeof plan.style === "string" ? plan.style.trim() : "", scenes, ...(characters.length > 0 ? { characters } : {}) };
@@ -778,7 +780,7 @@ export function createStoryboardHost({ gpu, loadFactory, send }) {
         tell(id, { phase: "write", chars: reply.content.length });
         const enriched = await write(activeEngine, id, {
           system: WEBGPU_ENRICH_SYSTEM,
-          user: JSON.stringify(plan).slice(0, 3000),
+          user: `原文：\n${mainText.slice(0, 6000)}\n\n分鏡 JSON：\n${JSON.stringify(plan).slice(0, 3000)}`,
           replyTokens: budget.replyTokens,
         });
         const better = parseStoryboard(enriched.content);
