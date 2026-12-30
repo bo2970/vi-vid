@@ -2,13 +2,16 @@
 //
 // app.html — the side panel (brief 022): the toolbar icon opens it beside the page being read,
 // and it stays there while that page is scrolled, changed or switched away from. One flow, two
-// cards sharing one text: ① 抓出文本 → ② 製作影片. One provider, Higgsfield: the account, its
-// model and character reference image, the API credential and the resolution of a clip live in
-// the settings view (a clip's length is not set there: it is measured from the text of each
-// scene — brief 023), which is this same document with the main view hidden — so nothing typed
-// or running is lost by opening it (`app.html#settings` opens on it; Chrome's options entry
-// still opens that in a tab). A generation uses the account login when the server holds one,
-// and the credential otherwise. The panel stays open, so a long generation is followed to its end.
+// cards sharing one text: ① 抓出文本 → ② 製作影片. A chapter's scene plan is a storyboard written
+// by a text LLM on this machine (brief 024: no key, and a character bible shown for review before
+// anything is generated). One provider of video, Higgsfield. The account, its model and
+// character reference image, the API credential, the address and model of that LLM and the
+// resolution of a clip live in the settings view (a clip's length is not set there: it is
+// measured from the text of each scene — brief 023), which is this same document with the main
+// view hidden — so nothing typed or running is lost by opening it (`app.html#settings` opens on
+// it; Chrome's options entry still opens that in a tab). A generation uses the account login
+// when the server holds one, and the credential otherwise. The panel stays open, so a long
+// generation is followed to its end.
 //
 // popup.html — the launcher of before the side panel: whether the server answers, whether it
 // holds a login, and two buttons that open app.html in a tab. The manifest no longer points at
@@ -19,16 +22,17 @@ import {
   AUTH_WAIT_MS,
   DEFAULT_SERVER_URL,
   HIGGSFIELD_COST_NOTE,
-  LAZY_PLAN_SCENES,
   MAX_COST_POLLS,
   MAX_POLL_ERRORS,
   PERSISTED,
   RETIRED_KEYS,
+  STORYBOARD_MATURE,
+  STORYBOARD_NOTE,
+  STORYBOARD_WAITING,
   accountModels,
   authStatus,
   batchVideoUrl,
   buildBodyFor,
-  buildLazySplitBody,
   buildQuoteBody,
   characterProblem,
   characterStatus,
@@ -59,10 +63,12 @@ import {
   regenerateScene,
   remoteHost,
   removeCharacter,
-  sceneCharsFor,
-  splitLazy,
+  splitText,
   startLogin,
   stitchBatch,
+  storyboardLlm,
+  storyboardProblem,
+  storyboardReview,
   uploadCharacter,
   usableSettings,
   videoUrl,
@@ -84,7 +90,7 @@ const SINGLE_TIMEOUT_MS = 10 * 60 * 1000;
 const SAVE_DELAY_MS = 300;
 /**
  * State kept in `chrome.storage.local` next to the fields of `PERSISTED`: the scene plan with
- * its batch, and the last single clip. No key is ever part of these.
+ * its character bible and its batch, and the last single clip. No key is ever part of these.
  */
 const CHAPTER_KEY = "chapterDraft";
 const SINGLE_KEY = "singleJob";
@@ -168,8 +174,8 @@ function flushSave(name) {
 
 /**
  * Fill the fields from storage. Resolves to everything read, the drafts included. What an
- * earlier version stored for a provider, a model or an LLM is not read at all, and a
- * resolution Higgsfield does not take leaves the default (`usableSettings`). A stored clip
+ * earlier version stored for a provider, a video model or an LLM's key is not read at all, and
+ * a resolution Higgsfield does not take leaves the default (`usableSettings`). A stored clip
  * length is not shown: the length is no longer a setting (`DURATION_ID`).
  */
 async function restore() {
@@ -344,9 +350,9 @@ function showCharacter(status) {
 }
 
 /**
- * The account's model list as it was last read (`refreshTools`, `planPromptMax`) — where the
- * prompt limit of the chosen model comes from. `undefined` when there is none to go by: no
- * login, a server without the route, a list that could not be read.
+ * The account's model list as it was last read (`refreshTools`) — where the prompt limit of the
+ * chosen model comes from. `undefined` when there is none to go by: no login, a server without
+ * the route, a list that could not be read.
  */
 let accountModelList;
 
@@ -363,29 +369,14 @@ function showModelNote() {
   }
   const chosen = $(MODEL_ID).value || ACCOUNT_MODEL_AUTO;
   const listed = chosen === ACCOUNT_MODEL_AUTO || models.some((model) => model.id === chosen);
+  // Said, not enforced: a storyboard's prompts are a sentence or two (since brief 024 no scene is sized by this).
   const promptMax = chosenPromptMax();
-  const chars = sceneCharsFor(promptMax);
-  const cap = chars === undefined ? "" : `這個模型的 prompt 上限是 ${promptMax} 字：分鏡每段會盡量排滿 ${chars} 字（已扣掉固定的鏡頭描述）。`;
+  const cap = promptMax === undefined ? "" : `這個模型的 prompt 上限是 ${promptMax} 字。`;
   show(
     $(`${MODEL_ID}Note`),
     listed ? `已載入 ${models.length} 個影片模型。${cap}` : `已載入 ${models.length} 個影片模型；目前選的 ${chosen} 不在清單裡，生成時會被拒絕：請重新選擇。`,
     !listed,
   );
-}
-
-/**
- * The prompt limit to plan by, asked for when a plan is made: the server is asked for the
- * account's models (it keeps the list, so Higgsfield is not asked again each time) and the
- * chosen model's limit is read from it. Without a login the server refuses and there is no
- * limit — the plan is cut as it always was. The settings need not have been opened for this.
- */
-async function planPromptMax() {
-  try {
-    accountModelList = await accountModels(serverUrl());
-  } catch {
-    accountModelList = undefined; // not logged in, an older server, no server: nothing to go by
-  }
-  return chosenPromptMax();
 }
 
 /** Logged in (`look` is the account look that found it so): load the account's models, and what it holds of a character image. */
@@ -399,7 +390,7 @@ async function refreshTools(look) {
       return;
     }
     showModels(models);
-    // Remembered: the chosen model's prompt limit is what the next scene plan is sized by.
+    // Remembered: the note under the select says the chosen model's prompt limit.
     accountModelList = models;
     showModelNote();
   } catch (err) {
@@ -720,11 +711,11 @@ function updateMode() {
   $("chapterArea").hidden = single;
   $("modeNote").textContent = single
     ? `只用文字的前 ${SINGLE_CHARS} 字生成一支短片，不經過分鏡。`
-    : "整章：先把文字拆成分鏡，確認段數後，每段各生成一支短片，再合併成一支影片。";
+    : "整章：先把文字寫成分鏡和角色設定，確認後，每段各生成一支短片，再合併成一支影片。";
   if (single) {
     $("estimate").textContent = HIGGSFIELD_COST_NOTE;
   } else {
-    $("estimate").textContent = chapter.planned ? "" : "產生分鏡不會呼叫任何 LLM，也不花錢；影片要等你按下「開始生成」才開始計費。";
+    $("estimate").textContent = chapter.planned ? "" : STORYBOARD_NOTE;
   }
   updateMakeButton();
 }
@@ -889,6 +880,12 @@ const chapter = {
    * Once a batch exists each scene also has the server's `{ id, status, error, costUsd }`.
    */
   scenes: [],
+  /**
+   * The character bible of the plan (brief 024): the overall look and each recurring character's
+   * descriptors, as the LLM wrote them once for all scenes. Shown for review, never sent anywhere:
+   * what Higgsfield gets is each scene's own prompt, which repeats them. `""` when there is none.
+   */
+  style: "",
   /** Whether a plan has been made (it may since have been emptied by deleting its scenes). */
   planned: false,
   /** The batch being generated, and the server it lives on. `""` while there is only a plan. */
@@ -919,7 +916,7 @@ function showDurationNote() {
   show($(`${DURATION_ID}Note`), describeDurations(chapter.planned ? chapter.scenes : []));
 }
 
-/** The plan and its batch survive the popup closing: the prompts, the batch id, each scene's id. */
+/** The plan and its batch survive the popup closing: the prompts, the character bible (when there is one), the batch id, each scene's id. */
 function saveChapter() {
   if (!chapter.planned) {
     storeRemove(CHAPTER_KEY);
@@ -927,6 +924,7 @@ function saveChapter() {
   }
   storeSet(CHAPTER_KEY, {
     scenes: chapter.scenes.map((scene) => ({ title: scene.title, prompt: scene.prompt, id: scene.id ?? "" })),
+    ...(chapter.style === "" ? {} : { style: chapter.style }),
     batchId: chapter.batchId,
     base: chapter.base,
   });
@@ -944,6 +942,8 @@ function restoreChapter(saved) {
     }
   }
   chapter.scenes = scenes;
+  // A plan saved before brief 024 has no character bible: nothing is shown for it.
+  chapter.style = typeof saved.style === "string" ? saved.style : "";
   chapter.planned = true;
   const hasBatch = typeof saved.batchId === "string" && saved.batchId !== "" && typeof saved.base === "string";
   chapter.batchId = hasBatch ? saved.batchId : "";
@@ -966,6 +966,16 @@ function syncPrompts() {
  */
 function updatePlanHeader() {
   $("planHeader").textContent = chapter.planned ? `${chapter.scenes.length} 段・${HIGGSFIELD_COST_NOTE}` : "";
+}
+
+/**
+ * 角色設定（每鏡會重複這些描述）, above the confirm step and the scene list: the plan's character
+ * bible, there to be read before 開始生成. Hidden while there is no plan, no scene left, or no bible.
+ */
+function showStyle() {
+  const style = chapter.planned && chapter.scenes.length > 0 ? chapter.style : "";
+  $("planStyle").textContent = style;
+  $("styleBlock").hidden = style === "";
 }
 
 /** Bumped by every look at the credits, so an answer that comes back late does not overwrite a newer one. */
@@ -1053,6 +1063,7 @@ function updateChapter() {
     }
   }
   updatePlanHeader();
+  showStyle();
   showDurationNote();
   $("confirm").hidden = !chapter.planned || chapter.scenes.length === 0;
   $("planDetails").hidden = !chapter.planned;
@@ -1151,8 +1162,12 @@ async function batchOp(operation) {
 }
 
 /**
- * 製作影片 (整章): make the scene plan, then show it to confirm. The server cuts the text into
- * scenes itself (`POST /split-lazy` with the text alone): no LLM is called and no key is sent.
+ * 製作影片 (整章): make the storyboard, then show it to confirm. The server hands the text to the
+ * text LLM of the settings — on this machine, with no key (`storyboardLlm`, `splitText`) — which
+ * writes the character bible once and one prompt per scene that repeats it. The scene count is
+ * the LLM's. When no plan comes of it — the LLM is down, is not on this machine, timed out or
+ * sent nothing usable — that is an error on screen, with where to fix it: there is no other
+ * way to make a plan, and whatever plan was on screen stays as it was.
  */
 async function makePlan() {
   const text = $("mainText").value;
@@ -1162,11 +1177,14 @@ async function makePlan() {
   if (text.length > MAX_SPLIT_CHARS) {
     throw new Error(`文字有 ${text.length} 字，超過上限 ${MAX_SPLIT_CHARS} 字`);
   }
-  show($("chapterStatus"), "產生分鏡中…");
-  // The chosen model's own prompt limit, when it reports one: each scene is filled up to it.
-  const promptMax = await planPromptMax();
-  const body = buildLazySplitBody(text, promptMax);
-  const plan = await splitLazy(serverUrl(), body);
+  show($("chapterStatus"), STORYBOARD_WAITING);
+  let plan;
+  try {
+    const llm = storyboardLlm($("llmBaseUrl").value, $("llmModel").value);
+    plan = await splitText(serverUrl(), { text, llm, mature: STORYBOARD_MATURE });
+  } catch (err) {
+    throw new Error(storyboardProblem(err));
+  }
   const scenes = [];
   for (const scene of plan.scenes) {
     if (scene && typeof scene.prompt === "string" && scene.prompt.trim() !== "") {
@@ -1179,6 +1197,7 @@ async function makePlan() {
   }
   // A new plan starts over: whatever batch was on screen is no longer what the list shows.
   chapter.scenes = scenes;
+  chapter.style = typeof plan.style === "string" ? plan.style.trim() : "";
   chapter.planned = true;
   chapter.batchId = "";
   chapter.base = "";
@@ -1186,10 +1205,7 @@ async function makePlan() {
   $("planDetails").open = false;
   saveChapter();
   renderPlan();
-  // A plan stops at its last scene: text that went on after it is in no scene, and the user is told.
-  const cut = plan.truncated === true ? `一次最多 ${LAZY_PLAN_SCENES} 段：文字比較長，後面的部分沒有排進分鏡（可以分次貼上）。` : "";
-  const sized = body.charsPerScene === undefined ? "" : `每段依模型的 prompt 上限（${promptMax} 字）盡量排滿，最多 ${body.charsPerScene} 字原文。`;
-  show($("chapterStatus"), `分鏡好了：確認段數和費用說明後按「開始生成」。要改內容可以展開「分鏡」。${sized}${cut}`);
+  show($("chapterStatus"), `分鏡好了：確認段數和費用說明後按「開始生成」。要改內容可以展開「分鏡」。${storyboardReview(chapter.style)}`);
 }
 
 /** 開始生成: one `POST /batches` for the whole plan, then watch it through to the stitched video. */
@@ -1534,8 +1550,8 @@ async function startApp() {
   $("regenerateAll").addEventListener("click", () => batchOp(regenerateAll));
 
   const saved = await restore();
-  // What a removed feature left in storage goes with it: the settings of the providers and the
-  // LLM the popup no longer offers, their keys included.
+  // What a removed feature left in storage goes with it: the settings of the providers the popup
+  // no longer offers, and the keys of those and of a cloud LLM.
   chrome.storage.local.remove(RETIRED_KEYS).catch(() => {});
   restoreChapter(saved[CHAPTER_KEY]);
   renderPlan();

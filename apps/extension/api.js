@@ -4,10 +4,12 @@
  *
  * Since brief 018 the popup is Higgsfield-only: it builds requests for that one provider
  * (`buildGenerateBody`, or `buildLoginGenerateBody` when the server holds a Higgsfield login —
- * brief 019) and plans scenes through `/split-lazy` alone. Since brief 020 the same wiring runs
- * in a full page (`app.html`) with the popup as its launcher, and the login has tools of its
- * own: a model to choose, a quote in credits, a character reference image. The rules and route
- * clients of what it no longer offers — pika, fal, local generation (ComfyUI), the text LLM,
+ * brief 019). Since brief 020 the same wiring runs in a full page (`app.html`) with the popup as
+ * its launcher, and the login has tools of its own: a model to choose, a quote in credits, a
+ * character reference image. Since brief 024 the scene plan is a storyboard written by a text
+ * LLM on this machine (`storyboardLlm` + `splitText`, `POST /split`): no key, and a character
+ * bible to review. The rules and route clients of what the panel does not offer — pika, fal,
+ * local generation (ComfyUI), a cloud text LLM with its key, the mechanical cut (`/split-lazy`),
  * models by Hugging Face link — are kept in this file, like their adapters and server routes,
  * but `popup.js` imports none of them (a test holds it to that).
  */
@@ -202,7 +204,87 @@ export function buildLlm(apiKey, baseUrl, model) {
   return { apiKey: key, ...llm };
 }
 
+// ---- 分鏡：本機 LLM (brief 024): a storyboard with a character bible, and no key -----------------
+
+/**
+ * The model the storyboard asks the local LLM server for when the settings name none: a small
+ * instruct model, as Ollama names it. NOT VERIFIED on the owner's machine — the field takes any
+ * id the local server knows (`ollama list` shows them), and the model has to be there already.
+ * (`LOCAL_LLM_MODEL` above is the 35B default of the Spark track: not small.)
+ */
+export const STORYBOARD_LLM_MODEL = "qwen2.5:7b-instruct";
+/**
+ * What a storyboard does with sex, nudity and graphic violence in the text: the LLM implies or
+ * skips it (the server's `"adapt"`). Higgsfield's moderation refuses such a clip anyway, and
+ * there is no switch for it in the panel.
+ */
+export const STORYBOARD_MATURE = "adapt";
+/** Where the two fields are, as the panel names the place. */
+export const STORYBOARD_SETTINGS = "「設定」裡的「分鏡：本機 LLM」";
+/** What stands under 製作影片 (整章) before there is a plan: who is asked, and that it costs nothing. */
+export const STORYBOARD_NOTE = "產生分鏡會請這台機器上的 LLM 讀全文（不需要 key，也不花錢）；影片要等你按下「開始生成」才開始計費。";
+/** The status line while the LLM is working: a chapter takes a while, a model that has to load takes longer. */
+export const STORYBOARD_WAITING = "產生分鏡中…（LLM 正在讀全文、整理角色設定；第一次載入模型可能要幾分鐘）";
+
+/**
+ * The `llm` object of `POST /split` for a storyboard, from the two settings as typed:
+ * `{ baseUrl, model, apiKey: "" }`. An empty field means the default (`LOCAL_LLM_BASE_URL`,
+ * `STORYBOARD_LLM_MODEL`) — what the panel shows again on its next open.
+ *
+ * The LLM has to be on this machine (`isLoopbackUrl`): anything else throws, before a request
+ * is made, an `Error` whose `storyboard` is `true` and whose message names the host — never the
+ * whole of what was typed. The key is always the empty string: this function takes none, so
+ * nothing stored or typed can go out as one.
+ */
+export function storyboardLlm(baseUrl, model) {
+  const base = text(baseUrl).trim() || LOCAL_LLM_BASE_URL;
+  if (!isLoopbackUrl(base)) {
+    let host = "";
+    try {
+      host = new URL(base).host;
+    } catch {
+      host = "";
+    }
+    const failure = new Error(
+      `分鏡的 LLM 必須在這台機器上：Base URL 只接受 http://127.0.0.1 或 http://localhost（${host === "" ? "目前填的不是網址" : `目前填的是 ${host}`}）`,
+    );
+    failure.storyboard = true;
+    throw failure;
+  }
+  return { baseUrl: base, model: text(model).trim() || STORYBOARD_LLM_MODEL, apiKey: "" };
+}
+
+/**
+ * What the panel says when no storyboard came of 製作影片: the reason as it is, and where to
+ * fix it. `err` is what `storyboardLlm` or `splitText` threw.
+ * - The LLM's own trouble — a Base URL that is not this machine, or an answer of the server
+ *   (it carries the HTTP status: the LLM is down, timed out, sent no usable plan, the model is
+ *   not there): the pointer is to the two fields.
+ * - Anything else is the ViVid server's own trouble — no answer at all, a Server URL that is
+ *   not one, a 2xx that is not a plan: the pointer is to the Server URL.
+ * Either way it says that nothing was cut mechanically in its place: there is no fallback.
+ */
+export function storyboardProblem(err) {
+  const why = err instanceof Error && err.message !== "" ? err.message : String(err);
+  const ofTheLlm = err?.storyboard === true || typeof err?.status === "number";
+  const where = ofTheLlm
+    ? `請到${STORYBOARD_SETTINGS}確認 Base URL（必須在這台機器上）和 Model，並確認那個模型已經在執行。`
+    : "ViVid server 沒有正常回應：請到「設定」確認 Server URL，並確認 server 正在執行。";
+  return `沒有產生分鏡：${why}\n${where}ViVid 不會改用機械切段。`;
+}
+
+/**
+ * What follows 「分鏡好了…」 once a storyboard is on screen: to read the character bible first —
+ * or, when the LLM gave none (`style` is empty), to check the scenes for it by hand.
+ */
+export function storyboardReview(style) {
+  return text(style).trim() === ""
+    ? "這次 LLM 沒有回傳角色設定：請展開「分鏡」，確認各段對同一個人物的描述一致。"
+    : "請先看過上面的「角色設定」：每一段的 prompt 都會重複這些描述。";
+}
+
 // ---- 分鏡方式: lazy (no LLM, no key) or the user's own LLM ----------------------------------------
+// (Not used by the panel since brief 024: the owner rejected the mechanical cut. Kept, like `/split-lazy`.)
 
 /** 懶人: the server cuts the text into scenes itself (`POST /split-lazy`). No LLM, no key. */
 export const SPLIT_LAZY = "lazy";
@@ -227,7 +309,7 @@ export const LAZY_CHARS_PER_SCENE_RANGE = { min: 40, max: 52000 };
 export const LAZY_PROMPT_OVERHEAD = 185;
 
 /**
- * (Not used by the popup since brief 018: it always plans through `/split-lazy`.)
+ * (Not used by the popup since brief 018: it has no such setting.)
  * The 分鏡方式 of an install: what it stored, else lazy for a fresh install and the LLM for one
  * that has stored anything at all — it was set up before lazy mode existed, and keeps the LLM
  * it has until the user switches. `saved` is what `chrome.storage.local` returned.
@@ -284,13 +366,15 @@ const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
 /**
  * The popup fields kept in `chrome.storage.local`: the element id is the storage key, so an
  * id in these lists is never renamed. The settings are the server, the Higgsfield credential,
- * the two things a clip can be asked for and — for a generation by login — the model and
- * whether the character reference image goes along.
+ * the two things a clip can be asked for, — for a generation by login — the model and whether
+ * the character reference image goes along, and — since brief 024 — where the local text LLM
+ * of the storyboard is and which model it is asked for (`llmBaseUrl`, `llmModel`: the names
+ * they had before brief 018 retired them; no key goes with them).
  * Since brief 023 `duration` is a setting in name only: the clip length is measured from each
  * scene's text (`durationForChars`), the element of that id is a read-only display, and the
  * popup neither restores nor saves it. The id and the key keep their place in this list.
  */
-export const SETTINGS_FIELDS = ["serverUrl", "higgsfieldKey", "duration", "resolution", "higgsfieldModel", "useCharacter"];
+export const SETTINGS_FIELDS = ["serverUrl", "higgsfieldKey", "duration", "resolution", "higgsfieldModel", "useCharacter", "llmBaseUrl", "llmModel"];
 /** The draft in the main view: the text, 補充說明 and the 快速單支 switch. */
 export const DRAFT_FIELDS = ["mainText", "notes", "quickSingle"];
 export const PERSISTED = [...SETTINGS_FIELDS, ...DRAFT_FIELDS];
@@ -300,7 +384,10 @@ export const PERSISTED = [...SETTINGS_FIELDS, ...DRAFT_FIELDS];
  * with no field left to show or clear it.
  * - brief 010: the translation card's draft and target language.
  * - brief 018 (Higgsfield only): the provider and model that were chosen, 分鏡方式, the text
- *   LLM's base URL, model, key and 18+ handling, and the video key pika and fal shared.
+ *   LLM's key and 18+ handling, and the video key pika and fal shared.
+ * (Brief 018 also retired `llmBaseUrl` and `llmModel`. Brief 024 made them settings again —
+ * the local LLM of the storyboard — so they are no longer here. The LLM's key stays retired:
+ * the storyboard takes none.)
  */
 export const RETIRED_KEYS = [
   "translationDraft",
@@ -309,8 +396,6 @@ export const RETIRED_KEYS = [
   "model",
   "splitMode",
   "apiKey",
-  "llmBaseUrl",
-  "llmModel",
   "llmApiKey",
   "llmMature",
 ];
@@ -319,7 +404,9 @@ export const RETIRED_KEYS = [
  * What the stored settings of an install mean to the Higgsfield-only popup: `saved` is what
  * `chrome.storage.local` returned, the answer holds the `PERSISTED` fields worth restoring and
  * nothing else. A retired key is not looked at, whatever it says — an install left on the local
- * provider, on another model or on an LLM opens like a fresh one. A clip length or resolution
+ * provider, on another model or on a cloud LLM's key opens without them. The storyboard's LLM
+ * address and model come back as they were typed (what is wrong with one is said when a plan is
+ * asked for — `storyboardLlm` — never swapped for another silently). A clip length or resolution
  * chosen for another provider is kept only where Wan 3.0 takes it (`HIGGSFIELD_LIMITS`);
  * otherwise the popup's default stands.
  */
@@ -562,8 +649,10 @@ const JSON_POST = { "Content-Type": "application/json", Accept: "application/jso
 
 /**
  * `POST {baseUrl}/split` with `{ text, llm: { baseUrl, model, apiKey? }, mature? }`: one call to
- * the user's own text LLM (`buildLlm` makes the `llm` object; a local one has no `apiKey`).
- * Resolves to the scene plan, `{ style, scenes: [{ title, prompt }] }`.
+ * a text LLM. The panel's storyboard sends `storyboardLlm`'s object — this machine, `apiKey: ""`;
+ * `buildLlm` makes the object for a cloud LLM with its key, which the panel does not offer.
+ * Resolves to the scene plan, `{ style, scenes: [{ title, prompt }] }`: `style` is the overall
+ * look and the recurring characters' descriptors — the character bible the panel shows.
  */
 export async function splitText(baseUrl, body, fetchImpl = fetch) {
   return postPlan(`${serverBase(baseUrl)}/split`, body, fetchImpl);

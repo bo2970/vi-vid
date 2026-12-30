@@ -55,6 +55,10 @@
   .saved button { padding: 0 8px; font-size: 12px; }
   #accountStatus, #characterStatus { margin-top: 0; overflow-wrap: anywhere; }
   #creditsNote { margin-top: 2px; }
+  /* The character bible of a storyboard (brief 024): read before anything is generated. */
+  #styleBlock { margin-top: 10px; padding: 8px; border-radius: 6px; background: #f7f3ea; }
+  #styleBlock .label { margin-top: 0; font-weight: 600; }
+  #planStyle { margin-top: 2px; white-space: pre-wrap; overflow-wrap: anywhere; }
   #characterFile { width: auto; flex: 1; }
   /* The side panel (brief 022): about 400 px wide, as tall as the window. One column, nothing
      wider than the panel, a text area with room to read in, and buttons that wrap, not run off. */
@@ -116,6 +120,11 @@
       <div id="result"></div>
     </div>
     <div id="chapterArea">
+      <div id="styleBlock" hidden>
+        <div class="label">角色設定（每鏡會重複這些描述）</div>
+        <div id="planStyle"></div>
+        <div class="note">LLM 從全文整理出來的整體畫風和每個角色的外觀。生成前請先看過；要改某一段的描述，展開下面的「分鏡」直接改那一段的 prompt。</div>
+      </div>
       <div id="confirm" hidden>
         <div id="planHeader"></div>
         <div id="creditsNote" class="note"></div>
@@ -183,8 +192,15 @@
     <div id="higgsfieldNote" class="note">備用：已登入 Higgsfield 帳號時不需要填，填了也不會使用（要改用憑證，請先登出）。Higgsfield（Wan 3.0 文字轉影片）：把 key id 和 key secret 用冒號接成一個字串貼上（keyId:secret）。憑證只由 Server URL 那台 server 送給 Higgsfield，瀏覽器不會直接呼叫 Higgsfield。每段 2–30 秒，解析度 480p／720p／1080p。費用以 Higgsfield 帳單為準。</div>
   </div>
 
-  <div class="label">分鏡與 18+ 內容</div>
-  <div id="lazyNote" class="note">分鏡不呼叫任何文字 LLM，也不需要 key。server 依段落和句子把文字切成分鏡，每段盡量排滿：已登入時，以所選模型在 Higgsfield 回報的 prompt 字數上限為準（扣掉固定的鏡頭描述；選 auto 時取清單裡最小的上限），讀不到上限時是每段約 240 字的分鏡（一次最多 20 段，超過的文字不會排進去），原文直接當作 prompt，後面加上固定的鏡頭描述；保留原文的語言，不改寫。18+ 的原文也會原樣送給 Higgsfield：對方的內容審核可能拒絕那一段（被拒絕的片段不計費），ViVid 不會替你改寫。</div>
+  <div id="llmBlock">
+    <div class="label">分鏡：本機 LLM</div>
+    <label for="llmBaseUrl">Base URL</label>
+    <input id="llmBaseUrl" type="url" autocomplete="off" spellcheck="false" value="http://127.0.0.1:11434/v1">
+    <label for="llmModel">Model</label>
+    <input id="llmModel" type="text" autocomplete="off" spellcheck="false" value="qwen2.5:7b-instruct">
+    <div id="llmNote" class="note">整章的分鏡由這個 LLM 來寫：它先讀完全文、整理出角色設定（整體畫風和每個角色的外觀），再替每一段寫一個畫面 prompt，並在每一段重複同一個角色的描述，讓各段的人物保持一致。段數由 LLM 決定（3–12 段）。LLM 必須在這台機器上（和 ViVid server 同一台）：Base URL 只接受 http://127.0.0.1 或 http://localhost，不需要 key，也不會送出任何 key。Model 填這個 LLM server 認得的代號，而且模型要先下載好、正在執行（例如 Ollama：先 ollama pull 那個模型，並讓 Ollama 保持開著）；第一次載入可能要幾分鐘。連不上、逾時或回覆不能用時，會直接顯示錯誤，不會改用別的方式切段。</div>
+    <div id="matureNote" class="note">18+ 內容：LLM 會把性、裸露和血腥暴力的段落改成含蓄的畫面或略過，不照原文描寫。即使如此，Higgsfield 的內容審核仍可能拒絕某一段（被拒絕的片段不計費）；那一段可以展開「分鏡」改寫後再重生。</div>
+  </div>
   <div class="note">Higgsfield 憑證以明文存在這個瀏覽器（chrome.storage.local），而且沒有登入時每次生成都會送到上面的 Server URL。畫面上遮住只是不讓旁人看到，不是加密。</div>
 
   <details id="settingsAdvanced">

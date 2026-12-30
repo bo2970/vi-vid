@@ -525,17 +525,25 @@ test("getJob asks /jobs/{id} once; an unknown job rejects with the status", asyn
 const APP_HTML = readFileSync(new URL("../app.html", import.meta.url), "utf8");
 const LAUNCHER_HTML = readFileSync(new URL("../popup.html", import.meta.url), "utf8");
 const POPUP_JS = readFileSync(new URL("../popup.js", import.meta.url), "utf8");
+// Brief 024: the one block of the settings that speaks of a text LLM on this machine — 「分鏡：本機 LLM」.
+// What the tests below ban from the page (本機, a port of Ollama's, a model's name) they still ban from
+// everything outside it (`APP_HTML_BUT_LLM`); the block has tests of its own at the end of this file.
+const LLM_BLOCK = /\n  <div id="llmBlock">\n[\s\S]*?\n  <\/div>\n/.exec(APP_HTML)?.[0] ?? assert.fail("app.html has no #llmBlock");
+const APP_HTML_BUT_LLM = APP_HTML.replace(LLM_BLOCK, "\n");
 
-test("the settings kept in storage are Higgsfield's four and, since brief 020, the login's two (its model, its character-image switch); of the six keys of earlier versions only serverUrl is still one", () => {
-  assert.deepEqual(SETTINGS_FIELDS, ["serverUrl", "higgsfieldKey", "duration", "resolution", "higgsfieldModel", "useCharacter"]);
+test("the settings kept in storage are Higgsfield's four, since brief 020 the login's two (its model, its character-image switch) and, since brief 024, the storyboard LLM's two (its address, its model); of the six keys of earlier versions those two and serverUrl are settings, and no key is", () => {
+  assert.deepEqual(SETTINGS_FIELDS, ["serverUrl", "higgsfieldKey", "duration", "resolution", "higgsfieldModel", "useCharacter", "llmBaseUrl", "llmModel"]);
   assert.deepEqual(DRAFT_FIELDS, ["mainText", "notes", "quickSingle"]);
   assert.deepEqual(PERSISTED, [...SETTINGS_FIELDS, ...DRAFT_FIELDS]);
   assert.equal(new Set(PERSISTED).size, PERSISTED.length);
   // The six keys of the first versions: the server URL keeps its name (an old install keeps its
-  // server); the other five went with the providers and the LLM they belonged to (brief 018).
+  // server). Brief 018 retired the other five with the providers and the LLM they belonged to;
+  // brief 024 brought two of them back under the names they had — where the storyboard's local
+  // LLM is, and its model. The two keys and the 18+ switch stay retired: the storyboard takes no key.
   const legacy = ["serverUrl", "apiKey", "llmBaseUrl", "llmModel", "llmApiKey", "llmMature"];
-  assert.deepEqual(legacy.filter((key) => PERSISTED.includes(key)), ["serverUrl"]);
-  assert.deepEqual(legacy.filter((key) => RETIRED_KEYS.includes(key)), legacy.slice(1));
+  assert.deepEqual(legacy.filter((key) => PERSISTED.includes(key)), ["serverUrl", "llmBaseUrl", "llmModel"]);
+  assert.deepEqual(legacy.filter((key) => RETIRED_KEYS.includes(key)), ["apiKey", "llmApiKey", "llmMature"]);
+  assert.deepEqual(legacy.filter((key) => /key/i.test(key) && PERSISTED.includes(key)), [], "no key of before is a setting again");
   // Neither a provider, nor a model, nor a 分鏡方式 is a setting: there is nothing to restore one from.
   for (const key of ["provider", "model", "splitMode"]) {
     assert.equal(PERSISTED.includes(key), false, key);
@@ -572,6 +580,8 @@ test("the persisted fields are the settings and the draft — nothing of the tra
     "resolution",
     "higgsfieldModel", // brief 020: the model a generation by login asks for (`auto` is never stored as a choice of the server's)
     "useCharacter", // brief 020: whether the character reference image goes along
+    "llmBaseUrl", // brief 024: where the storyboard's text LLM is — on this machine
+    "llmModel", // brief 024: the model it is asked for
     "mainText",
     "notes",
     "quickSingle",
@@ -582,7 +592,8 @@ test("the persisted fields are the settings and the draft — nothing of the tra
     assert.equal(APP_HTML.split(`id="${key}"`).length - 1, 1, key);
   }
   // What a removed feature kept in storage is retired: never persisted again, no element left, deleted on opening.
-  // Brief 010: the translation card. Brief 018: the provider choice, 分鏡方式, the text LLM and the key pika and fal shared.
+  // Brief 010: the translation card. Brief 018: the provider choice, 分鏡方式, the text LLM's key and 18+ switch and the key pika and fal shared.
+  // (Brief 024: `llmBaseUrl` and `llmModel` left this list — they are settings again, above. Every key that was retired still is.)
   assert.deepEqual(RETIRED_KEYS, [
     "translationDraft",
     "defaultTargetLang",
@@ -590,8 +601,6 @@ test("the persisted fields are the settings and the draft — nothing of the tra
     "model",
     "splitMode",
     "apiKey",
-    "llmBaseUrl",
-    "llmModel",
     "llmApiKey",
     "llmMature",
   ]);
@@ -835,9 +844,14 @@ test("the popup has no provider choice and nothing of pika, fal or local generat
   assert.deepEqual([...APP_HTML.matchAll(/<select id="([^"]+)"/g)].map(([, id]) => id), ["higgsfieldModel", "resolution"]);
   const modelSelect = APP_HTML.slice(APP_HTML.indexOf('<select id="higgsfieldModel">')).split("</select>")[0];
   assert.deepEqual([...modelSelect.matchAll(/<option value="([^"]*)"/g)].map(([, value]) => value), ["auto"]);
-  // Not a word of the other providers or of local generation, in the markup or in the wiring.
-  for (const source of [APP_HTML, POPUP_JS]) {
+  // Not a word of the other providers or of local generation, in the markup or in the wiring. (Brief 024: the
+  // settings have one block that says 本機 — 「分鏡：本機 LLM」, the text LLM of the storyboard — and it is held to its
+  // own test. Everything outside that block, and all of popup.js, is held to what it was.)
+  assert.equal(APP_HTML.split("本機").length - 1, LLM_BLOCK.split("本機").length - 1, "本機 is said in that block and nowhere else");
+  for (const source of [APP_HTML_BUT_LLM, POPUP_JS]) {
     assert.equal(/pika|\bfal\b|fal-ai|comfy|hugging|wan2\.2|TI2V|DGX|Spark|本機|全本機/i.test(source), false);
+  }
+  for (const source of [APP_HTML, POPUP_JS]) {
     assert.equal(/isLocal|LOCAL_|estimateTime|describeTime|waitBudgetMs|estimateCost|keyFieldFor|\bMODELS\b|DEFAULT_PROVIDER/.test(source), false);
   }
 
@@ -914,6 +928,8 @@ import {
   CLOUD_LLM_MODEL,
   LOCAL_LLM_BASE_URL,
   LOCAL_LLM_MODEL,
+  STORYBOARD_LLM_MODEL,
+  STORYBOARD_MATURE,
   buildLlm,
   cancelModelDownload,
   describeDownload,
@@ -928,7 +944,7 @@ import {
 import { isLoopbackUrl as serverIsLoopbackUrl } from "../../server/src/llm.ts";
 import { MODEL_FAMILIES } from "../../server/src/model-loader.ts";
 
-test("the text-LLM presets are kept in api.js — Ollama on this machine, OpenRouter in the cloud — and none of it is a field of the popup", () => {
+test("the text-LLM presets are kept in api.js — Ollama on this machine, OpenRouter in the cloud; of all that the panel has two fields (brief 024): the local LLM's address and model — no key, no cloud preset, no 18+ switch", () => {
   assert.equal(LOCAL_LLM_BASE_URL, "http://127.0.0.1:11434/v1");
   assert.equal(isLoopbackUrl(LOCAL_LLM_BASE_URL), true);
   assert.ok(LOCAL_LLM_MODEL.length > 0);
@@ -937,15 +953,26 @@ test("the text-LLM presets are kept in api.js — Ollama on this machine, OpenRo
   assert.equal(CLOUD_LLM_MODEL, "deepseek/deepseek-chat");
   assert.equal(isLoopbackUrl(CLOUD_LLM_BASE_URL), false);
 
-  // Brief 018: the popup has no LLM field of any kind — no base URL, no model, no key, no preset, no 18+ switch —
-  // and neither default is written anywhere in it.
-  for (const id of ["llmBaseUrl", "llmModel", "llmApiKey", "llmApiKeySaved", "llmApiKeyClear", "llmKeyField", "llmLocalNote", "llmUseLocal", "llmUseCloud", "llmMature", "llmFields"]) {
+  // Brief 018 took every LLM field out of the popup. Brief 024 put two back, in one block of the settings: the
+  // base URL and the model of the LLM on this machine. Still no key field, no preset switch, no 18+ switch —
+  for (const id of ["llmApiKey", "llmApiKeySaved", "llmApiKeyClear", "llmKeyField", "llmLocalNote", "llmUseLocal", "llmUseCloud", "llmMature", "llmFields"]) {
     assert.equal(APP_HTML.includes(`id="${id}"`), false, id);
   }
-  for (const source of [APP_HTML, POPUP_JS]) {
-    assert.equal(/11434|ollama|openrouter|deepseek|qwen|gguf|Base URL/i.test(source), false);
-    assert.equal(/\$\("llm|llmDefaults|buildLlm|LLM_BASE_URL|LLM_MODEL/.test(source), false);
+  for (const id of ["llmBaseUrl", "llmModel"]) {
+    assert.equal(APP_HTML.split(`id="${id}"`).length - 1, 1, id);
+    assert.equal(LLM_BLOCK.split(`id="${id}"`).length - 1, 1, `${id} is in the block`);
   }
+  // — and outside that block neither default is written anywhere: not in the rest of the page, not in popup.js.
+  for (const source of [APP_HTML_BUT_LLM, POPUP_JS]) {
+    assert.equal(/11434|ollama|openrouter|deepseek|qwen|gguf|Base URL/i.test(source), false);
+  }
+  // The cloud presets are named nowhere in the page, the block included.
+  assert.equal(/openrouter|deepseek|gguf/i.test(APP_HTML), false);
+  // popup.js reads the two fields in one place — where the plan is asked for — and never through the rules
+  // that can put a key into the request (`buildLlm`) or point it at a cloud service (`llmDefaults`).
+  assert.equal(/llmDefaults|buildLlm|LLM_BASE_URL|LLM_MODEL/.test(APP_HTML + POPUP_JS), false);
+  assert.deepEqual([...POPUP_JS.matchAll(/\$\("llm[^"]*"\)(\.\w+)?/g)].map(([read]) => read), ['$("llmBaseUrl").value', '$("llmModel").value']);
+  assert.equal(/\$\("llm/.test(APP_HTML), false);
   // The 進階 fold holds what is left to tune: the resolution — and, since brief 023, the clip length as a read-only display with its note.
   const fold = APP_HTML.match(/<details id="settingsAdvanced">([\s\S]*?)<\/details>/);
   assert.ok(fold);
@@ -1127,12 +1154,15 @@ test("describeModels: installed means usable; otherwise what is missing — and 
   assert.equal(/18 GB|三個檔案/.test(APP_HTML), false);
 });
 
-test("the settings: one secret field — the Higgsfield credential — no model loader, no LLM key; still two cards, nothing new asked of Chrome", () => {
+test("the settings: one secret field — the Higgsfield credential — no model loader, no LLM key (the two LLM fields of brief 024 are an address and a model id); still two cards, nothing new asked of Chrome", () => {
   // Exactly one password field in the whole popup, and exactly one input that is a key.
   assert.equal(APP_HTML.split('type="password"').length - 1, 1);
   assert.match(APP_HTML, /<input id="higgsfieldKey" type="password"/);
-  // (Brief 020 adds two inputs, neither of them a key: the character image's file field and its switch.)
-  assert.deepEqual([...APP_HTML.matchAll(/<input id="([^"]+)"/g)].map(([, id]) => id), ["quickSingle", "serverUrl", "characterFile", "useCharacter", "higgsfieldKey", "duration"]);
+  // (Brief 020 adds two inputs, neither of them a key: the character image's file field and its switch.
+  // Brief 024 adds two more, neither of them a key either: the local LLM's base URL and its model id, in plain sight.)
+  assert.deepEqual([...APP_HTML.matchAll(/<input id="([^"]+)"/g)].map(([, id]) => id), ["quickSingle", "serverUrl", "characterFile", "useCharacter", "higgsfieldKey", "llmBaseUrl", "llmModel", "duration"]);
+  assert.match(APP_HTML, /<input id="llmBaseUrl" type="url" autocomplete="off" spellcheck="false" value="http:\/\/127\.0\.0\.1:11434\/v1">/);
+  assert.match(APP_HTML, /<input id="llmModel" type="text" autocomplete="off" spellcheck="false" value="[^"]+">/);
   assert.match(APP_HTML, /<input id="characterFile" type="file" accept="image\/\*">/);
   assert.match(APP_HTML, /<input id="useCharacter" type="checkbox">/);
   // It is the only key there is. Since brief 019 it is read for a generation in exactly one place —
@@ -1304,17 +1334,47 @@ async function openPopup(name, stored, respond, extraGlobals = {}, { html = APP_
 }
 
 /**
- * A ViVid server that is up, as the Higgsfield-only popup needs it: `/health`, and `/split-lazy`
- * answered by the server's real chunker. Everything else is a 404 — in particular `/split`
- * (the text LLM) and `/models` (local weights), which the popup has no business asking.
+ * The character bible the stubbed LLM answers with (`storyboard`): the look, and each recurring
+ * character's descriptors, once — and `CAST`, those descriptors as every scene prompt repeats them.
  */
-function vividServer() {
+const BIBLE = "Ink-wash look, muted greys, soft rain light. LIN: a lean man in his thirties, grey wool coat, short black hair. MEI: a young woman, red scarf, long braid.";
+const CAST = "LIN, a lean man in his thirties in a grey wool coat with short black hair, and MEI, a young woman with a red scarf and a long braid:";
+
+/**
+ * A stand-in for the text LLM behind `POST /split` — not a model, a fixed rule, so a test knows
+ * the plan it will get: `{ style, scenes }` as the server answers. One scene per paragraph of the
+ * text (paragraphs are merged evenly once there are more than 12: the server asks for 3 to 12
+ * scenes), each prompt the cast's descriptors followed by what the paragraph says. So a longer
+ * paragraph is a longer prompt, and every prompt repeats `CAST`.
+ */
+function storyboard(text) {
+  const beats = text.split(/\n{2,}/).map((beat) => beat.trim()).filter((beat) => beat !== "");
+  const per = Math.max(1, Math.ceil(beats.length / 12));
+  const scenes = [];
+  for (let at = 0; at < beats.length; at += per) {
+    scenes.push({ title: `Beat ${scenes.length + 1}`, prompt: `${CAST} ${beats.slice(at, at + per).join(" ")}` });
+  }
+  return { style: BIBLE, scenes };
+}
+
+/** The `llm` of every `/split` a panel with untouched settings sends: this machine, the default model, an empty key. */
+const DEFAULT_LLM = { baseUrl: "http://127.0.0.1:11434/v1", model: "qwen2.5:7b-instruct", apiKey: "" };
+/** The whole body of that `/split` for `text`. */
+const splitBodyOf = (text, llm = DEFAULT_LLM) => ({ text, llm, mature: "adapt" });
+
+/**
+ * A ViVid server that is up, as the panel needs it: `/health`, and `/split` answered by `llm`
+ * (the stand-in above, unless a test brings its own answer). Everything else is a 404 — in
+ * particular `/split-lazy` (the mechanical cut the owner rejected: brief 024) and `/models`
+ * (local weights), which the panel has no business asking.
+ */
+function vividServer(llm = storyboard) {
   return ({ method, path, body }) => {
     if (path === "/health") {
       return [200, { ok: true, providers: ["fal", "pika", "comfy", "higgsfield"] }];
     }
-    if (method === "POST" && path === "/split-lazy") {
-      return [200, lazySplit(body.text, { maxScenes: body.maxScenes, charsPerScene: body.charsPerScene })];
+    if (method === "POST" && path === "/split") {
+      return [200, llm(body.text)];
     }
     return [404, { error: `unscripted ${method} ${path}` }];
   };
@@ -1340,11 +1400,14 @@ function failingServer(reason = "stopped by the test") {
 }
 
 /**
- * What a popup asked for that the Higgsfield-only flow must never ask: the routes of the text
- * LLM and of the local models, a request that names another provider, and a `/generate` or
- * `/batches` that goes out with the wrong thing — without a credential when the server had not
- * just said it holds a login (the keyless local path of before brief 018), or with a credential
- * when it had (brief 019: a saved key does not go out in the login's place).
+ * What a popup asked for that the panel must never ask: the route of the mechanical cut
+ * (`/split-lazy` — brief 024: there is no fallback to it) and of the local models; a `/split`
+ * that is not the storyboard's (an LLM that is not on this machine, a key that is not the empty
+ * string, any 18+ mode but "adapt"); a request that names another provider; anything about an
+ * LLM in a request that is not `/split`; and a `/generate` or `/batches` that goes out with the
+ * wrong thing — without a credential when the server had not just said it holds a login (the
+ * keyless local path of before brief 018), or with a credential when it had (brief 019: a saved
+ * key does not go out in the login's place).
  */
 function strayRequests(popup) {
   /** Whether the last `/auth/status` the popup asked before request `index` answered 已登入. */
@@ -1361,31 +1424,42 @@ function strayRequests(popup) {
     .filter(({ path, body }, index) => {
       const generating = path === "/generate" || path === "/batches";
       const keyed = typeof body?.apiKey === "string" && body.apiKey !== "";
+      const planning = path === "/split";
       return (
-        /^\/(split|models)(\/|$)/.test(path) ||
+        /^\/(split-lazy|models)(\/|$)/.test(path) ||
+        /^\/split./.test(path) ||
+        (planning && !(isLoopbackUrl(body?.llm?.baseUrl) && body.llm.apiKey === "" && body.mature === "adapt" && Object.keys(body).sort().join() === "llm,mature,text" && Object.keys(body.llm).sort().join() === "apiKey,baseUrl,model")) ||
         (body !== undefined && Object.hasOwn(body, "provider") && body.provider !== "higgsfield") ||
         (generating && body?.provider !== "higgsfield") ||
         (generating && !keyed && !loggedInAt(index)) ||
         (generating && !keyed && Object.hasOwn(body, "apiKey")) ||
         (generating && keyed && loggedInAt(index)) ||
-        /pika|comfy|wan2\.2|11434|openrouter|"llm"|"mature"/i.test(JSON.stringify(body ?? {}))
+        /pika|comfy|wan2\.2|openrouter/i.test(JSON.stringify(body ?? {})) ||
+        (!planning && /11434|"llm"|"mature"/i.test(JSON.stringify(body ?? {})))
       );
     })
     .map(({ method, path }) => `${method} ${path}`);
 }
 
-/** What the lazy chunker makes of `text`, as the popup keeps it: one plan of at most 20 scenes. */
-const lazyScenes = (text) => lazySplit(text, { maxScenes: 21 }).scenes.slice(0, 20);
+/** The scenes of the plan the stubbed LLM writes for `text` (`storyboard`): what the panel keeps, and sends on as it is. */
+const plannedScenes = (text) => storyboard(text).scenes;
+/** What the panel says once a storyboard with a character bible is on screen. */
+const PLAN_READY = "分鏡好了：確認段數和費用說明後按「開始生成」。要改內容可以展開「分鏡」。請先看過上面的「角色設定」：每一段的 prompt 都會重複這些描述。";
+/** What stands under 製作影片 (整章) while there is no plan. */
+const PLAN_NOTE = "產生分鏡會請這台機器上的 LLM 讀全文（不需要 key，也不花錢）；影片要等你按下「開始生成」才開始計費。";
 
-test("popup, fresh install: one path — nothing of a provider, a model or an LLM is on screen, in storage or on the wire", async (t) => {
+test("popup, fresh install: one path — nothing of a provider, a video model or a key is on screen, in storage or on the wire; the storyboard's LLM is this machine's, keyless (brief 024)", async (t) => {
   const popup = await openPopup("fresh", {}, failingServer());
   t.after(popup.close);
   const { $ } = popup;
 
   // What popup.html does not declare, popup.js cannot show: none of these elements exists.
-  for (const id of ["provider", "model", "apiKey", "useLocal", "localModels", "hfLink", "splitMode", "llmBaseUrl", "llmModel", "llmApiKey", "llmMature", "planNote"]) {
+  for (const id of ["provider", "model", "apiKey", "useLocal", "localModels", "hfLink", "splitMode", "llmApiKey", "llmMature", "planNote", "lazyNote"]) {
     assert.equal($(id), undefined, id);
   }
+  // Brief 024: the two fields of the storyboard's LLM are there, on their defaults — this machine, a small model — and nothing is stored for them.
+  assert.equal($("llmBaseUrl").value, "http://127.0.0.1:11434/v1");
+  assert.equal($("llmModel").value, "qwen2.5:7b-instruct");
   // What does: the server, the account, the credential, the resolution — and the clip length, which is automatic (brief 023).
   assert.equal($("serverUrl").value, BASE);
   assert.equal($("higgsfieldKey").value, "");
@@ -1400,7 +1474,7 @@ test("popup, fresh install: one path — nothing of a provider, a model or an LL
   assert.equal($("healthResult").textContent, "連線正常", "the server's other providers are not listed");
   assert.equal($("serverDown").hidden, true);
   assert.deepEqual(popup.storage, {});
-  assert.equal($("estimate").textContent, "產生分鏡不會呼叫任何 LLM，也不花錢；影片要等你按下「開始生成」才開始計費。");
+  assert.equal($("estimate").textContent, PLAN_NOTE);
 
   // A plan needs no key: it goes straight to the server — the settings do not open to demand anything.
   const text = chapterOf(2);
@@ -1411,11 +1485,10 @@ test("popup, fresh install: one path — nothing of a provider, a model or an LL
   assert.equal($("settingsNotice").textContent, "");
   // Brief 020: with the plan on screen the server is asked, once, whether it holds a login — a plan generated
   // by login is quoted in credits. This one holds none (it has no such route): nothing more is asked, nothing shown.
-  // Brief 022: before the plan the server is asked, once, for the account's models — the chosen one's prompt limit
-  // is what a scene is sized by. This server has no such route: no limit, so no `charsPerScene` — the plan is cut as before.
+  // Brief 024: the plan is one `/split` — the text, the LLM on this machine with an empty key, 18+ adapted — and
+  // nothing is asked before it (brief 022 asked for the account's models first, to size a mechanical scene by).
   assert.deepEqual(popup.requests.slice(1), [
-    { method: "GET", path: "/mcp/models", body: undefined },
-    { method: "POST", path: "/split-lazy", body: { text, maxScenes: 21 } },
+    { method: "POST", path: "/split", body: { text, llm: { baseUrl: "http://127.0.0.1:11434/v1", model: "qwen2.5:7b-instruct", apiKey: "" }, mature: "adapt" } },
     { method: "GET", path: "/auth/status", body: undefined },
   ]);
   assert.equal($("creditsNote").textContent, "");
@@ -1429,7 +1502,7 @@ test("popup, fresh install: one path — nothing of a provider, a model or an LL
   assert.deepEqual(strayRequests(popup), []);
 });
 
-test("popup, an install left on 全本機模式 (comfy, the local LLM, 智慧): it opens on Higgsfield — the saved local settings are ignored and deleted, and no local route is asked", async (t) => {
+test("popup, an install left on 全本機模式 (comfy, the local LLM, 智慧): it opens on Higgsfield — the saved local video settings are ignored and deleted and no local video route is asked; the local LLM's address and model are settings again (brief 024) and write the storyboard", async (t) => {
   // What 全本機模式 wrote before brief 018, plus the text that was being worked on.
   const stored = {
     provider: "comfy",
@@ -1445,10 +1518,14 @@ test("popup, an install left on 全本機模式 (comfy, the local LLM, 智慧): 
   t.after(popup.close);
   const { $ } = popup;
 
-  // The local settings are gone from storage; what is still a setting stays.
-  assert.deepEqual(popup.storage, { duration: "5", mainText: stored.mainText });
+  // The local video settings, the mode and the 18+ switch are gone from storage; what is a setting stays —
+  // since brief 024 that includes where the local LLM is and which model it runs, as this install had them.
+  assert.deepEqual(popup.storage, { duration: "5", mainText: stored.mainText, llmBaseUrl: LOCAL_LLM_BASE_URL, llmModel: LOCAL_LLM_MODEL });
+  assert.equal($("llmBaseUrl").value, LOCAL_LLM_BASE_URL);
+  assert.equal($("llmModel").value, LOCAL_LLM_MODEL);
   // The main view speaks of Higgsfield's bill, never of 本機 or $0.
-  assert.equal($("estimate").textContent, "產生分鏡不會呼叫任何 LLM，也不花錢；影片要等你按下「開始生成」才開始計費。");
+  assert.equal($("estimate").textContent, PLAN_NOTE);
+  assert.equal(/本機|\$0/.test($("estimate").textContent), false);
   assert.equal($("higgsfieldKeyField").hidden, false);
 
   // The settings, opened: the account is asked about, the local model list is not.
@@ -1457,15 +1534,18 @@ test("popup, an install left on 全本機模式 (comfy, the local LLM, 智慧): 
   assert.deepEqual(popup.requests.map((request) => `${request.method} ${request.path}`), ["GET /health", "GET /auth/status"]);
   await $("closeSettings").fire("click");
 
-  // 製作影片: the plan comes from /split-lazy. The path that asked the local LLM (and, before a
-  // local batch, tried to unload it — the error in the owner's screenshot) is not taken.
+  // 製作影片 (brief 024): the storyboard is asked of that local LLM — its own model, no key — and of nothing else:
+  // not the mechanical cut. (The local batch that followed it before brief 018, and tried to unload the LLM
+  // first — the error in the owner's screenshot — is still not there: the clips are Higgsfield's.)
   await $("makeVideo").fire("click");
   await popup.settle();
-  const scenes = lazyScenes(stored.mainText);
+  const scenes = plannedScenes(stored.mainText);
   assert.equal(scenes.length, 2);
   assert.equal($("planHeader").textContent, "2 段・費用以 Higgsfield 帳單為準");
   assert.equal(/本機|\$0|估計|分鐘/.test($("planHeader").textContent), false);
-  assert.equal(popup.requests.some((request) => request.path === "/split"), false);
+  assert.deepEqual(popup.requests.filter((request) => request.path.startsWith("/split")), [
+    { method: "POST", path: "/split", body: { text: stored.mainText, llm: { baseUrl: LOCAL_LLM_BASE_URL, model: LOCAL_LLM_MODEL, apiKey: "" }, mature: "adapt" } },
+  ]);
 
   // 開始生成 with neither a login nor a credential: nothing goes out keyless — the settings open, saying what is needed.
   await $("startBatch").fire("click");
@@ -1483,18 +1563,19 @@ test("popup, an install left on 全本機模式 (comfy, the local LLM, 智慧): 
     { provider: "higgsfield", apiKey: HF_CREDENTIAL, model: WAN, scenes: scenes.map(({ prompt }) => ({ prompt, durationSec: secondsOf(prompt), resolution: "480p" })) },
   ]);
   assert.deepEqual(strayRequests(popup), []);
-  // Nothing the session stored brings the local path back on the next open.
-  assert.deepEqual(Object.keys(popup.storage).sort(), ["chapterDraft", "duration", "higgsfieldKey", "mainText"]);
+  // Nothing the session stored brings the local video path back on the next open.
+  assert.deepEqual(Object.keys(popup.storage).sort(), ["chapterDraft", "duration", "higgsfieldKey", "llmBaseUrl", "llmModel", "mainText"]);
 });
 
-test("popup, an install with a pika key and an OpenRouter key: neither is read, shown or sent — both are deleted on opening, and neither stands in for the Higgsfield credential", async (t) => {
+test("popup, an install with a pika key and an OpenRouter key: neither is read, shown or sent — both are deleted on opening, and neither stands in for the Higgsfield credential; the cloud LLM's address that is left is not asked for a storyboard (brief 024)", async (t) => {
   const stored = { apiKey: KEY, llmApiKey: LLM_KEY, llmBaseUrl: CLOUD_LLM_BASE_URL, llmModel: CLOUD_LLM_MODEL, provider: "pika", model: "pika/pika-h3-flex/text-to-video", duration: "3", serverUrl: BASE };
   const popup = await openPopup("was-cloud", stored, failingServer());
   t.after(popup.close);
   const { $ } = popup;
 
-  // Both keys are gone from storage: no field is left that could show or clear them.
-  assert.deepEqual(popup.storage, { duration: "3", serverUrl: BASE });
+  // Both keys are gone from storage: no field is left that could show or clear them. (Brief 024: the LLM's
+  // address and model are fields again, and stay as they were typed — an address is not a key.)
+  assert.deepEqual(popup.storage, { duration: "3", serverUrl: BASE, llmBaseUrl: CLOUD_LLM_BASE_URL, llmModel: CLOUD_LLM_MODEL });
   assert.equal(JSON.stringify(popup.storage).includes(KEY), false);
   assert.equal(JSON.stringify(popup.storage).includes(LLM_KEY), false);
   // Brief 023: the clip length the user once chose is still in storage (above), but it is no longer a setting — the field says 自動.
@@ -1521,6 +1602,20 @@ test("popup, an install with a pika key and an OpenRouter key: neither is read, 
   assert.deepEqual(popup.requests.filter((request) => request.path === "/generate").map((request) => request.body), [
     { provider: "higgsfield", apiKey: HF_CREDENTIAL, request: { model: WAN, prompt: "a cat walks in", durationSec: 2, resolution: "480p" } },
   ]);
+
+  // Brief 024: a chapter. The address left in the field is a cloud service's: a storyboard is not asked of it —
+  // an error on screen that names the host, no request of any kind, and no plan made some other way.
+  $("quickSingle").checked = false;
+  await $("quickSingle").fire("change");
+  $("mainText").value = chapterOf(2);
+  const before = popup.requests.length;
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  assert.deepEqual(popup.requests.slice(before), []);
+  assert.match($("chapterStatus").textContent, /^錯誤：沒有產生分鏡：分鏡的 LLM 必須在這台機器上：Base URL 只接受 http:\/\/127\.0\.0\.1 或 http:\/\/localhost（目前填的是 openrouter\.ai）\n/);
+  assert.equal($("confirm").hidden, true);
+  assert.equal(Object.hasOwn(popup.storage, "chapterDraft"), false);
+
   for (const request of popup.requests) {
     assert.equal(JSON.stringify(request).includes(KEY), false, `${request.method} ${request.path}`);
     assert.equal(JSON.stringify(request).includes(LLM_KEY), false, `${request.method} ${request.path}`);
@@ -1530,7 +1625,7 @@ test("popup, an install with a pika key and an OpenRouter key: neither is read, 
 
 // ---- Found in review before the first commit -------------------------------------------------------
 
-test("an emptied Base URL is read by one rule — buildLlm sends what llmDefaults says (kept in api.js; the popup has no such field)", () => {
+test("an emptied Base URL is read by one rule — buildLlm sends what llmDefaults says (kept in api.js; the panel's own Base URL field goes through storyboardLlm, never through this)", () => {
   // With an LLM key stored, an install without a base URL is a cloud install (llmDefaults). The
   // request follows that same rule while the field is empty.
   assert.deepEqual(buildLlm(LLM_KEY, "", ""), { apiKey: LLM_KEY, baseUrl: CLOUD_LLM_BASE_URL, model: CLOUD_LLM_MODEL });
@@ -1822,7 +1917,7 @@ test("popup, Higgsfield from the first open: the credential field is there, and 
       provider: "higgsfield",
       apiKey: HF_CREDENTIAL,
       model: "alibaba/wan-3.0/text-to-video",
-      scenes: lazyScenes(text).map(({ prompt }) => ({ prompt, durationSec: secondsOf(prompt), resolution: "1080p" })),
+      scenes: plannedScenes(text).map(({ prompt }) => ({ prompt, durationSec: secondsOf(prompt), resolution: "1080p" })),
     },
   }]);
   assert.equal(batches[0].body.scenes.length, 2);
@@ -1922,11 +2017,11 @@ test("popup, a saved comfy provider is ignored: with a Higgsfield credential sto
   await $("startBatch").fire("click");
   await popup.settle();
   assert.deepEqual(popup.requests.filter((request) => request.path === "/batches").map((request) => request.body), [
-    { provider: "higgsfield", apiKey: HF_CREDENTIAL, model: WAN, scenes: lazyScenes(text).map(({ prompt }) => ({ prompt, durationSec: secondsOf(prompt), resolution: "480p" })) },
+    { provider: "higgsfield", apiKey: HF_CREDENTIAL, model: WAN, scenes: plannedScenes(text).map(({ prompt }) => ({ prompt, durationSec: secondsOf(prompt), resolution: "480p" })) },
   ]);
 
   // Every request that generates names Higgsfield and carries its credential; the pika key went nowhere;
-  // and nothing was asked of the local LLM or the local models.
+  // nothing was asked of the local models, and the one thing asked of an LLM was the storyboard (brief 024).
   assert.deepEqual(strayRequests(popup), []);
   for (const request of popup.requests) {
     const sent = JSON.stringify(request);
@@ -1938,13 +2033,15 @@ test("popup, a saved comfy provider is ignored: with a Higgsfield credential sto
   // with no login held, asks for no quote and no balance.
   assert.deepEqual(
     popup.requests.map((request) => `${request.method} ${request.path}`),
-    // (Brief 022: a plan first asks for the account's models — the prompt limit a scene is sized by. A single clip does not.)
-    ["GET /health", "GET /auth/status", "POST /generate", "GET /mcp/models", "POST /split-lazy", "GET /auth/status", "GET /auth/status", "POST /batches"],
+    // (Brief 024: a plan is one `/split`. Brief 022 asked for the account's models before it, to size a mechanical scene by; no longer.)
+    ["GET /health", "GET /auth/status", "POST /generate", "POST /split", "GET /auth/status", "GET /auth/status", "POST /batches"],
   );
   assert.equal($("creditsNote").textContent, "");
 });
 
 // ---- 懶人 mode: a scene plan with no LLM and no key (brief 016) --------------------------------------
+// (Brief 024: the owner rejected the mechanical cut. Its rules and its client stay in api.js and are tested
+// here as before; the popup tests of this section now hold the panel to the storyboard instead.)
 
 import {
   LAZY_CHARS_PER_SCENE,
@@ -1956,10 +2053,11 @@ import {
   splitLazy,
   splitModeFor,
 } from "../api.js";
-// The server's own chunker: the popup tests run against what `/split-lazy` really answers (`vividServer`).
+// The server's own chunker: what `/split-lazy` really answers, for the tests of the client that is kept for it.
+// (Since brief 024 no popup test runs against it: the panel never asks that route — `vividServer` answers it 404.)
 import { LAZY_CHARS_PER_SCENE as SERVER_LAZY_CHARS, LAZY_MAX_SCENES, LAZY_SHOT_SUFFIX, lazySplit } from "../../server/src/lazy-split.ts";
 
-/** `count` paragraphs of 200 characters: no two fit one lazy scene, so the plan has one scene per paragraph. */
+/** `count` paragraphs of 200 characters: the stubbed LLM writes one scene per paragraph, up to twelve (`storyboard`). */
 function chapterOf(count) {
   return Array.from({ length: count }, (_, i) => `第${i + 1}幕。` + "景".repeat(200 - `第${i + 1}幕。`.length - 1) + "。").join("\n\n");
 }
@@ -1968,7 +2066,7 @@ test("分鏡方式 (the rule is kept in api.js; the popup has no such setting): 
   assert.equal(SPLIT_LAZY, "lazy");
   assert.equal(SPLIT_LLM, "llm");
   assert.deepEqual(SPLIT_MODES, ["lazy", "llm"]);
-  // Brief 018: it is not a setting any more — the popup plans through /split-lazy whatever was stored.
+  // Brief 018: it is not a setting any more. (Brief 024: nor is the mechanical cut the panel's way to plan — the rule below is api.js's alone.)
   assert.equal(SETTINGS_FIELDS.includes("splitMode"), false);
   assert.equal(PERSISTED.includes("splitMode"), false);
   assert.ok(RETIRED_KEYS.includes("splitMode"));
@@ -2000,7 +2098,9 @@ test("分鏡方式 (the rule is kept in api.js; the popup has no such setting): 
   assert.equal(LAZY_PLAN_SCENES, 20);
   assert.ok(LAZY_PLAN_SCENES + 1 <= LAZY_MAX_SCENES);
   assert.equal(LAZY_CHARS_PER_SCENE, SERVER_LAZY_CHARS);
-  assert.ok(APP_HTML.includes(`每段約 ${LAZY_CHARS_PER_SCENE} 字的分鏡（一次最多 ${LAZY_PLAN_SCENES} 段`));
+  // Brief 024: the page no longer says any of it — the mechanical cut is not offered, so its numbers are not the owner's to read.
+  assert.equal(APP_HTML.includes(`每段約 ${LAZY_CHARS_PER_SCENE} 字`), false);
+  assert.equal(APP_HTML.includes(`一次最多 ${LAZY_PLAN_SCENES} 段`), false);
 });
 
 test("buildLazySplitBody: the text and a scene count, nothing else — there is no place for an LLM key in it", () => {
@@ -2044,44 +2144,63 @@ test("splitLazy posts to /split-lazy and returns the plan, held to 20 scenes —
   await assertErrorsPropagate((base, fetchFn) => splitLazy(base, body, fetchFn));
 });
 
-test("the settings have no 分鏡方式 selector and no LLM block: one note says how the scenes are cut and what happens to 18+ text", () => {
-  for (const id of ["splitMode", "llmFields", "llmMature"]) {
+test("the settings have no 分鏡方式 selector: one block, 「分鏡：本機 LLM」, with the LLM's address and model and no key — its notes say who writes the scenes, that it must be on this machine, and what happens to 18+ text (brief 024)", () => {
+  for (const id of ["splitMode", "llmFields", "llmMature", "lazyNote"]) {
     assert.equal(APP_HTML.includes(`id="${id}"`), false, id);
   }
-  assert.equal(/智慧|懶人（免 key）/.test(APP_HTML), false, "there is no other mode to name");
+  // The mechanical cut is not offered, by any of its names — and there is no other mode to name.
+  assert.equal(/智慧|懶人|機械|免 key|split-lazy/.test(APP_HTML), false, "there is no other mode to name");
 
-  // What the plan is, said plainly: no key, text as written, and what Higgsfield's moderation may do with 18+ text.
-  assert.match(APP_HTML, /<div id="lazyNote" class="note">[^<]*不需要 key[^<]*不改寫[^<]*18\+[^<]*內容審核可能拒絕[^<]*不計費[^<]*不會替你改寫[^<]*<\/div>/);
-  const note = APP_HTML.match(/<div id="lazyNote" class="note">([^<]*)<\/div>/)[1];
-  assert.ok(note.includes("原樣送給 Higgsfield"), "the one provider is named, not 影片供應商");
-  assert.equal(note.includes("智慧"), false);
+  // The block: a title, two labelled fields on the defaults of api.js, two notes. Nothing in it is a secret, and nothing in it is a choice.
+  assert.deepEqual([...LLM_BLOCK.matchAll(/ id="([^"]+)"/g)].map(([, id]) => id), ["llmBlock", "llmBaseUrl", "llmModel", "llmNote", "matureNote"]);
+  assert.match(LLM_BLOCK, /<div class="label">分鏡：本機 LLM<\/div>/);
+  assert.match(LLM_BLOCK, /<label for="llmBaseUrl">Base URL<\/label>\s*<input id="llmBaseUrl" type="url" autocomplete="off" spellcheck="false" value="[^"]+">/);
+  assert.match(LLM_BLOCK, /<label for="llmModel">Model<\/label>\s*<input id="llmModel" type="text" autocomplete="off" spellcheck="false" value="[^"]+">/);
+  assert.equal(LLM_BLOCK.match(/<input id="llmBaseUrl"[^>]* value="([^"]+)">/)[1], LOCAL_LLM_BASE_URL);
+  assert.equal(LLM_BLOCK.match(/<input id="llmModel"[^>]* value="([^"]+)">/)[1], STORYBOARD_LLM_MODEL);
+  assert.equal(LLM_BLOCK.split("<input").length - 1, 2);
+  assert.equal(/type="password"|<select|<textarea|<button|type="checkbox"/.test(LLM_BLOCK), false);
+  // What the plan is, said plainly: who writes it and why, where that LLM has to be, that no key is involved,
+  // that the model has to be running already — and that a failure is an error, not another way of cutting.
+  const note = LLM_BLOCK.match(/<div id="llmNote" class="note">([^<]*)<\/div>/)?.[1] ?? "";
+  for (const part of ["角色設定", "在每一段重複同一個角色的描述", "3–12 段", "必須在這台機器上", "http://127.0.0.1", "http://localhost", "不需要 key", "不會送出任何 key", "正在執行", "直接顯示錯誤", "不會改用別的方式切段"]) {
+    assert.ok(note.includes(part), part);
+  }
+  // And what happens to 18+ text: the LLM softens it, Higgsfield's moderation may still refuse a clip, and that clip is not billed.
+  assert.match(LLM_BLOCK, /<div id="matureNote" class="note">[^<]*18\+[^<]*含蓄[^<]*內容審核仍可能拒絕[^<]*不計費[^<]*<\/div>/);
   // It is in the settings view, in plain sight: not hidden, not inside the 進階 fold.
-  assert.ok(APP_HTML.indexOf('<div id="settingsView" hidden>') < APP_HTML.indexOf('<div id="lazyNote"'));
+  assert.ok(APP_HTML.indexOf('<div id="settingsView" hidden>') < APP_HTML.indexOf('<div id="llmBlock">'));
+  assert.equal(/<div id="llmBlock"[^>]*hidden/.test(APP_HTML), false);
   const fold = APP_HTML.match(/<details id="settingsAdvanced">([\s\S]*?)<\/details>/);
-  assert.equal(fold[1].includes('id="lazyNote"'), false);
-  assert.equal(POPUP_JS.includes('$("lazyNote")'), false, "nothing hides it");
+  assert.equal(/llm/i.test(fold[1]), false);
+  assert.equal(/\$\("(llmBlock|llmNote|matureNote)"\)/.test(POPUP_JS), false, "nothing hides it, nothing rewrites it");
 
-  // makePlan has one way to make a plan, and it reads no LLM setting: there is none to read.
-  assert.equal(/isLazy|else \{\s*const llm/.test(POPUP_JS), false);
-  // (Brief 022: the body also takes the chosen model's prompt limit — a number read from the server's model list, no LLM setting.)
-  assert.match(POPUP_JS, /const promptMax = await planPromptMax\(\);\n  const body = buildLazySplitBody\(text, promptMax\);\n  const plan = await splitLazy\(serverUrl\(\), body\);/);
-  assert.equal(POPUP_JS.split("buildLazySplitBody(").length - 1, 1);
-  assert.equal(POPUP_JS.split("splitLazy(").length - 1, 1);
-  assert.equal(/\$\("llm|llmConfig|buildLlm|splitText|mature/.test(POPUP_JS), false);
+  // makePlan has one way to make a plan: the two fields, through the one rule that can only name this machine
+  // and can only send an empty key, to the one route — with the 18+ mode api.js fixes.
+  assert.match(POPUP_JS, /const llm = storyboardLlm\(\$\("llmBaseUrl"\)\.value, \$\("llmModel"\)\.value\);\n    plan = await splitText\(serverUrl\(\), \{ text, llm, mature: STORYBOARD_MATURE \}\);/);
+  assert.equal(POPUP_JS.split("splitText(").length - 1, 1);
+  assert.equal(POPUP_JS.split("storyboardLlm(").length - 1, 1);
+  assert.equal(STORYBOARD_MATURE, "adapt");
+  // No other way is left in the wiring: the mechanical cut is not imported, not called and not named, and a
+  // failure is thrown on as what it is — never caught into a plan of another kind.
+  assert.equal(/isLazy|splitLazy|buildLazySplitBody|split-lazy|LAZY_|sceneCharsFor|planPromptMax|charsPerScene/.test(POPUP_JS), false);
+  assert.match(POPUP_JS, /\} catch \(err\) \{\n    throw new Error\(storyboardProblem\(err\)\);\n  \}/);
+  assert.equal(/llmConfig|buildLlm|apiKey: ""|llmApiKey/.test(POPUP_JS), false, "the empty key is api.js's to write; popup.js has no key of an LLM to read");
 });
 
-test("popup, fresh install: 製作影片 makes a plan with no key and no LLM, and the plan goes to Higgsfield as it is", async (t) => {
-  const popup = await openPopup("lazy-fresh", {}, failingServer());
+test("popup, fresh install: 製作影片 asks the LLM on this machine for the storyboard — no key — shows its character bible for review, and the plan goes to Higgsfield as it is (brief 024)", async (t) => {
+  const popup = await openPopup("storyboard-fresh", {}, failingServer());
   t.after(popup.close);
   const { $ } = popup;
 
-  // Nothing about an LLM or a 分鏡方式 exists — in the main view or in the settings.
-  for (const id of ["splitMode", "llmKeyField", "llmFields", "llmLocalNote"]) {
+  // No 分鏡方式, no key field for an LLM, and nothing left of the mechanical cut — in the main view or in the settings.
+  for (const id of ["splitMode", "llmKeyField", "llmFields", "llmLocalNote", "lazyNote"]) {
     assert.equal($(id), undefined, id);
   }
-  assert.equal($("lazyNote").hidden, false);
+  assert.equal($("llmBlock").hidden, false);
   assert.equal(Object.hasOwn(popup.storage, "splitMode"), false, "there is no mode to write down");
-  assert.match($("estimate").textContent, /^產生分鏡不會呼叫任何 LLM，也不花錢；/);
+  assert.equal($("estimate").textContent, PLAN_NOTE);
+  assert.equal($("styleBlock").hidden, true, "no plan, no character bible");
 
   const text = chapterOf(3);
   $("mainText").value = text;
@@ -2092,22 +2211,26 @@ test("popup, fresh install: 製作影片 makes a plan with no key and no LLM, an
   assert.equal($("settingsView").hidden, true);
   assert.equal($("settingsNotice").textContent, "");
   assert.deepEqual(popup.requests.filter((request) => request.path.startsWith("/split")), [
-    { method: "POST", path: "/split-lazy", body: { text, maxScenes: 21 } },
+    { method: "POST", path: "/split", body: { text, llm: { baseUrl: "http://127.0.0.1:11434/v1", model: "qwen2.5:7b-instruct", apiKey: "" }, mature: "adapt" } },
   ]);
-  const plan = lazySplit(text);
+  const plan = storyboard(text);
   assert.equal(plan.scenes.length, 3);
   assert.equal($("planHeader").textContent, "3 段・費用以 Higgsfield 帳單為準");
-  assert.equal($("chapterStatus").textContent, "分鏡好了：確認段數和費用說明後按「開始生成」。要改內容可以展開「分鏡」。");
+  assert.equal($("chapterStatus").textContent, PLAN_READY);
+  // The character bible is on screen as the LLM wrote it, to be read before anything is generated.
+  assert.equal($("styleBlock").hidden, false);
+  assert.equal($("planStyle").textContent, BIBLE);
   assert.equal($("confirm").hidden, false);
   assert.equal($("estimate").textContent, "", "with a plan on screen the header is what says whose bill it is");
   assert.equal(popup.requests.some((request) => request.path === "/batches" || request.path === "/generate"), false, "a plan is only a plan until 開始生成");
   assert.equal(Object.keys(popup.storage).some((key) => /key/i.test(key)), false, "no key was written along the way");
-  // The plan is kept like any other: prompts as the server made them, in the source language.
+  // The plan is kept like any other: prompts as the LLM wrote them — each repeating the cast's descriptors — and its bible with it.
   assert.deepEqual(popup.storage.chapterDraft.scenes.map((scene) => scene.prompt), plan.scenes.map((scene) => scene.prompt));
-  assert.ok(plan.scenes[0].prompt.startsWith("第1幕。景景"));
-  assert.ok(plan.scenes[0].prompt.endsWith(LAZY_SHOT_SUFFIX));
+  assert.ok(plan.scenes.every((scene) => scene.prompt.startsWith(CAST)));
+  assert.ok(plan.scenes[0].prompt.startsWith(`${CAST} 第1幕。景景`));
+  assert.equal(popup.storage.chapterDraft.style, BIBLE);
   // Nothing about where or how long it would run locally is kept with it.
-  assert.deepEqual(Object.keys(popup.storage.chapterDraft).sort(), ["base", "batchId", "scenes"]);
+  assert.deepEqual(Object.keys(popup.storage.chapterDraft).sort(), ["base", "batchId", "scenes", "style"]);
 
   // 開始生成 needs the one credential there is; with it the plan goes out as it is.
   await $("openSettings").fire("click");
@@ -2127,35 +2250,66 @@ test("popup, fresh install: 製作影片 makes a plan with no key and no LLM, an
       scenes: plan.scenes.map(({ prompt }) => ({ prompt, durationSec: secondsOf(prompt), resolution: "480p" })),
     },
   }]);
-  // No LLM was ever asked, and nothing that looks like an LLM setting went anywhere.
-  assert.equal(popup.requests.some((request) => request.path === "/split"), false);
+  // The mechanical cut was never asked, and nothing of the LLM went anywhere but into that one `/split`:
+  // the bible is for reading — it is in no request — and the Higgsfield credential did not go to the LLM's route.
+  assert.equal(popup.requests.some((request) => request.path === "/split-lazy"), false);
   for (const request of popup.requests) {
-    assert.equal(/"llm"|llmApiKey|openrouter|11434/.test(JSON.stringify(request)), false, `${request.method} ${request.path}`);
+    const sent = JSON.stringify(request);
+    assert.equal(/llmApiKey|openrouter/.test(sent), false, `${request.method} ${request.path}`);
+    assert.equal(sent.includes(BIBLE), false, `${request.method} ${request.path}`);
+    if (request.path !== "/split") {
+      assert.equal(/"llm"|11434/.test(sent), false, `${request.method} ${request.path}`);
+    } else {
+      assert.equal(sent.includes("hf-test"), false, "the Higgsfield credential is not the LLM's");
+    }
   }
   assert.deepEqual(strayRequests(popup), []);
 });
 
-test("popup, an install that was on 智慧 with a cloud LLM key: the saved mode is ignored — the plan comes from /split-lazy, the key never leaves, and the next open is the same", async (t) => {
+test("popup, an install that was on 智慧 with a cloud LLM key: the key and the mode are deleted and never leave; the cloud address that is left is refused — an error, no request, no mechanical cut — until the field names this machine; the next open is the same (brief 024)", async (t) => {
   const stored = { splitMode: "llm", llmBaseUrl: CLOUD_LLM_BASE_URL, llmModel: CLOUD_LLM_MODEL, llmApiKey: LLM_KEY, llmMature: "off", higgsfieldKey: HF_CREDENTIAL };
   const popup = await openPopup("was-llm", stored, failingServer());
   t.after(popup.close);
   const { $ } = popup;
 
-  // Not a trace of the LLM setup: no field for it, no entry in storage — only the Higgsfield credential is left.
+  // The key, the mode and the 18+ switch: no field for them, no entry in storage. The address and the model are
+  // the two fields of brief 024, as they were typed — nothing is swapped for a default behind the owner's back.
   assert.equal($("splitMode"), undefined);
   assert.equal($("llmApiKey"), undefined);
-  assert.deepEqual(popup.storage, { higgsfieldKey: HF_CREDENTIAL });
-  assert.match($("estimate").textContent, /^產生分鏡不會呼叫任何 LLM/);
+  assert.deepEqual(popup.storage, { higgsfieldKey: HF_CREDENTIAL, llmBaseUrl: CLOUD_LLM_BASE_URL, llmModel: CLOUD_LLM_MODEL });
+  assert.equal($("llmBaseUrl").value, CLOUD_LLM_BASE_URL);
+  assert.equal($("llmModel").value, CLOUD_LLM_MODEL);
+  assert.equal($("estimate").textContent, PLAN_NOTE);
 
+  // 製作影片 with that address: a cloud service is not this machine. Nothing is asked — not of it, not of the
+  // server, not of the mechanical cut — and the error says what is wrong and where to fix it.
   const text = chapterOf(2);
   $("mainText").value = text;
+  const before = popup.requests.length;
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  assert.deepEqual(popup.requests.slice(before), []);
+  assert.equal(
+    $("chapterStatus").textContent,
+    "錯誤：沒有產生分鏡：分鏡的 LLM 必須在這台機器上：Base URL 只接受 http://127.0.0.1 或 http://localhost（目前填的是 openrouter.ai）\n請到「設定」裡的「分鏡：本機 LLM」確認 Base URL（必須在這台機器上）和 Model，並確認那個模型已經在執行。ViVid 不會改用機械切段。",
+  );
+  assert.equal($("confirm").hidden, true);
+  assert.equal($("styleBlock").hidden, true);
+  assert.equal(Object.hasOwn(popup.storage, "chapterDraft"), false, "no plan was made some other way");
+
+  // The owner points the field at this machine (the model id stays theirs): now the storyboard is asked for — without a key.
+  await $("openSettings").fire("click");
+  $("llmBaseUrl").value = LOCAL_LLM_BASE_URL;
+  await $("llmBaseUrl").fire("input");
+  assert.equal(popup.storage.llmBaseUrl, LOCAL_LLM_BASE_URL);
+  await $("closeSettings").fire("click");
   await $("makeVideo").fire("click");
   await popup.settle();
   await $("startBatch").fire("click");
   await popup.settle();
 
   assert.deepEqual(popup.requests.filter((request) => request.path.startsWith("/split")), [
-    { method: "POST", path: "/split-lazy", body: { text, maxScenes: 21 } },
+    { method: "POST", path: "/split", body: { text, llm: { baseUrl: LOCAL_LLM_BASE_URL, model: CLOUD_LLM_MODEL, apiKey: "" }, mature: "adapt" } },
   ]);
   assert.equal(popup.requests.filter((request) => request.path === "/batches").length, 1);
   for (const request of popup.requests) {
@@ -2166,71 +2320,93 @@ test("popup, an install that was on 智慧 with a cloud LLM key: the saved mode 
   assert.deepEqual(strayRequests(popup), []);
   popup.close();
 
-  // The next open, from what that session stored: still no mode, still no /split.
+  // The next open, from what that session stored: still no mode and no LLM key — the two fields, and the plan.
   const reopened = await openPopup("was-llm-reopened", popup.storage, failingServer());
   t.after(reopened.close);
-  assert.equal(Object.keys(reopened.storage).some((key) => /llm|splitMode|provider|model/i.test(key)), false, Object.keys(reopened.storage).join(","));
+  assert.deepEqual(Object.keys(reopened.storage).sort(), ["chapterDraft", "higgsfieldKey", "llmBaseUrl", "llmModel"]);
+  assert.equal(Object.keys(reopened.storage).some((key) => /llmApiKey|llmMature|splitMode|provider|^model$/i.test(key)), false, Object.keys(reopened.storage).join(","));
+  assert.equal(reopened.$("llmBaseUrl").value, LOCAL_LLM_BASE_URL);
+  assert.equal(reopened.$("llmModel").value, CLOUD_LLM_MODEL);
   reopened.$("mainText").value = text;
   await reopened.$("makeVideo").fire("click");
   await reopened.settle();
-  assert.equal(reopened.requests.some((request) => request.path === "/split"), false);
-  assert.equal(reopened.requests.filter((request) => request.path === "/split-lazy").length, 1);
+  assert.equal(reopened.requests.some((request) => request.path === "/split-lazy"), false);
+  assert.equal(reopened.requests.filter((request) => request.path === "/split").length, 1);
   for (const request of reopened.requests) {
     assert.equal(JSON.stringify(request).includes(LLM_KEY), false, `${request.method} ${request.path}`);
   }
   assert.deepEqual(strayRequests(reopened), []);
 });
 
-test("popup, a long text: the plan stops at 20 scenes — one batch — and says that the rest is in no scene", async (t) => {
-  const popup = await openPopup("lazy-long", { higgsfieldKey: HF_CREDENTIAL }, failingServer());
+test("popup, a long text: the scene count is the LLM's — 3 to 12, here 10 — not 20; the whole plan is one batch, and nothing is said to have been left out (brief 024)", async (t) => {
+  const popup = await openPopup("storyboard-long", { higgsfieldKey: HF_CREDENTIAL }, failingServer());
   t.after(popup.close);
   const { $ } = popup;
 
   $("mainText").value = chapterOf(30);
   await $("makeVideo").fire("click");
   await popup.settle();
-  assert.equal($("planHeader").textContent, "20 段・費用以 Higgsfield 帳單為準");
-  assert.equal(
-    $("chapterStatus").textContent,
-    "分鏡好了：確認段數和費用說明後按「開始生成」。要改內容可以展開「分鏡」。一次最多 20 段：文字比較長，後面的部分沒有排進分鏡（可以分次貼上）。",
-  );
-  assert.equal(popup.storage.chapterDraft.scenes.length, 20);
-  // The 20th scene is the 20th stretch of the text, in order. Since brief 022 a scene is filled before the next
-  // opens: the first holds 第1幕 whole and the short opening sentence of 第2幕 (200 + 1 + 4 of 240 characters),
-  // and so on down — the 20th is the rest of 第20幕 and the opening sentence of 第21幕, where the plan stops.
+  // Thirty paragraphs, and the plan is ten scenes: the LLM merges beats. (The mechanical cut made 20 and dropped the rest.)
+  assert.equal($("planHeader").textContent, "10 段・費用以 Higgsfield 帳單為準");
+  assert.equal($("chapterStatus").textContent, PLAN_READY);
+  assert.equal(/最多 \d+ 段|沒有排進分鏡|分次貼上|排滿/.test($("chapterStatus").textContent), false);
+  assert.equal(popup.storage.chapterDraft.scenes.length, 10);
   const drafted = popup.storage.chapterDraft.scenes.map((scene) => scene.prompt);
-  assert.equal(drafted[0], `第1幕。${"景".repeat(195)}。\n第2幕。\n\n${LAZY_SHOT_SUFFIX}`);
-  assert.equal(drafted[19], `${"景".repeat(194)}。\n第21幕。\n\n${LAZY_SHOT_SUFFIX}`);
-  assert.deepEqual(drafted, lazyScenes(chapterOf(30)).map((scene) => scene.prompt));
-  assert.equal(drafted.join("").includes("第22幕"), false, "what came after the 20th scene is in none");
+  assert.deepEqual(drafted, plannedScenes(chapterOf(30)).map((scene) => scene.prompt));
+  // The whole text is in the plan, in order — the last paragraph too.
+  assert.ok(drafted[0].startsWith(`${CAST} 第1幕。`));
+  for (let n = 1; n <= 30; n += 1) {
+    assert.ok(drafted[Math.floor((n - 1) / 3)].includes(`第${n}幕。`), `第${n}幕`);
+  }
 
   await $("startBatch").fire("click");
   await popup.settle();
   const [batch] = popup.requests.filter((request) => request.path === "/batches");
-  assert.equal(batch.body.scenes.length, 20);
+  assert.equal(batch.body.scenes.length, 10);
   assert.equal(batch.body.provider, "higgsfield");
 
-  // A text that fits says nothing of the kind.
-  $("mainText").value = chapterOf(20);
-  await $("makeVideo").fire("click");
-  await popup.settle();
-  assert.equal($("planHeader").textContent, "20 段・費用以 Higgsfield 帳單為準");
-  assert.equal($("chapterStatus").textContent, "分鏡好了：確認段數和費用說明後按「開始生成」。要改內容可以展開「分鏡」。");
+  // Twelve beats are twelve scenes, three are three: the panel asks for no count and keeps what it is given.
+  for (const count of [12, 3]) {
+    $("mainText").value = chapterOf(count);
+    await $("makeVideo").fire("click");
+    await popup.settle();
+    assert.equal($("planHeader").textContent, `${count} 段・費用以 Higgsfield 帳單為準`);
+    assert.equal($("chapterStatus").textContent, PLAN_READY);
+  }
+  // No request for a plan named a scene count or a size (`strayRequests` holds a `/split` to exactly text, llm, mature).
+  assert.equal(popup.requests.filter((request) => request.path === "/split").length, 3);
+  assert.equal(/maxScenes|targetScenes|charsPerScene/.test(JSON.stringify(popup.requests)), false);
+  assert.deepEqual(strayRequests(popup), []);
 });
 
-test("popup, a saved LLM setup that would have demanded a key (智慧, a cloud base URL, no key): the plan is made without asking for anything; an empty text is an error, not a request", async (t) => {
+test("popup, a saved LLM setup that would have demanded a key (智慧, a cloud base URL, no key): no key is asked for — the address is refused as not this machine, and once the field is emptied the default on this machine writes the plan; an empty text is an error, not a request", async (t) => {
   // Before brief 018 this storage opened the settings on the LLM key field at 製作影片.
   const popup = await openPopup("was-llm-keyless", { splitMode: "llm", llmBaseUrl: CLOUD_LLM_BASE_URL }, failingServer());
   t.after(popup.close);
   const { $ } = popup;
-  assert.deepEqual(popup.storage, {});
+  assert.deepEqual(popup.storage, { llmBaseUrl: CLOUD_LLM_BASE_URL });
   $("mainText").value = chapterOf(2);
   await $("makeVideo").fire("click");
   await popup.settle();
+  // The settings do not open to demand a key: there is none to give. What is wrong is said where the plan would be.
   assert.equal($("settingsView").hidden, true);
   assert.equal($("settingsNotice").textContent, "");
-  assert.equal(popup.requests.filter((request) => request.path === "/split-lazy").length, 1);
-  assert.equal(popup.requests.some((request) => request.path === "/split"), false);
+  assert.deepEqual(popup.requests.filter((request) => request.path.startsWith("/split")), []);
+  assert.match($("chapterStatus").textContent, /^錯誤：沒有產生分鏡：分鏡的 LLM 必須在這台機器上/);
+  assert.equal(/key|金鑰/i.test($("chapterStatus").textContent), false);
+  assert.equal($("confirm").hidden, true);
+
+  // Emptied, the field is the default — the LLM on this machine — and its entry is gone from storage.
+  await $("openSettings").fire("click");
+  $("llmBaseUrl").value = "  ";
+  await $("llmBaseUrl").fire("input");
+  assert.deepEqual(popup.storage, {});
+  await $("closeSettings").fire("click");
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  assert.deepEqual(popup.requests.filter((request) => request.path.startsWith("/split")), [
+    { method: "POST", path: "/split", body: { text: chapterOf(2), llm: { baseUrl: LOCAL_LLM_BASE_URL, model: STORYBOARD_LLM_MODEL, apiKey: "" }, mature: "adapt" } },
+  ]);
   assert.equal($("planHeader").textContent, "2 段・費用以 Higgsfield 帳單為準");
   // An empty text is an error on screen, not a request.
   const before = popup.requests.length;
@@ -2349,8 +2525,9 @@ test("the settings have a Higgsfield 帳號 block — 狀態, 用 Higgsfield 登
   // the account (the login comes first), before the notes and the 進階 fold, and never hidden.
   assert.equal(block[1].includes('id="higgsfieldKey"'), false);
   assert.match(APP_HTML, /<input id="higgsfieldKey" type="password" autocomplete="off"/);
-  // (Brief 020: what the login can be told — its model, its character image — sits between the two, with the account it belongs to.)
-  const order = ['<div id="settingsView" hidden>', 'id="serverUrl"', '<div id="higgsfieldAccount">', '<div id="higgsfieldTools">', '<div id="higgsfieldKeyField">', '<div id="lazyNote"', '<details id="settingsAdvanced">'].map((mark) => APP_HTML.indexOf(mark));
+  // (Brief 020: what the login can be told — its model, its character image — sits between the two, with the account it belongs to.
+  // Brief 024: where the note about the mechanical cut stood, the block of the storyboard's LLM stands.)
+  const order = ['<div id="settingsView" hidden>', 'id="serverUrl"', '<div id="higgsfieldAccount">', '<div id="higgsfieldTools">', '<div id="higgsfieldKeyField">', '<div id="llmBlock">', '<details id="settingsAdvanced">'].map((mark) => APP_HTML.indexOf(mark));
   assert.ok(order.every((at) => at !== -1), order.join(","));
   assert.deepEqual(order, [...order].sort((a, b) => a - b));
   assert.equal(APP_HTML.split('type="password"').length - 1, 1);
@@ -2635,9 +2812,11 @@ test("popup, Higgsfield 帳號: closing the settings stops the polling; Higgsfie
 import * as API from "../api.js";
 
 /**
- * Exports of api.js that belong to what the popup no longer offers — pika and fal, local
- * generation, the text LLM, models by Hugging Face link. They stay in the file (like the
- * adapters and the server routes they go with); `popup.js` imports none of them.
+ * Exports of api.js that belong to what the popup does not offer — pika and fal, local
+ * generation, a cloud text LLM with its key, models by Hugging Face link and, since brief 024,
+ * the mechanical cut (`/split-lazy`) with the scene sizing that went with it. They stay in the
+ * file (like the adapters and the server routes they go with); `popup.js` imports none of them.
+ * (`splitText` left this list with brief 024: the storyboard is the one `/split` the panel makes.)
  */
 const HIDDEN_FROM_POPUP = [
   "MODELS",
@@ -2655,7 +2834,13 @@ const HIDDEN_FROM_POPUP = [
   "SPLIT_LLM",
   "SPLIT_MODES",
   "splitModeFor",
-  "splitText",
+  "LAZY_PLAN_SCENES",
+  "LAZY_CHARS_PER_SCENE",
+  "LAZY_CHARS_PER_SCENE_RANGE",
+  "LAZY_PROMPT_OVERHEAD",
+  "buildLazySplitBody",
+  "splitLazy",
+  "sceneCharsFor",
   "estimateCost",
   "LOCAL_BENCHMARK",
   "estimateTime",
@@ -2670,7 +2855,7 @@ const HIDDEN_FROM_POPUP = [
   "deleteScene",
 ];
 
-test("brief 018: popup.js imports nothing of the hidden providers — and api.js still has every one of those exports", () => {
+test("brief 018: popup.js imports nothing of the hidden providers — nor, since brief 024, of the mechanical cut — and api.js still has every one of those exports", () => {
   const imported = POPUP_JS.match(/import \{([\s\S]*?)\} from "\.\/api\.js";/)[1].split(",").map((name) => name.trim()).filter(Boolean);
   assert.ok(imported.length > 20, "the import list was read");
   assert.equal(POPUP_JS.split('from "./api.js"').length - 1, 1, "one import of api.js, and that list is all of it");
@@ -2686,20 +2871,25 @@ test("brief 018: popup.js imports nothing of the hidden providers — and api.js
     assert.ok(Object.hasOwn(API, name), `popup.js imports ${name}, which api.js does not export`);
     assert.ok(POPUP_JS.split(new RegExp(`\\b${name}\\b`)).length - 1 >= 2, `${name} is imported and never used`);
   }
-  // What it needs for the one path: the plan, the request — by login or by credential (brief 019) — and the account.
-  for (const name of ["buildLazySplitBody", "splitLazy", "generationAuth", "buildBodyFor", "generate", "createBatch", "getBatch", "stitchBatch", "regenerateScene", "usableSettings", "startLogin", "authStatus", "logout", "HIGGSFIELD_COST_NOTE"]) {
+  // What it needs for the one path: the plan (brief 024: the storyboard, from the LLM on this machine), the request — by login or by credential (brief 019) — and the account.
+  for (const name of ["storyboardLlm", "splitText", "storyboardProblem", "generationAuth", "buildBodyFor", "generate", "createBatch", "getBatch", "stitchBatch", "regenerateScene", "usableSettings", "startLogin", "authStatus", "logout", "HIGGSFIELD_COST_NOTE"]) {
     assert.ok(imported.includes(name), name);
   }
-  // The routes it can reach are the ones of that path: no /split, no /models, by any spelling.
-  assert.equal(/["'`/]split(?!-lazy)\b|\/models/.test(POPUP_JS), false);
+  // It spells no route itself — the plan's is api.js's, behind `splitText` — and nothing of the mechanical cut or of /models, by any spelling.
+  assert.equal(/["'`/]split\b|split-lazy|\/models/.test(POPUP_JS), false);
 });
 
-test("brief 018: usableSettings — a saved comfy provider, a local model, an LLM setup and another provider's key are ignored; only what Higgsfield takes is restored", () => {
-  // An install left on 全本機模式: nothing of it comes back but the clip length, which Wan 3.0 also takes.
+test("brief 018: usableSettings — a saved comfy provider, a local video model, an LLM's key, mode and 18+ switch and another provider's key are ignored; what Higgsfield takes is restored, and (brief 024) the storyboard LLM's address and model as they were typed", () => {
+  // An install left on 全本機模式: of its video settings nothing comes back but the clip length, which Wan 3.0 also
+  // takes. Brief 024: where its local LLM is and which model it runs are settings again, and come back too.
   assert.deepEqual(
     usableSettings({ provider: "comfy", model: "wan2.2-ti2v-5b", duration: "5", splitMode: "llm", llmBaseUrl: "http://127.0.0.1:11434/v1", llmModel: "hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-Q3_K_XL", llmMature: "off" }),
-    { duration: "5" },
+    { duration: "5", llmBaseUrl: "http://127.0.0.1:11434/v1", llmModel: "hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-Q3_K_XL" },
   );
+  // As typed — an address that is not this machine is restored like any other, to be refused, in words, when a
+  // plan is asked for (`storyboardLlm`): never swapped for the default behind the owner's back. The key is not restored.
+  assert.deepEqual(usableSettings({ llmBaseUrl: "https://openrouter.ai/api/v1", llmModel: "deepseek/deepseek-chat", llmApiKey: "sk-llm" }), { llmBaseUrl: "https://openrouter.ai/api/v1", llmModel: "deepseek/deepseek-chat" });
+  assert.deepEqual(usableSettings({ llmBaseUrl: "", llmModel: 7 }), {});
   // A pika install: its key, its model and its LLM key are not settings; the server and the credential are.
   assert.deepEqual(
     usableSettings({ provider: "pika", model: "pika/pika-h3-flex/text-to-video", apiKey: KEY, llmApiKey: "sk-llm", serverUrl: "http://192.168.1.20:8787", higgsfieldKey: HF_CREDENTIAL, resolution: "720p" }),
@@ -2912,7 +3102,7 @@ test("popup, logged in and no credential anywhere: 製作影片 generates a clip
     {
       method: "POST",
       path: "/batches",
-      body: { provider: "higgsfield", model: WAN, scenes: lazyScenes(text).map(({ prompt }) => ({ prompt, durationSec: secondsOf(prompt), resolution: "480p" })) },
+      body: { provider: "higgsfield", model: WAN, scenes: plannedScenes(text).map(({ prompt }) => ({ prompt, durationSec: secondsOf(prompt), resolution: "480p" })) },
     },
   ]);
   assert.equal(Object.hasOwn(generated[1], "apiKey"), false);
@@ -2923,10 +3113,18 @@ test("popup, logged in and no credential anywhere: 製作影片 generates a clip
   assert.equal(/憑證|API key|登入/.test($("chapterStatus").textContent + $("status").textContent), false);
 
   // Nothing that generates carried a credential, nothing of one — or of the login — was stored.
+  // (Brief 024: the storyboard's `/split` names the LLM's key as the empty string — the one `apiKey` any request
+  // has, and it holds nothing. That one is held to being exactly "", and every body to carrying no other.)
   assert.deepEqual(strayRequests(popup), []);
   for (const request of popup.requests) {
-    assert.equal(/apiKey|keyId|secret/i.test(JSON.stringify(request.body ?? {})), false, `${request.method} ${request.path}`);
+    let body = request.body ?? {};
+    if (request.path === "/split") {
+      assert.equal(body.llm.apiKey, "");
+      body = { ...body, llm: { baseUrl: body.llm.baseUrl, model: body.llm.model } };
+    }
+    assert.equal(/apiKey|keyId|secret/i.test(JSON.stringify(body)), false, `${request.method} ${request.path}`);
   }
+  assert.equal(popup.requests.filter((request) => request.path === "/split").length, 1);
   assert.equal(Object.keys(popup.storage).some((key) => /key|account|auth|token|login/i.test(key)), false, Object.keys(popup.storage).join(","));
 });
 
@@ -3372,7 +3570,7 @@ test("brief 020, popup: logged in, the settings load the account's models into t
     provider: "higgsfield",
     model: WAN,
     account: { model: "kling-3.0" },
-    scenes: lazyScenes(text).map(({ prompt }) => ({ prompt, durationSec: secondsOf(prompt), resolution: "480p" })),
+    scenes: plannedScenes(text).map(({ prompt }) => ({ prompt, durationSec: secondsOf(prompt), resolution: "480p" })),
   });
   for (const body of generated) {
     assert.equal(Object.hasOwn(body, "apiKey"), false);
@@ -3483,15 +3681,14 @@ test("brief 020, popup: logged in, the confirm step shows 預計 X credits／剩
   assert.equal($("creditsNote").textContent, "");
 
   const text = chapterOf(2);
-  const scenes = lazyScenes(text);
+  const scenes = plannedScenes(text);
   $("mainText").value = text;
   await $("makeVideo").fire("click");
   await popup.settle();
-  // The account's models first (brief 022: the chosen model's prompt limit sizes the scenes — these two report
-  // none, so the body is what it was). The plan, then: is a login held? It is — a quote for exactly this plan, and the balance.
+  // The plan (brief 024: one `/split` to the LLM on this machine — the account's models are not asked for it:
+  // no scene is sized by a model's prompt limit any more). Then: is a login held? It is — a quote for exactly this plan, and the balance.
   assert.deepEqual(popup.requests.slice(1), [
-    { method: "GET", path: "/mcp/models", body: undefined },
-    { method: "POST", path: "/split-lazy", body: { text, maxScenes: 21 } },
+    { method: "POST", path: "/split", body: splitBodyOf(text) },
     { method: "GET", path: "/auth/status", body: undefined },
     { method: "POST", path: "/quote", body: { scenes: scenes.map(({ prompt }) => ({ prompt, durationSec: secondsOf(prompt) })) } },
     { method: "GET", path: "/credits", body: undefined },
@@ -3794,7 +3991,7 @@ test("brief 021, the markup and the wiring: 全部重生 sits next to 開始生�
   assert.match(note, /原樣重送通常會再被擋/);
   assert.match(note, /請先展開「分鏡」改寫那一段，再按「全部重生」/);
   assert.match(note, /成功的片段不動/);
-  assert.match(note, /ViVid 不會替你改寫/, "no automatic rewriting: there is no LLM in this build");
+  assert.match(note, /ViVid 不會替你改寫/, "no automatic rewriting of a refused prompt: the LLM of brief 024 writes the storyboard, and that is all it is asked");
   // popup.js shows and hides the note; it never writes it.
   assert.equal(POPUP_JS.split('$("regenerateAllNote")').length - 1, 1);
   assert.match(POPUP_JS, /\$\("regenerateAllNote"\)\.hidden = failed === 0;/);
@@ -4062,26 +4259,35 @@ import { LAZY_CHARS_PER_SCENE_RANGE as SERVER_LAZY_RANGE, LAZY_PROMPT_OVERHEAD a
 
 const BACKGROUND_JS = readFileSync(new URL("../background.js", import.meta.url), "utf8");
 
-/** Every id app.html declared as the full page of brief 020 (v15), in document order. The side panel is the same document. Brief 023 added one: `durationNote`. */
+/**
+ * Every id app.html declared as the full page of brief 020 (v15), in document order. The side panel is the same
+ * document. Brief 023 added one: `durationNote`. Brief 024 added seven — the character bible above the confirm
+ * step (`styleBlock`, `planStyle`) and the block of the storyboard's LLM in the settings (`llmBlock`, `llmBaseUrl`,
+ * `llmModel`, `llmNote`, `matureNote`) — and removed one, `lazyNote`: the note of the mechanical cut the owner rejected.
+ */
 const APP_IDS = [
   "openSettings", "mainView", "serverDown", "serverDownText", "serverDownSettings", "serverHost", "mainText", "grabFull", "grab", "textCount",
   "grabStatus", "quickSingle", "modeNote", "videoAdvanced", "notes", "estimate", "makeVideo", "singleArea", "status", "cost", "result",
-  "chapterArea", "confirm", "planHeader", "creditsNote", "startBatch", "regenerateAll", "regenerateAllNote", "planDetails", "plan",
+  "chapterArea", "styleBlock", "planStyle", "confirm", "planHeader", "creditsNote", "startBatch", "regenerateAll", "regenerateAllNote", "planDetails", "plan",
   "chapterStatus", "chapterResult", "settingsView", "closeSettings", "settingsNotice", "serverUrl", "checkHealth", "healthResult",
   "higgsfieldAccount", "accountStatus", "accountLogin", "accountLogout", "accountNote", "higgsfieldTools", "higgsfieldModel",
   "higgsfieldModelNote", "characterFile", "characterRemove", "characterStatus", "useCharacter", "higgsfieldKeyField", "higgsfieldKey",
-  "higgsfieldKeySaved", "higgsfieldKeyClear", "higgsfieldNote", "lazyNote", "settingsAdvanced", "duration", "durationNote", "resolution",
+  "higgsfieldKeySaved", "higgsfieldKeyClear", "higgsfieldNote", "llmBlock", "llmBaseUrl", "llmModel", "llmNote", "matureNote", "settingsAdvanced",
+  "duration", "durationNote", "resolution",
 ];
 
-test("brief 022, app.html is the side panel's document: the ids and storage keys of the full page, unchanged (but for the one note brief 023 added), and CSS that fits a panel about 400 px wide", () => {
-  assert.deepEqual([...APP_HTML.matchAll(/ id="([^"]+)"/g)].map(([, id]) => id), APP_IDS, "no id removed, renamed or moved — and none added but durationNote");
+test("brief 022, app.html is the side panel's document: the ids and storage keys of the full page, unchanged but for the one note brief 023 added and the storyboard of brief 024 (its bible, its LLM block, and the lazy note gone), and CSS that fits a panel about 400 px wide", () => {
+  assert.deepEqual([...APP_HTML.matchAll(/ id="([^"]+)"/g)].map(([, id]) => id), APP_IDS, "no id renamed or moved; none removed but lazyNote; none added but durationNote and the seven of brief 024");
+  assert.equal(APP_IDS.length, 66, "59 of brief 020, + durationNote, + 7 of brief 024, − lazyNote");
   assert.equal(new Set(APP_IDS).size, APP_IDS.length);
   // What is kept in chrome.storage.local goes by the same names: the fields, the plan, the last clip, the noted tab.
-  assert.deepEqual(PERSISTED, ["serverUrl", "higgsfieldKey", "duration", "resolution", "higgsfieldModel", "useCharacter", "mainText", "notes", "quickSingle"]);
+  // (Brief 024: `llmBaseUrl` and `llmModel` are stored again, under the names they had before brief 018 retired them.)
+  assert.deepEqual(PERSISTED, ["serverUrl", "higgsfieldKey", "duration", "resolution", "higgsfieldModel", "useCharacter", "llmBaseUrl", "llmModel", "mainText", "notes", "quickSingle"]);
   assert.match(POPUP_JS, /\nconst CHAPTER_KEY = "chapterDraft";\nconst SINGLE_KEY = "singleJob";\n/);
   assert.match(POPUP_JS, /\nconst SOURCE_TAB_KEY = "sourceTab";\n/);
-  // No field was added for the scene size (it is read from the model, never typed) and none for the clip length (brief 023: measured from the text — its element is a read-only display).
-  assert.equal(APP_HTML.split("<input").length - 1, 6);
+  // No field was added for the scene size (never typed) and none for the clip length (brief 023: measured from the text — its
+  // element is a read-only display). Brief 024 added two: the base URL and the model of the storyboard's LLM.
+  assert.equal(APP_HTML.split("<input").length - 1, 8);
   assert.equal(APP_HTML.split("<textarea").length - 1, 2);
   assert.equal(APP_HTML.split("<select").length - 1, 2);
   assert.match(APP_HTML, /<input id="duration" type="text" value="自動" readonly>/);
@@ -4383,7 +4589,7 @@ test("brief 022, accountModels and promptMaxFor: a model's own prompt limit is k
   assert.deepEqual(buildLazySplitBody("夜色很深。", promptMaxFor(models, "kling-3.0")), { text: "夜色很深。", maxScenes: 21, charsPerScene: 1815 });
 });
 
-test("brief 022, popup: a plan is sized by the chosen model's prompt limit — fewer, fuller scenes; no limit or no login leaves the body as it was; 20 scenes is still the most; the clip length follows each scene's text (brief 023)", async (t) => {
+test("brief 022 → 024, popup: a storyboard is not sized by the chosen model's prompt limit — no model list is asked for a plan, no size or count is sent, and the plan is the LLM's whatever the model; the settings still say the chosen model's limit; the clip length follows each scene's text (brief 023)", async (t) => {
   const account = { authenticated: true };
   const tools = {
     models: [
@@ -4398,8 +4604,6 @@ test("brief 022, popup: a plan is sized by the chosen model's prompt limit — f
   const popup = await openPopup("sized-plan", { higgsfieldModel: "kling-3.0" }, toolServer(account, tools, generated), handTimers().globals);
   t.after(popup.close);
   const { $ } = popup;
-  const READY = "分鏡好了：確認段數和費用說明後按「開始生成」。要改內容可以展開「分鏡」。";
-  const CUT = "一次最多 20 段：文字比較長，後面的部分沒有排進分鏡（可以分次貼上）。";
   /** Plan `text` with `model` chosen; resolves to the requests it took and the prompts of the plan that came of it. */
   const planWith = async (model, text) => {
     $("higgsfieldModel").value = model;
@@ -4410,89 +4614,82 @@ test("brief 022, popup: a plan is sized by the chosen model's prompt limit — f
     await popup.settle();
     return { asked: popup.requests.slice(from), prompts: popup.storage.chapterDraft.scenes.map((scene) => scene.prompt) };
   };
-  const text = chapterOf(30); // 6058 characters: 21 scenes and more at 240 a scene
+  const text = chapterOf(30); // 6058 characters, thirty paragraphs
 
-  // The model of the settings takes 2000 characters: the server is asked for the list, and the plan for scenes of 2000 − 185.
+  // The model of the settings takes 2000 characters. Brief 022 asked the server for the model list and cut scenes of
+  // 2000 − 185. Brief 024: the plan is one `/split` — the text, the LLM, the 18+ mode — and the first thing asked.
   const kling = await planWith("kling-3.0", text);
   assert.deepEqual(kling.asked.slice(0, 2), [
-    { method: "GET", path: "/mcp/models", body: undefined },
-    { method: "POST", path: "/split-lazy", body: { text, maxScenes: 21, charsPerScene: 1815 } },
+    { method: "POST", path: "/split", body: splitBodyOf(text) },
+    { method: "GET", path: "/auth/status", body: undefined },
   ]);
-  assert.equal($("planHeader").textContent, "4 段・費用以 Higgsfield 帳單為準");
-  assert.deepEqual(kling.prompts.map((prompt) => prompt.length), [1999, 1994, 1994, 782], "full to the limit, never over it; the last holds what is left");
-  assert.equal($("chapterStatus").textContent, `${READY}每段依模型的 prompt 上限（2000 字）盡量排滿，最多 1815 字原文。`, "nothing was cut off: the whole text is in the plan");
+  assert.equal($("planHeader").textContent, "10 段・費用以 Higgsfield 帳單為準");
+  assert.deepEqual(kling.prompts, plannedScenes(text).map((scene) => scene.prompt));
+  assert.deepEqual(kling.prompts.map((prompt) => prompt.length), Array(10).fill(735), "the LLM's own prompts: the cast, then three paragraphs each");
+  assert.equal($("chapterStatus").textContent, PLAN_READY, "nothing about a size, and nothing cut off: the whole text is in the plan");
   for (const n of [1, 15, 30]) {
     assert.ok(kling.prompts.join("\n").includes(`第${n}幕。`), `第${n}幕`);
   }
-  // Brief 023: the clip length follows the size. Scenes filled to a 2000-character limit are 30 s clips (the last,
-  // 782 characters, 17 s) — said under the field, which itself only says 自動 — and that is what is quoted for the plan.
+  // Brief 023: the clip length follows each prompt. 735 characters are 16 s — said under the field, which itself
+  // only says 自動 — and that is what is quoted for the plan.
   assert.equal($("duration").value, "自動");
-  assert.deepEqual(kling.prompts.map(secondsOf), [30, 30, 30, 17]);
-  assert.equal($("durationNote").textContent, "依每段字數決定，2–30 秒。目前的分鏡：每段 17–30 秒");
+  assert.deepEqual(kling.prompts.map(secondsOf), Array(10).fill(16));
+  assert.equal($("durationNote").textContent, "依每段字數決定，2–30 秒。目前的分鏡：每段 16 秒");
   assert.deepEqual(kling.asked.find((request) => request.path === "/quote").body, { scenes: kling.prompts.map((prompt) => ({ prompt, durationSec: secondsOf(prompt) })), account: { model: "kling-3.0" } });
 
-  // A model that reports no limit: nothing about size goes out, and the plan is the one of before — 20 scenes, the rest left out.
-  const wan = await planWith("wan-3.0", text);
-  assert.deepEqual(wan.asked[1], { method: "POST", path: "/split-lazy", body: { text, maxScenes: 21 } });
-  assert.equal($("planHeader").textContent, "20 段・費用以 Higgsfield 帳單為準");
-  assert.equal($("chapterStatus").textContent, `${READY}${CUT}`);
-  assert.deepEqual(wan.prompts, lazyScenes(text).map((scene) => scene.prompt));
-  assert.ok(kling.prompts.length < wan.prompts.length / 4 && Math.min(...kling.prompts.slice(0, -1).map((prompt) => prompt.length)) > 4 * Math.max(...wan.prompts.map((prompt) => prompt.length)), "fewer scenes, each several times fuller");
+  // A model that reports no limit, one with a wide limit, auto: the plan is asked for in the same words, and is the same plan.
+  for (const model of ["wan-3.0", "cinema-studio-4.0", "auto"]) {
+    const other = await planWith(model, text);
+    assert.deepEqual(other.asked[0], { method: "POST", path: "/split", body: splitBodyOf(text) }, model);
+    assert.deepEqual(other.prompts, kling.prompts, model);
+    assert.equal($("planHeader").textContent, "10 段・費用以 Higgsfield 帳單為準", model);
+  }
 
-  // A wider limit, a single scene; auto, the smallest limit any listed model reports.
-  const cinema = await planWith("cinema-studio-4.0", text);
-  assert.deepEqual(cinema.asked[1].body, { text, maxScenes: 21, charsPerScene: 9815 });
-  assert.equal($("planHeader").textContent, "1 段・費用以 Higgsfield 帳單為準");
-  const auto = await planWith("auto", text);
-  assert.deepEqual(auto.asked[1].body, { text, maxScenes: 21, charsPerScene: 1815 });
-  assert.deepEqual(auto.prompts, kling.prompts);
-
-  // The list is read anew for each plan: a model that now reports 800 gets scenes of 615 — and a text too long
-  // even so still stops at 20 scenes and still says so.
+  // A model with a short limit changes nothing about it either; and a longer text is still the LLM's count — 12 here, not 20.
   tools.models = [...tools.models, { id: "short-prompt", purpose: "", promptMax: 800 }];
   const short = await planWith("short-prompt", text);
-  assert.deepEqual(short.asked[1].body, { text, maxScenes: 21, charsPerScene: 615 });
-  assert.equal($("planHeader").textContent, "10 段・費用以 Higgsfield 帳單為準");
-  assert.ok(short.prompts.every((prompt) => prompt.length <= 800));
+  assert.deepEqual(short.asked[0].body, splitBodyOf(text));
+  assert.deepEqual(short.prompts, kling.prompts);
   const long = chapterOf(80);
-  const cut = await planWith("short-prompt", long);
-  assert.deepEqual(cut.asked[1].body, { text: long, maxScenes: 21, charsPerScene: 615 });
-  assert.equal($("planHeader").textContent, "20 段・費用以 Higgsfield 帳單為準");
-  assert.equal(cut.prompts.length, 20);
-  assert.equal($("chapterStatus").textContent, `${READY}每段依模型的 prompt 上限（800 字）盡量排滿，最多 615 字原文。${CUT}`);
-  assert.deepEqual(cut.prompts, lazySplit(long, { maxScenes: 21, charsPerScene: 615 }).scenes.slice(0, 20).map((scene) => scene.prompt));
+  const longer = await planWith("short-prompt", long);
+  assert.deepEqual(longer.asked[0].body, splitBodyOf(long));
+  assert.equal($("planHeader").textContent, "12 段・費用以 Higgsfield 帳單為準");
+  assert.equal(longer.prompts.length, 12);
+  assert.equal($("chapterStatus").textContent, PLAN_READY);
+  assert.deepEqual(longer.prompts, plannedScenes(long).map((scene) => scene.prompt));
 
-  // The settings say what the chosen model's limit means for a plan — and nothing about one for a model that reports none.
+  // The settings still say the chosen model's limit — as a fact about the model, no longer as a size the scenes
+  // are filled to — and nothing about one for a model that reports none.
   await $("openSettings").fire("click");
   await popup.settle();
-  assert.equal($("higgsfieldModelNote").textContent, "已載入 4 個影片模型。這個模型的 prompt 上限是 800 字：分鏡每段會盡量排滿 615 字（已扣掉固定的鏡頭描述）。");
+  assert.equal($("higgsfieldModelNote").textContent, "已載入 4 個影片模型。這個模型的 prompt 上限是 800 字。");
   $("higgsfieldModel").value = "wan-3.0";
   await $("higgsfieldModel").fire("change");
   assert.equal($("higgsfieldModelNote").textContent, "已載入 4 個影片模型。");
   $("higgsfieldModel").value = "kling-3.0";
   await $("higgsfieldModel").fire("change");
-  assert.equal($("higgsfieldModelNote").textContent, "已載入 4 個影片模型。這個模型的 prompt 上限是 2000 字：分鏡每段會盡量排滿 1815 字（已扣掉固定的鏡頭描述）。");
+  assert.equal($("higgsfieldModelNote").textContent, "已載入 4 個影片模型。這個模型的 prompt 上限是 2000 字。");
+  assert.equal(/排滿|鏡頭描述/.test(POPUP_JS + APP_HTML), false, "the words of the mechanical cut are gone from the panel");
   await $("closeSettings").fire("click");
   await popup.settle();
 
-  // Logged out: the server refuses the list (401), so there is no limit to go by, whatever was read before.
+  // Logged out: the plan is asked for exactly as it was — it never depended on the login — and is the same plan.
   account.authenticated = false;
   const loggedOut = await planWith("kling-3.0", text);
-  assert.deepEqual(loggedOut.asked.slice(0, 2), [
-    { method: "GET", path: "/mcp/models", body: undefined },
-    { method: "POST", path: "/split-lazy", body: { text, maxScenes: 21 } },
+  assert.deepEqual(loggedOut.asked, [
+    { method: "POST", path: "/split", body: splitBodyOf(text) },
+    { method: "GET", path: "/auth/status", body: undefined },
   ]);
-  assert.equal($("chapterStatus").textContent, `${READY}${CUT}`);
-  assert.deepEqual(loggedOut.prompts, wan.prompts);
+  assert.equal($("chapterStatus").textContent, PLAN_READY);
+  assert.deepEqual(loggedOut.prompts, kling.prompts);
 
-  // Planning generated nothing, and every body that named a size named a whole number the server takes.
+  // Seven plans, seven `/split`s; the model list was read once — by the settings, when they were opened — and never
+  // for a plan. Planning generated nothing, and no request named a size or a count.
+  assert.equal(popup.requests.filter((request) => request.path === "/split").length, 7);
+  assert.equal(popup.requests.filter((request) => request.path === "/mcp/models").length, 1);
   assert.deepEqual(generated, []);
   assert.deepEqual(strayRequests(popup), []);
-  for (const { path, body } of popup.requests) {
-    if (path === "/split-lazy" && Object.hasOwn(body, "charsPerScene")) {
-      assert.ok(Number.isInteger(body.charsPerScene) && body.charsPerScene >= SERVER_LAZY_RANGE.min && body.charsPerScene <= SERVER_LAZY_RANGE.max, String(body.charsPerScene));
-    }
-  }
+  assert.equal(/charsPerScene|maxScenes|targetScenes/.test(JSON.stringify(popup.requests)), false);
 });
 
 // ---- Brief 023: a clip is as long as its scene's text asks for ---------------------------------------
@@ -4617,38 +4814,39 @@ test("brief 023, popup: each scene of a plan carries its own length — in the q
   assert.equal($("durationNote").textContent, "依每段字數決定，2–30 秒");
   assert.deepEqual(popup.storage, { duration: "12" }, "what was stored is left alone");
 
-  // Three scenes of three sizes: the chunker's own cut of this text.
+  // Three scenes of three sizes: what the (stubbed) LLM writes for this text — the cast's 132 characters, a space, the paragraph.
   const text = [paragraphOf(230, "第一幕。"), paragraphOf(30, "第二幕。"), paragraphOf(230, "第三幕。")].join("\n\n");
-  const scenes = lazyScenes(text);
-  assert.deepEqual(scenes.map(({ prompt }) => prompt.length), [420, 216, 411]);
+  const scenes = plannedScenes(text);
+  assert.deepEqual(scenes.map(({ prompt }) => prompt.length), [363, 163, 363]);
   $("mainText").value = text;
   await $("makeVideo").fire("click");
   await popup.settle();
   assert.equal($("planHeader").textContent, "3 段・費用以 Higgsfield 帳單為準");
-  // The quote: one length per scene, each from its own prompt — 420 characters are 9 s, 216 are 5 s, 411 are 9 s.
+  // The quote: one length per scene, each from its own prompt — 363 characters are 8 s, 163 are 4 s.
   const quoted = popup.requests.filter((request) => request.path === "/quote");
   assert.deepEqual(quoted.map((request) => request.body), [
-    { scenes: [{ prompt: scenes[0].prompt, durationSec: 9 }, { prompt: scenes[1].prompt, durationSec: 5 }, { prompt: scenes[2].prompt, durationSec: 9 }] },
+    { scenes: [{ prompt: scenes[0].prompt, durationSec: 8 }, { prompt: scenes[1].prompt, durationSec: 4 }, { prompt: scenes[2].prompt, durationSec: 8 }] },
   ]);
   // The note under the field now says what this plan's clips are.
-  assert.equal($("durationNote").textContent, "依每段字數決定，2–30 秒。目前的分鏡：每段 5–9 秒");
+  assert.equal($("durationNote").textContent, "依每段字數決定，2–30 秒。目前的分鏡：每段 4–8 秒");
   assert.equal($("duration").value, "自動");
   // The length is not stored with the plan (it is what the prompt measures), and the old setting is not written over.
   assert.deepEqual(popup.storage.chapterDraft.scenes.map((scene) => Object.keys(scene)), [["title", "prompt", "id"], ["title", "prompt", "id"], ["title", "prompt", "id"]]);
   assert.equal(popup.storage.duration, "12");
 
   // The owner tries the field anyway (a browser does not let them; the stub does): nothing is saved, nothing changes.
-  $("duration").value = "8";
+  // (17: a length no scene of this test measures, so that it would show if it went anywhere.)
+  $("duration").value = "17";
   await $("duration").fire("input");
   await $("duration").fire("change");
   assert.equal(popup.storage.duration, "12", "not written over");
-  assert.equal($("durationNote").textContent, "依每段字數決定，2–30 秒。目前的分鏡：每段 5–9 秒");
+  assert.equal($("durationNote").textContent, "依每段字數決定，2–30 秒。目前的分鏡：每段 4–8 秒");
 
   // The owner rewrites the short scene into a long one, and trims the first: the note follows as they type.
   const long = "雨".repeat(1000);
   sceneRow(popup, 2).prompt.value = long;
   await sceneRow(popup, 2).prompt.fire("input");
-  assert.equal($("durationNote").textContent, "依每段字數決定，2–30 秒。目前的分鏡：每段 9–21 秒");
+  assert.equal($("durationNote").textContent, "依每段字數決定，2–30 秒。目前的分鏡：每段 8–21 秒");
   sceneRow(popup, 1).prompt.value = "A lantern keeper walks into heavy rain.";
   await sceneRow(popup, 1).prompt.fire("input");
   assert.equal($("durationNote").textContent, "依每段字數決定，2–30 秒。目前的分鏡：每段 2–21 秒");
@@ -4664,14 +4862,14 @@ test("brief 023, popup: each scene of a plan carries its own length — in the q
     scenes: [
       { prompt: "A lantern keeper walks into heavy rain.", durationSec: 2, resolution: "720p" },
       { prompt: long, durationSec: 21, resolution: "720p" },
-      { prompt: scenes[2].prompt, durationSec: 9, resolution: "720p" },
+      { prompt: scenes[2].prompt, durationSec: 8, resolution: "720p" },
     ],
   }]);
-  // Not one global value: nothing that went out carried the 8 that was typed, or the 12 that was stored.
+  // Not one global value: nothing that went out carried the 17 that was typed, or the 12 that was stored.
   for (const { path, body } of popup.requests) {
     for (const scene of body?.scenes ?? []) {
       assert.equal(scene.durationSec, secondsOf(scene.prompt), `${path}: ${scene.prompt.length} characters`);
-      assert.equal(scene.durationSec === 8 || scene.durationSec === 12, false, path);
+      assert.equal(scene.durationSec === 17 || scene.durationSec === 12, false, path);
     }
   }
   assert.equal(popup.storage.duration, "12");
@@ -4686,13 +4884,13 @@ test("brief 023, popup: a plan edited through its textareas without an input eve
   $("mainText").value = chapterOf(2);
   await $("makeVideo").fire("click");
   await popup.settle();
-  assert.equal($("durationNote").textContent, "依每段字數決定，2–30 秒。目前的分鏡：每段 8–9 秒", "390 characters and 381: 9 s and 8 s");
+  assert.equal($("durationNote").textContent, "依每段字數決定，2–30 秒。目前的分鏡：每段 7 秒", "333 characters each (the cast's 132, a space, a paragraph of 200): 7 s");
   const long = "雪".repeat(1393);
   sceneRow(popup, 2).prompt.value = long; // no input event
   await $("startBatch").fire("click");
   await popup.settle();
-  assert.deepEqual(generated[0].scenes.map((scene) => [scene.prompt.length, scene.durationSec]), [[390, 9], [1393, 30]]);
-  assert.equal($("durationNote").textContent, "依每段字數決定，2–30 秒。目前的分鏡：每段 9–30 秒");
+  assert.deepEqual(generated[0].scenes.map((scene) => [scene.prompt.length, scene.durationSec]), [[333, 7], [1393, 30]]);
+  assert.equal($("durationNote").textContent, "依每段字數決定，2–30 秒。目前的分鏡：每段 7–30 秒");
 });
 
 test("brief 023, popup: 重生 and 全部重生 measure the prompt again — an edited scene is sent with the length its new text asks for", async (t) => {
@@ -4784,6 +4982,484 @@ test("brief 023, popup: the single clip is measured too — the text that is sen
   }
   assert.equal(generated.length, 4);
   assert.deepEqual(strayRequests(popup), []);
+});
+
+// ---- Brief 024: the storyboard comes from an LLM on this machine, with a character bible to review ------
+
+import { STORYBOARD_NOTE, STORYBOARD_SETTINGS, STORYBOARD_WAITING, storyboardLlm, storyboardProblem, storyboardReview } from "../api.js";
+import { splitSystemPrompt } from "../../server/src/llm.ts";
+
+/** A key of a cloud LLM, as an install from before brief 018 may still hold one: it must go nowhere. */
+const STALE_LLM_KEY = "sk-llm-STALE-not-a-real-key-7d1e";
+/** Where a failed storyboard points when the trouble is not the LLM's: the server itself. */
+const TO_THE_SERVER_URL = "ViVid server 沒有正常回應：請到「設定」確認 Server URL，並確認 server 正在執行。ViVid 不會改用機械切段。";
+/** Where a failed storyboard points: the two fields. */
+const TO_THE_LLM_FIELDS = "請到「設定」裡的「分鏡：本機 LLM」確認 Base URL（必須在這台機器上）和 Model，並確認那個模型已經在執行。ViVid 不會改用機械切段。";
+
+/** A ViVid server whose `/split` answers `[status, body]` as `answer(text)` says — the LLM's trouble, as the real server reports it. */
+function splitAnswering(answer, extra = () => undefined) {
+  const base = vividServer();
+  return (request) => (request.method === "POST" && request.path === "/split" ? answer(request.body.text) : extra(request) ?? base(request));
+}
+
+test("brief 024, storyboardLlm: the two fields become { baseUrl, model, apiKey: \"\" } — this machine only, the defaults for an empty field, and no way for a key to get in", () => {
+  // The defaults: Ollama's OpenAI-compatible root on this machine, and a small instruct model.
+  assert.deepEqual(storyboardLlm("", ""), { baseUrl: "http://127.0.0.1:11434/v1", model: "qwen2.5:7b-instruct", apiKey: "" });
+  assert.deepEqual(storyboardLlm(undefined, undefined), { baseUrl: LOCAL_LLM_BASE_URL, model: STORYBOARD_LLM_MODEL, apiKey: "" });
+  assert.deepEqual(storyboardLlm("   ", " \t"), { baseUrl: LOCAL_LLM_BASE_URL, model: STORYBOARD_LLM_MODEL, apiKey: "" });
+  assert.equal(STORYBOARD_LLM_MODEL, "qwen2.5:7b-instruct");
+  assert.equal(/uncensored|abliterat/i.test(STORYBOARD_LLM_MODEL), false);
+  assert.notEqual(STORYBOARD_LLM_MODEL, LOCAL_LLM_MODEL, "not the 35B default of the Spark track");
+  // As typed, trimmed; any loopback spelling the server takes.
+  assert.deepEqual(storyboardLlm(" http://localhost:8080/v1 ", " llama3.2:3b-instruct-q4_K_M "), { baseUrl: "http://localhost:8080/v1", model: "llama3.2:3b-instruct-q4_K_M", apiKey: "" });
+  for (const base of ["http://127.0.0.1:11434/v1", "http://127.0.0.1:1234/v1/", "http://localhost:11434/v1", "http://[::1]:11434/v1", "http://127.9.9.9/v1", "https://localhost/v1"]) {
+    const llm = storyboardLlm(base, "m");
+    assert.deepEqual(llm, { baseUrl: base, model: "m", apiKey: "" }, base);
+    assert.equal(serverIsLoopbackUrl(llm.baseUrl), true, `the server calls ${base} this machine too: it asks for no key`);
+  }
+  // The key is the empty string, always: exactly three fields, and no argument a key could come in by.
+  assert.equal(storyboardLlm.length, 2);
+  assert.deepEqual(Object.keys(storyboardLlm("", "")), ["baseUrl", "model", "apiKey"]);
+  assert.deepEqual(storyboardLlm("http://127.0.0.1:11434/v1", "m", STALE_LLM_KEY), { baseUrl: "http://127.0.0.1:11434/v1", model: "m", apiKey: "" });
+
+  // Anything that is not this machine stops here, before a request: a cloud service, a machine on the LAN,
+  // a name that only looks local, something that is not a URL. The message names the host — not the whole of
+  // what was typed, so nothing pasted into the field by mistake (a key, credentials in a URL) is repeated.
+  for (const [base, said] of [
+    ["https://openrouter.ai/api/v1", "目前填的是 openrouter.ai"],
+    ["https://api.openai.com/v1", "目前填的是 api.openai.com"],
+    ["http://192.168.1.50:11434/v1", "目前填的是 192.168.1.50:11434"],
+    ["http://spark.local:11434/v1", "目前填的是 spark.local:11434"],
+    ["http://0.0.0.0:11434/v1", "目前填的是 0.0.0.0:11434"],
+    ["http://localhost.example.com/v1", "目前填的是 localhost.example.com"],
+    [`https://user:${STALE_LLM_KEY}@llm.example.com/v1?key=${STALE_LLM_KEY}`, "目前填的是 llm.example.com"],
+    ["127.0.0.1:11434/v1", "目前填的不是網址"],
+    ["localhost", "目前填的不是網址"],
+    [STALE_LLM_KEY, "目前填的不是網址"],
+    ["ftp://127.0.0.1/v1", "目前填的是 127.0.0.1"],
+  ]) {
+    assert.throws(
+      () => storyboardLlm(base, "m"),
+      (err) => {
+        assert.equal(err.message, `分鏡的 LLM 必須在這台機器上：Base URL 只接受 http://127.0.0.1 或 http://localhost（${said}）`, base);
+        assert.equal(err.storyboard, true);
+        assert.equal(err.message.includes(STALE_LLM_KEY), false, "what was typed is not repeated");
+        return true;
+      },
+      base,
+    );
+    assert.equal(serverIsLoopbackUrl(base), false, `${base}: the server would have demanded a key`);
+  }
+  // What it builds is what `splitText` posts, as it is.
+  assert.equal(STORYBOARD_MATURE, "adapt");
+  assert.ok(splitSystemPrompt(STORYBOARD_MATURE).includes("Mature content"), "the server's own 18+ rule is in the prompt of that mode");
+});
+
+test("brief 024, the words: what a failed storyboard says (the reason, where to fix it, and that nothing was cut mechanically), what a finished one says, and what stands under 製作影片", () => {
+  const answered = (status, message) => Object.assign(new Error(message), { status });
+  // The LLM's trouble, as the server reports it (an HTTP status came back): the pointer is to the two fields.
+  for (const [err, why] of [
+    [answered(502, "LLM request failed: connect ECONNREFUSED 127.0.0.1:11434"), "LLM request failed: connect ECONNREFUSED 127.0.0.1:11434"],
+    [answered(502, "LLM request timed out after 600 s"), "LLM request timed out after 600 s"],
+    [answered(502, "LLM reply has no usable scene plan"), "LLM reply has no usable scene plan"],
+    [answered(502, "LLM request failed: HTTP 404 (model 'qwen2.5:7b-instruct' not found)"), "LLM request failed: HTTP 404 (model 'qwen2.5:7b-instruct' not found)"],
+    [answered(400, "llm.baseUrl must be an http:// or https:// URL without query or fragment"), "llm.baseUrl must be an http:// or https:// URL without query or fragment"],
+  ]) {
+    assert.equal(storyboardProblem(err), `沒有產生分鏡：${why}\n${TO_THE_LLM_FIELDS}`);
+  }
+  // A Base URL that is not this machine never reached the server: the same pointer.
+  let refused;
+  try {
+    storyboardLlm("https://openrouter.ai/api/v1", "m");
+  } catch (err) {
+    refused = err;
+  }
+  assert.equal(storyboardProblem(refused), `沒有產生分鏡：${refused.message}\n${TO_THE_LLM_FIELDS}`);
+  // Anything else is not the LLM's trouble but the server's own — no answer at all, a Server URL that is not one,
+  // a 2xx that is not a plan (something else is listening there): the pointer is to the Server URL. Still no mechanical cut.
+  for (const err of [new TypeError("Failed to fetch"), new Error("server URL must start with http:// or https://"), new Error("server did not return a scene plan"), new Error("server returned something that is not a JSON object")]) {
+    assert.equal(storyboardProblem(err), `沒有產生分鏡：${err.message}\n${TO_THE_SERVER_URL}`);
+  }
+  assert.equal(storyboardProblem("odd"), `沒有產生分鏡：odd\n${TO_THE_SERVER_URL}`);
+  assert.ok(TO_THE_SERVER_URL.endsWith("ViVid 不會改用機械切段。") && TO_THE_LLM_FIELDS.endsWith("ViVid 不會改用機械切段。"));
+  // The place it points at is the block's own title, as the page writes it.
+  assert.equal(STORYBOARD_SETTINGS, "「設定」裡的「分鏡：本機 LLM」");
+  assert.ok(LLM_BLOCK.includes('<div class="label">分鏡：本機 LLM</div>'));
+  assert.ok(TO_THE_LLM_FIELDS.includes(STORYBOARD_SETTINGS));
+
+  // A finished storyboard: read the bible first — or, when the LLM gave none, check the scenes by hand.
+  assert.equal(storyboardReview(BIBLE), "請先看過上面的「角色設定」：每一段的 prompt 都會重複這些描述。");
+  for (const none of ["", "   ", undefined, null]) {
+    assert.equal(storyboardReview(none), "這次 LLM 沒有回傳角色設定：請展開「分鏡」，確認各段對同一個人物的描述一致。", String(none));
+  }
+  assert.ok(PLAN_READY.endsWith(storyboardReview(BIBLE)));
+  // Under 製作影片, and while waiting: who is asked, that no key is involved and nothing is spent. No price, no estimate.
+  assert.equal(STORYBOARD_NOTE, PLAN_NOTE);
+  for (const part of ["這台機器上的 LLM", "不需要 key", "不花錢", "「開始生成」才開始計費"]) {
+    assert.ok(STORYBOARD_NOTE.includes(part), part);
+  }
+  assert.equal(STORYBOARD_WAITING, "產生分鏡中…（LLM 正在讀全文、整理角色設定；第一次載入模型可能要幾分鐘）");
+  for (const said of [STORYBOARD_NOTE, STORYBOARD_WAITING, PLAN_READY, TO_THE_LLM_FIELDS]) {
+    assert.equal(/\$0|估計|預估|USD/.test(said), false, said);
+  }
+  // The rule the server gives the LLM is the one the page promises: describe each character once, repeat it in every scene.
+  const rule = splitSystemPrompt("adapt");
+  assert.match(rule, /describe each one's key look once in "style"/);
+  assert.match(rule, /repeat those key descriptors in every scene prompt where they appear/);
+  assert.match(rule, /3 to 12 scenes/);
+});
+
+test("brief 024, the markup: 角色設定（每鏡會重複這些描述） stands above the confirm step and the scene list, hidden until a plan has one; popup.js writes it in one place, as text", () => {
+  const block = APP_HTML.match(/<div id="styleBlock" hidden>([\s\S]*?)\n      <\/div>/);
+  assert.ok(block, "one block of the chapter area, hidden as the page opens");
+  assert.match(block[1], /<div class="label">角色設定（每鏡會重複這些描述）<\/div>\s*<div id="planStyle"><\/div>\s*<div class="note">[^<]*生成前請先看過[^<]*展開下面的「分鏡」[^<]*<\/div>/);
+  // Nothing in it is typed or clicked: it is there to be read.
+  assert.equal(/<input|<textarea|<select|<button/.test(block[1]), false);
+  // Above the confirm step (開始生成) and above the scene list — in the main view, not in the settings.
+  const order = ['<div id="chapterArea">', '<div id="styleBlock" hidden>', '<div id="confirm" hidden>', 'id="startBatch"', '<details id="planDetails" hidden>', '<div id="plan">', '<div id="settingsView" hidden>'].map((mark) => APP_HTML.indexOf(mark));
+  assert.ok(order.every((at) => at !== -1), order.join(","));
+  assert.deepEqual(order, [...order].sort((a, b) => a - b));
+  // Written in one place, as text, from the plan; shown only while there is a plan with scenes and a bible.
+  assert.equal(POPUP_JS.split('$("planStyle")').length - 1, 1);
+  assert.equal(POPUP_JS.split('$("styleBlock")').length - 1, 1);
+  assert.match(POPUP_JS, /const style = chapter\.planned && chapter\.scenes\.length > 0 \? chapter\.style : "";\n  \$\("planStyle"\)\.textContent = style;\n  \$\("styleBlock"\)\.hidden = style === "";/);
+  // It is kept with the plan, and only when there is one to keep; it is in no request body (the popup tests check the wire).
+  assert.match(POPUP_JS, /\.\.\.\(chapter\.style === "" \? \{\} : \{ style: chapter\.style \}\),/);
+  assert.equal(/style: chapter\.style/.test(POPUP_JS.replace('...(chapter.style === "" ? {} : { style: chapter.style }),', "")), false);
+});
+
+test("brief 024, popup: the two fields are stored under llmBaseUrl and llmModel — typed, kept, back on the next open, and what the next plan is asked with; emptied, they are the defaults again", async (t) => {
+  const popup = await openPopup("llm-fields", {}, failingServer());
+  t.after(popup.close);
+  const { $ } = popup;
+  assert.deepEqual(popup.storage, {}, "the defaults are the page's: nothing is stored for them");
+  assert.ok(PERSISTED.includes("llmBaseUrl") && PERSISTED.includes("llmModel"));
+  assert.ok(SETTINGS_FIELDS.includes("llmBaseUrl") && SETTINGS_FIELDS.includes("llmModel"));
+  assert.equal(RETIRED_KEYS.includes("llmBaseUrl") || RETIRED_KEYS.includes("llmModel"), false, "or opening the panel would delete them again");
+
+  await $("openSettings").fire("click");
+  $("llmBaseUrl").value = " http://localhost:8080/v1 ";
+  await $("llmBaseUrl").fire("input");
+  $("llmModel").value = "llama3.2:3b-instruct-q4_K_M";
+  await $("llmModel").fire("change");
+  // The element id is the storage key; a single trimmed value each.
+  assert.deepEqual(popup.storage, { llmBaseUrl: "http://localhost:8080/v1", llmModel: "llama3.2:3b-instruct-q4_K_M" });
+  await $("closeSettings").fire("click");
+
+  const text = chapterOf(3);
+  $("mainText").value = text;
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  const custom = { baseUrl: "http://localhost:8080/v1", model: "llama3.2:3b-instruct-q4_K_M", apiKey: "" };
+  assert.deepEqual(popup.requests.filter((request) => request.path.startsWith("/split")), [{ method: "POST", path: "/split", body: splitBodyOf(text, custom) }]);
+  assert.equal($("planHeader").textContent, "3 段・費用以 Higgsfield 帳單為準");
+  popup.close();
+
+  // The next open: both are back in their fields, still in storage (opening retires neither), and still what a plan is asked with.
+  const reopened = await openPopup("llm-fields-reopened", popup.storage, failingServer());
+  t.after(reopened.close);
+  assert.equal(reopened.$("llmBaseUrl").value, "http://localhost:8080/v1");
+  assert.equal(reopened.$("llmModel").value, "llama3.2:3b-instruct-q4_K_M");
+  assert.equal(reopened.storage.llmBaseUrl, "http://localhost:8080/v1");
+  assert.equal(reopened.storage.llmModel, "llama3.2:3b-instruct-q4_K_M");
+  // The plan of before is back too, with its character bible.
+  assert.equal(reopened.$("planHeader").textContent, "3 段・費用以 Higgsfield 帳單為準");
+  assert.equal(reopened.$("styleBlock").hidden, false);
+  assert.equal(reopened.$("planStyle").textContent, BIBLE);
+  reopened.$("mainText").value = text;
+  await reopened.$("makeVideo").fire("click");
+  await reopened.settle();
+  assert.deepEqual(reopened.requests.filter((request) => request.path.startsWith("/split")), [{ method: "POST", path: "/split", body: splitBodyOf(text, custom) }]);
+
+  // Emptied: the entries are removed, and an empty field is the default — now, and on the open after this one.
+  await reopened.$("openSettings").fire("click");
+  reopened.$("llmBaseUrl").value = "";
+  await reopened.$("llmBaseUrl").fire("input");
+  reopened.$("llmModel").value = "   ";
+  await reopened.$("llmModel").fire("input");
+  assert.equal(Object.hasOwn(reopened.storage, "llmBaseUrl") || Object.hasOwn(reopened.storage, "llmModel"), false);
+  await reopened.$("closeSettings").fire("click");
+  await reopened.$("makeVideo").fire("click");
+  await reopened.settle();
+  assert.deepEqual(reopened.requests.filter((request) => request.path.startsWith("/split")).at(-1), { method: "POST", path: "/split", body: splitBodyOf(text) });
+  assert.deepEqual(DEFAULT_LLM, storyboardLlm("", ""));
+  reopened.close();
+  const fresh = await openPopup("llm-fields-defaults", reopened.storage, failingServer());
+  t.after(fresh.close);
+  assert.equal(fresh.$("llmBaseUrl").value, LOCAL_LLM_BASE_URL);
+  assert.equal(fresh.$("llmModel").value, STORYBOARD_LLM_MODEL);
+  for (const opened of [popup, reopened, fresh]) {
+    assert.deepEqual(strayRequests(opened), []);
+    assert.equal(Object.keys(opened.storage).some((key) => /key/i.test(key)), false, Object.keys(opened.storage).join(","));
+  }
+});
+
+test("brief 024, popup: a storyboard of 5 scenes with repeated descriptors — the bible is shown for review, the quote and the batch carry the LLM's prompts at each scene's own length, edits and deletions still work, and no key is on the page, in storage, in a log or on the wire", async (t) => {
+  const kept = keptConsole();
+  const account = { authenticated: true };
+  const tools = { models: [], quote: 55, balance: 300 };
+  const generated = [];
+  // An install that still holds what the versions before brief 018 stored for a cloud LLM — its key, the mode, the 18+ switch.
+  const stored = { llmApiKey: STALE_LLM_KEY, splitMode: "lazy", llmMature: "off", higgsfieldKey: HF_CREDENTIAL };
+  const popup = await openPopup("storyboard", stored, toolServer(account, tools, generated), { ...handTimers().globals, ...kept.globals });
+  t.after(popup.close);
+  const { $ } = popup;
+  assert.deepEqual(popup.storage, { higgsfieldKey: HF_CREDENTIAL }, "the LLM's key, the mode and the switch are deleted on opening");
+
+  // Five beats of five sizes.
+  const sizes = [40, 120, 260, 500, 900];
+  const text = sizes.map((size, i) => paragraphOf(size, `第${i + 1}幕。`)).join("\n\n");
+  const plan = storyboard(text);
+  assert.equal(plan.scenes.length, 5);
+  assert.ok(plan.scenes.length >= 3 && plan.scenes.length <= 12);
+  assert.ok(plan.scenes.every((scene) => scene.prompt.startsWith(CAST)), "every prompt repeats the cast's descriptors");
+  assert.deepEqual(plan.scenes.map((scene) => scene.prompt.length), [173, 253, 393, 633, 1033]);
+
+  $("mainText").value = text;
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  // One `/split`: this machine, no key, 18+ adapted — the stored `off` is not read. Then the login's quote, for exactly this plan.
+  assert.deepEqual(popup.requests.slice(1), [
+    { method: "POST", path: "/split", body: { text, llm: { baseUrl: "http://127.0.0.1:11434/v1", model: "qwen2.5:7b-instruct", apiKey: "" }, mature: "adapt" } },
+    { method: "GET", path: "/auth/status", body: undefined },
+    { method: "POST", path: "/quote", body: { scenes: plan.scenes.map(({ prompt }, i) => ({ prompt, durationSec: [4, 6, 9, 14, 22][i] })) } },
+    { method: "GET", path: "/credits", body: undefined },
+  ]);
+  // The character bible, for review: above the confirm step, as the LLM wrote it; the status says to read it first.
+  assert.equal($("styleBlock").hidden, false);
+  assert.equal($("planStyle").textContent, BIBLE);
+  assert.equal($("chapterStatus").textContent, PLAN_READY);
+  assert.equal($("planHeader").textContent, "5 段・費用以 Higgsfield 帳單為準");
+  assert.equal($("creditsNote").textContent, "預計 55 credits／剩餘 300");
+  assert.equal($("confirm").hidden, false);
+  assert.equal($("durationNote").textContent, "依每段字數決定，2–30 秒。目前的分鏡：每段 4–22 秒");
+  // The scene list: the LLM's titles and prompts, each in its own editable textarea.
+  assert.deepEqual([1, 2, 3, 4, 5].map((n) => sceneRow(popup, n).prompt.value), plan.scenes.map((scene) => scene.prompt));
+  assert.deepEqual($("plan").children.map((row) => row.children[0].children[0].textContent), ["1. Beat 1", "2. Beat 2", "3. Beat 3", "4. Beat 4", "5. Beat 5"]);
+  assert.deepEqual(generated, [], "a plan is only a plan until 開始生成 — nothing was generated, nothing spent");
+  assert.deepEqual(popup.storage.chapterDraft, { scenes: plan.scenes.map(({ title, prompt }) => ({ title, prompt, id: "" })), style: BIBLE, batchId: "", base: "" });
+
+  // The owner reviews: one scene is dropped, one is rewritten (keeping the descriptors). The bible stays; the quote follows.
+  const dropped = sceneRow(popup, 5).action;
+  assert.equal(dropped.textContent, "刪除");
+  await dropped.fire("click");
+  await popup.settle();
+  const rewritten = `${CAST} they wait under a stone bridge, lantern light on wet stone.`;
+  sceneRow(popup, 2).prompt.value = rewritten;
+  await sceneRow(popup, 2).prompt.fire("input");
+  assert.equal($("planHeader").textContent, "4 段・費用以 Higgsfield 帳單為準");
+  assert.equal($("planStyle").textContent, BIBLE);
+  assert.equal($("durationNote").textContent, "依每段字數決定，2–30 秒。目前的分鏡：每段 4–14 秒");
+  assert.equal(popup.requests.filter((request) => request.path === "/quote").at(-1).body.scenes.length, 4);
+
+  // 開始生成: by login, the four prompts as they now are, each at the length its own text measures.
+  await $("startBatch").fire("click");
+  await popup.settle();
+  const final = [plan.scenes[0].prompt, rewritten, plan.scenes[2].prompt, plan.scenes[3].prompt];
+  assert.deepEqual(generated, [{ provider: "higgsfield", model: WAN, scenes: final.map((prompt) => ({ prompt, durationSec: secondsOf(prompt), resolution: "480p" })) }]);
+  assert.deepEqual(generated[0].scenes.map((scene) => scene.durationSec), [4, 4, 9, 14]);
+  // Every scene failed at once on this stub: 全部重生 is offered, as for any batch — the bulk retry works on the LLM's scenes.
+  assert.equal($("regenerateAll").hidden, false);
+  assert.equal($("regenerateAll").textContent, "全部重生（4）");
+  assert.equal($("styleBlock").hidden, false, "the bible stays on screen beside the batch it belongs to");
+  assert.equal(popup.storage.chapterDraft.style, BIBLE);
+
+  // The wire: one `/split`, never the mechanical cut; the bible went nowhere (only the prompts that repeat it did).
+  assert.equal(popup.requests.filter((request) => request.path === "/split").length, 1);
+  assert.equal(popup.requests.some((request) => request.path === "/split-lazy"), false);
+  assert.deepEqual(strayRequests(popup), []);
+  for (const request of popup.requests) {
+    const sent = JSON.stringify(request);
+    assert.equal(sent.includes(BIBLE), false, line(request));
+    // No key: not the stale LLM key, not the Higgsfield credential (a login generates) — and the one `apiKey` there is, is "".
+    assert.equal(sent.includes(STALE_LLM_KEY) || sent.includes("STALE") || sent.includes("hf-test") || sent.includes("SECRET"), false, line(request));
+    assert.equal(/authorization|bearer|token/i.test(sent), false, line(request));
+    assert.deepEqual([...sent.matchAll(/"apiKey":("[^"]*")/g)].map(([, value]) => value), request.path === "/split" ? ['""'] : [], line(request));
+  }
+  // The page, storage and the log: no LLM key anywhere; the Higgsfield credential only where it was — its own field — and masked beside it.
+  assert.equal(JSON.stringify(popup.storage).includes("STALE"), false);
+  assert.equal(Object.keys(popup.storage).some((key) => /llm.*key|apiKey/i.test(key)), false, Object.keys(popup.storage).join(","));
+  for (const said of [pageText(popup), kept.logged.join("\n")]) {
+    assert.equal(said.includes("STALE") || said.includes(STALE_LLM_KEY), false);
+    assert.equal(said.includes(HF_CREDENTIAL) || said.includes("SECRET"), false);
+    assert.equal(/Bearer |access_token|refresh_token/i.test(said), false);
+  }
+  assert.deepEqual(kept.logged, [], "nothing is logged at all");
+  const values = [...APP_HTML.matchAll(/ id="([^"]+)"/g)].map(([, id]) => [id, String($(id).value ?? "")]);
+  assert.deepEqual(values.filter(([, value]) => /STALE|SECRET|sk-/.test(value)).map(([id]) => id), ["higgsfieldKey"], "the one field that holds a secret is the Higgsfield credential's own");
+});
+
+test("brief 024, popup: no storyboard, no plan — the LLM down, timed out, answering nonsense, missing its model, refused by the server, or the server gone: each is an error in #chapterStatus with where to fix it, and nothing is cut mechanically instead", async (t) => {
+  let answer = () => [200, storyboard("unused")];
+  let down = false;
+  const server = splitAnswering((text) => answer(text), () => {
+    if (down) {
+      throw new TypeError("Failed to fetch");
+    }
+    return undefined;
+  });
+  const popup = await openPopup("storyboard-fails", { higgsfieldKey: HF_CREDENTIAL }, server, keptConsole().globals);
+  t.after(popup.close);
+  const { $ } = popup;
+  const text = chapterOf(4);
+  $("mainText").value = text;
+  /** Ask for a plan; resolves to what was requested for it. */
+  const ask = async () => {
+    const from = popup.requests.length;
+    await $("makeVideo").fire("click");
+    await popup.settle();
+    return popup.requests.slice(from);
+  };
+  const noPlan = (label) => {
+    assert.equal($("confirm").hidden, true, label);
+    assert.equal($("planDetails").hidden, true, label);
+    assert.equal($("styleBlock").hidden, true, label);
+    assert.equal($("planHeader").textContent, "", label);
+    assert.equal($("plan").children.length, 0, label);
+    assert.equal(Object.hasOwn(popup.storage, "chapterDraft"), false, label);
+    assert.equal($("makeVideo").disabled, false, `${label}: the button is free to try again`);
+    assert.equal($("makeVideo").textContent, "製作影片", label);
+    assert.equal($("settingsView").hidden, true, `${label}: said where the plan would be — the settings are pointed at, not opened`);
+  };
+
+  // What the real server answers when the LLM lets it down (`POST /split`: 502 with the reason; 400 for a config it refuses; 409 while local clips render).
+  const failures = [
+    [502, "LLM request failed: connect ECONNREFUSED 127.0.0.1:11434", "endpoint down"],
+    [502, "LLM request timed out after 600 s", "timeout"],
+    [502, "LLM reply has no usable scene plan", "bad JSON"],
+    [502, "LLM reply is not a chat completion", "not a chat completion"],
+    [502, "LLM request failed: HTTP 404 (model 'qwen2.5:7b-instruct' not found)", "model missing"],
+    [400, "llm.baseUrl must be an http:// or https:// URL without query or fragment", "refused by the server"],
+    [409, "local video generation is still running: the local LLM would load into the same memory pool. Wait until the clips have finished, then make the scene plan.", "memory in use"],
+  ];
+  for (const [status, reason, label] of failures) {
+    answer = () => [status, { error: reason }];
+    const asked = await ask();
+    // The one request, as for any plan — and nothing after it: no second try, no other route.
+    assert.deepEqual(asked, [{ method: "POST", path: "/split", body: splitBodyOf(text) }], label);
+    assert.equal($("chapterStatus").textContent, `錯誤：沒有產生分鏡：${reason}\n${TO_THE_LLM_FIELDS}`, label);
+    noPlan(label);
+  }
+  // An answer that is no plan at all — a 200 without scenes (not what a ViVid server sends: the pointer is to the
+  // Server URL), or scenes with nothing in them.
+  answer = () => [200, { style: BIBLE }];
+  assert.equal((await ask()).length, 1);
+  assert.equal($("chapterStatus").textContent, `錯誤：沒有產生分鏡：server did not return a scene plan\n${TO_THE_SERVER_URL}`);
+  noPlan("no scenes");
+  answer = () => [200, { style: BIBLE, scenes: [{ title: "Empty", prompt: "   " }, null, { title: "No prompt" }] }];
+  assert.equal((await ask()).length, 1);
+  assert.equal($("chapterStatus").textContent, "錯誤：沒有產生任何分鏡");
+  noPlan("empty scenes");
+
+  // A Base URL that is not this machine: refused in the panel — nothing is requested at all.
+  await $("openSettings").fire("click");
+  $("llmBaseUrl").value = "http://192.168.1.50:11434/v1";
+  await $("llmBaseUrl").fire("input");
+  await $("closeSettings").fire("click");
+  await popup.settle();
+  answer = () => assert.fail("a plan was asked of an LLM that is not on this machine");
+  assert.deepEqual(await ask(), []);
+  assert.equal($("chapterStatus").textContent, `錯誤：沒有產生分鏡：分鏡的 LLM 必須在這台機器上：Base URL 只接受 http://127.0.0.1 或 http://localhost（目前填的是 192.168.1.50:11434）\n${TO_THE_LLM_FIELDS}`);
+  noPlan("non-loopback");
+  for (const typed of ["not a url", "https://api.openai.com/v1", "ftp://127.0.0.1/v1"]) {
+    $("llmBaseUrl").value = typed;
+    assert.deepEqual(await ask(), [], typed);
+    assert.match($("chapterStatus").textContent, /^錯誤：沒有產生分鏡：分鏡的 LLM 必須在這台機器上：/, typed);
+    assert.ok($("chapterStatus").textContent.endsWith(TO_THE_LLM_FIELDS), typed);
+    noPlan(typed);
+  }
+  $("llmBaseUrl").value = "";
+  await $("llmBaseUrl").fire("input");
+
+  // The ViVid server itself gone: not the LLM's trouble — the pointer is to the Server URL. Still no plan.
+  down = true;
+  answer = () => {
+    throw new TypeError("Failed to fetch");
+  };
+  assert.deepEqual((await ask()).map(line), ["POST /split"]);
+  assert.equal($("chapterStatus").textContent, `錯誤：沒有產生分鏡：Failed to fetch\n${TO_THE_SERVER_URL}`);
+  noPlan("server gone");
+  down = false;
+
+  // Through all of it: the mechanical cut was never asked, nothing was generated, nothing was stored for a plan, no key went anywhere.
+  assert.equal(popup.requests.some((request) => /split-lazy/.test(request.path)), false);
+  assert.equal(popup.requests.some((request) => request.path === "/batches" || request.path === "/generate" || request.path === "/quote"), false);
+  assert.deepEqual(strayRequests(popup), []);
+  for (const request of popup.requests) {
+    assert.equal(JSON.stringify(request).includes("hf-test"), false, line(request));
+  }
+
+  // And once the LLM answers, the very next click makes the plan: nothing was left in a broken state.
+  answer = (asked) => [200, storyboard(asked)];
+  assert.deepEqual((await ask())[0], { method: "POST", path: "/split", body: splitBodyOf(text) });
+  assert.equal($("chapterStatus").textContent, PLAN_READY);
+  assert.equal($("planHeader").textContent, "4 段・費用以 Higgsfield 帳單為準");
+  assert.equal($("planStyle").textContent, BIBLE);
+});
+
+test("brief 024, popup: a failed re-plan leaves the plan that was on screen as it was; a plan whose LLM gave no character bible says so; a plan saved before brief 024 has none to show", async (t) => {
+  let answer = (text) => [200, storyboard(text)];
+  const popup = await openPopup("storyboard-keeps", {}, splitAnswering((text) => answer(text)));
+  t.after(popup.close);
+  const { $ } = popup;
+  const text = chapterOf(3);
+  $("mainText").value = text;
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  assert.equal($("planHeader").textContent, "3 段・費用以 Higgsfield 帳單為準");
+  assert.equal($("makeVideo").textContent, "重新產生分鏡");
+  const draft = structuredClone(popup.storage.chapterDraft);
+
+  // 重新產生分鏡, and the LLM is gone: the error is said, and the plan of before — scenes, bible, storage — is untouched.
+  answer = () => [502, { error: "LLM request failed: connect ECONNREFUSED 127.0.0.1:11434" }];
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  assert.equal($("chapterStatus").textContent, `錯誤：沒有產生分鏡：LLM request failed: connect ECONNREFUSED 127.0.0.1:11434\n${TO_THE_LLM_FIELDS}`);
+  assert.equal($("planHeader").textContent, "3 段・費用以 Higgsfield 帳單為準");
+  assert.equal($("confirm").hidden, false);
+  assert.equal($("planStyle").textContent, BIBLE);
+  assert.deepEqual([1, 2, 3].map((n) => sceneRow(popup, n).prompt.value), storyboard(text).scenes.map((scene) => scene.prompt));
+  assert.deepEqual(popup.storage.chapterDraft, draft);
+
+  // A plan without a bible (the model ignored that part): the scenes are kept, nothing is shown as a bible, and the status says to check by hand.
+  answer = (asked) => [200, { scenes: storyboard(asked).scenes }];
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  assert.equal($("planHeader").textContent, "3 段・費用以 Higgsfield 帳單為準");
+  assert.equal($("styleBlock").hidden, true);
+  assert.equal($("planStyle").textContent, "");
+  assert.equal($("chapterStatus").textContent, "分鏡好了：確認段數和費用說明後按「開始生成」。要改內容可以展開「分鏡」。這次 LLM 沒有回傳角色設定：請展開「分鏡」，確認各段對同一個人物的描述一致。");
+  assert.deepEqual(Object.keys(popup.storage.chapterDraft).sort(), ["base", "batchId", "scenes"], "no empty bible is stored");
+  // A bible of blanks, or one that is not text, is none either.
+  for (const style of ["  \n ", 7, null, ["LIN"]]) {
+    answer = (asked) => [200, { style, scenes: storyboard(asked).scenes }];
+    await $("makeVideo").fire("click");
+    await popup.settle();
+    assert.equal($("styleBlock").hidden, true, JSON.stringify(style));
+    assert.equal(Object.hasOwn(popup.storage.chapterDraft, "style"), false, JSON.stringify(style));
+  }
+  // With one again, it is back — trimmed — and deleting every scene takes it off the screen with the plan it described.
+  answer = (asked) => [200, { style: `\n ${BIBLE}  `, scenes: storyboard(asked).scenes.slice(0, 1) }];
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  assert.equal($("planStyle").textContent, BIBLE);
+  assert.equal($("styleBlock").hidden, false);
+  await sceneRow(popup, 1).action.fire("click");
+  await popup.settle();
+  assert.equal($("styleBlock").hidden, true);
+  assert.equal($("confirm").hidden, true);
+  popup.close();
+
+  // A plan saved by v17 or earlier (the mechanical cut) has no `style`: it opens as it was, with no bible block.
+  const old = await openPopup("storyboard-old-draft", { chapterDraft: { scenes: [{ title: "Scene 1", prompt: "夜色很深。", id: "" }, { title: "Scene 2", prompt: "他走進雨裡。", id: "" }], batchId: "", base: "" } }, vividServer());
+  t.after(old.close);
+  assert.equal(old.$("planHeader").textContent, "2 段・費用以 Higgsfield 帳單為準");
+  assert.equal(old.$("styleBlock").hidden, true);
+  assert.equal(old.$("planStyle").textContent, "");
+  assert.deepEqual(old.requests.filter((request) => request.path.startsWith("/split")), [], "opening asks no LLM anything");
+  for (const opened of [popup, old]) {
+    assert.deepEqual(strayRequests(opened), []);
+  }
 });
 
 test("these tests never used the real fetch", () => {
