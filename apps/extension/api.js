@@ -2266,7 +2266,7 @@ export function describeStudioStatus(breakdown, seconds = 0) {
     const episodes = Array.isArray(breakdown.episodes) ? breakdown.episodes.length : 0;
     return `Higgsfield 的分鏡好了：${characters} 個角色、${episodes} 集。請看過下面的角色和分集；要採用就按「套用分鏡」，然後在 Studio 開啟——影片的生成和下載都在 Higgsfield 的 Studio 裡進行。`;
   }
-  return `Higgsfield 正在讀全文、整理角色和分集…（${text(breakdown?.status) || "pending"}，已等 ${Math.max(0, Math.round(seconds))} 秒）`;
+  return `Higgsfield 正在讀全文、整理角色和分集…（${text(breakdown?.status) || "pending"}，已等 ${Math.max(0, Math.round(seconds))} 秒）。這時 Studio 裡還不會出現內容，是正常的。`;
 }
 
 /** One episode as the panel lists it: its number, its title — or its key, for one that has no title. */

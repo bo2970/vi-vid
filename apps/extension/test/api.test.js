@@ -7198,8 +7198,8 @@ test("brief 027, studioStatus and studioApply: the breakdown is asked about by p
 });
 
 test("brief 027, what the panel says: the status line, an episode, and the preview laid out as Higgsfield answered it — not interpreted", () => {
-  assert.equal(describeStudioStatus({ status: "pending" }, 12.4), "Higgsfield 正在讀全文、整理角色和分集…（pending，已等 12 秒）");
-  assert.equal(describeStudioStatus({ status: "processing" }), "Higgsfield 正在讀全文、整理角色和分集…（processing，已等 0 秒）");
+  assert.equal(describeStudioStatus({ status: "pending" }, 12.4), "Higgsfield 正在讀全文、整理角色和分集…（pending，已等 12 秒）。這時 Studio 裡還不會出現內容，是正常的。");
+  assert.equal(describeStudioStatus({ status: "processing" }), "Higgsfield 正在讀全文、整理角色和分集…（processing，已等 0 秒）。這時 Studio 裡還不會出現內容，是正常的。");
   assert.equal(
     describeStudioStatus(STUDIO_READY, 40),
     "Higgsfield 的分鏡好了：2 個角色、2 集。請看過下面的角色和分集；要採用就按「套用分鏡」，然後在 Studio 開啟——影片的生成和下載都在 Higgsfield 的 Studio 裡進行。",
@@ -7326,7 +7326,7 @@ test("brief 027, 製作影片: the whole text is posted to /studio/start, the br
   assert.equal(start.body.text === text, true, "all of it, unchanged");
   assert.equal(start.body.name, "第一章 風起");
   assert.equal(popup.requests[3].search, "?project=proj-1");
-  assert.deepEqual(said.slice(0, 2), ["交給 Higgsfield Studio 中…（建立專案、寫入全文、開始分鏡）", "Higgsfield 正在讀全文、整理角色和分集…（pending，已等 0 秒）"]);
+  assert.deepEqual(said.slice(0, 2), ["交給 Higgsfield Studio 中…（建立專案、寫入全文、開始分鏡）", "Higgsfield 正在讀全文、整理角色和分集…（pending，已等 0 秒）。這時 Studio 裡還不會出現內容，是正常的。"]);
   // While Higgsfield works the project can already be opened; there is nothing to review or apply yet, and the button is free again.
   assert.equal($("studioActions").hidden, false);
   assert.equal($("openStudio").hidden, false);
@@ -7339,7 +7339,7 @@ test("brief 027, 製作影片: the whole text is posted to /studio/start, the br
   state.status = { status: "processing", characters: [], episodes: [], breakdownId: "bd-1" };
   await timers.fire();
   await popup.settle();
-  assert.equal($("studioStatus").textContent, "Higgsfield 正在讀全文、整理角色和分集…（processing，已等 0 秒）");
+  assert.equal($("studioStatus").textContent, "Higgsfield 正在讀全文、整理角色和分集…（processing，已等 0 秒）。這時 Studio 裡還不會出現內容，是正常的。");
   assert.equal($("applyStudio").hidden, true);
 
   // Ready: the status says what to do, the two lists are Higgsfield's own words, and 套用分鏡 is there.
@@ -7513,7 +7513,7 @@ test("brief 027, the panel reopened: the last project is looked at again — and
   // On opening: is the server there, and how the breakdown stands. Nothing is handed over again.
   assert.deepEqual(popup.requests.map(({ method, path }) => `${method} ${path}`).sort(), ["GET /health", "GET /studio/status"]);
   assert.equal(popup.requests.find(({ path }) => path === "/studio/status").search, "?project=proj-1");
-  assert.equal($("studioStatus").textContent, "Higgsfield 正在讀全文、整理角色和分集…（pending，已等 0 秒）");
+  assert.equal($("studioStatus").textContent, "Higgsfield 正在讀全文、整理角色和分集…（pending，已等 0 秒）。這時 Studio 裡還不會出現內容，是正常的。");
   assert.equal($("openStudio").hidden, false);
   state.status = STUDIO_READY;
   await timers.fire();
