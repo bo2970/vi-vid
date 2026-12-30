@@ -1444,7 +1444,7 @@ const IDEMPOTENCY_KEY = "idem-3f0c9a51-27b4";
 const CREATED = { project_id: "proj-1", workspace_id: "ws-mine", studio_url: "https://higgsfield.example.test/studio/proj-1", default_folder_id: "folder-1" };
 const refusal = (words: string): ToolResult => ({ isError: true, content: [{ type: "text", text: `${words} (${TOKEN})` }] });
 
-test("brief 027, selectedWorkspace: list_workspaces with no arguments — the one workspace that is is_selected, and never another", async (t) => {
+test("brief 027, selectedWorkspace: the one is_selected workspace, or the only workspace when none is flagged — never a guess among several", async (t) => {
   let answer: ToolAnswer = structured({ workspaces: WORKSPACES });
   const fake = await withTools(t, { list_workspaces: () => answer });
   const p = provider(fake);
@@ -1457,8 +1457,14 @@ test("brief 027, selectedWorkspace: list_workspaces with no arguments — the on
   answer = { content: [{ type: "text", text: JSON.stringify([{ id: "ws-a" }, { id: "ws-c", is_selected: true }]) }] };
   assert.equal(await p.selectedWorkspace(), "ws-c");
 
-  // None selected — or only "selected" by something that is not `true`: the first one is not taken in its stead.
-  for (const workspaces of [[], [{ id: "ws-a" }], [{ id: "ws-a", is_selected: false }, { id: "ws-b", is_selected: "true" }, { id: "ws-c", is_selected: 1 }]]) {
+  // A real account: one workspace, no is_selected field at all. There is nothing to guess.
+  answer = structured({ workspaces: [{ id: "ws-solo", name: "Personal" }] });
+  assert.equal(await p.selectedWorkspace(), "ws-solo");
+  answer = structured({ workspaces: [{ workspace_id: "ws-solo-2", is_selected: false }] });
+  assert.equal(await p.selectedWorkspace(), "ws-solo-2");
+
+  // None selected and more than one candidate — or only "selected" by a non-true value: no guess.
+  for (const workspaces of [[], [{ id: "ws-a", is_selected: false }, { id: "ws-b", is_selected: "true" }, { id: "ws-c", is_selected: 1 }]]) {
     answer = structured({ workspaces });
     await assert.rejects(
       p.selectedWorkspace(),

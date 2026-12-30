@@ -116,6 +116,13 @@ should look at first:
 - **The workspace must be the single selected one**; the server never chooses.
 - **「抓取頁面文字」 stays** on card ①.
 
+## Live finding after v20 (owner's account)
+
+`list_workspaces` returned **one workspace with no `is_selected` field at all**, so v20 refused with
+「no workspace is selected … of its 1」. v20.1 picks the only workspace when the account has exactly
+one; two or more still require an explicit `is_selected: true`. The real breakdown, apply and
+generation answers remain unverified here.
+
 ## Unverifiable here
 
 - **Every Studio answer.** Which field of a workspace carries its id (`id` and `workspace_id`

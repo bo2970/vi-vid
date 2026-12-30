@@ -713,16 +713,19 @@ export class HiggsfieldMcpProvider implements VideoProvider {
       throw new Error(`higgsfield-mcp: unexpected list_workspaces answer (no list of workspaces): ${quote(output ? JSON.stringify(output) : text, token)}`);
     }
     const selected = workspaces.filter((workspace) => workspace.is_selected === true);
-    if (selected.length !== 1) {
+    // A real account came back with ONE workspace and no `is_selected` flag at all. With exactly
+    // one candidate there is nothing to guess; more than one still needs an explicit selection.
+    const chosen = selected.length === 1 ? selected[0] : selected.length === 0 && workspaces.length === 1 ? workspaces[0] : undefined;
+    if (chosen === undefined) {
       throw new Error(
         selected.length === 0
           ? `higgsfield-mcp: no workspace is selected in the Higgsfield account (list_workspaces marks none of its ${workspaces.length} as is_selected) — select one at Higgsfield, then try again`
           : `higgsfield-mcp: list_workspaces marks ${selected.length} workspaces as is_selected — which one to use is not guessed`,
       );
     }
-    const id = [selected[0].id, selected[0].workspace_id].find((value) => typeof value === "string" && value !== "");
+    const id = [chosen.id, chosen.workspace_id].find((value) => typeof value === "string" && value !== "");
     if (!isId(id)) {
-      throw new Error(`higgsfield-mcp: the selected workspace has no usable id (it has: ${Object.keys(selected[0]).join(", ").slice(0, 200) || "nothing"})`);
+      throw new Error(`higgsfield-mcp: the selected workspace has no usable id (it has: ${Object.keys(chosen).join(", ").slice(0, 200) || "nothing"})`);
     }
     return id;
   }
