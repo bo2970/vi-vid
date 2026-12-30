@@ -5,13 +5,14 @@
 - 「我說的分頁是 group 那種（像是 claude in chrome 插件的效果）」 → clarified in this session:
   **Chrome side panel**, pinned to the current page. The v14 full tab was a misread — replace it.
 - 「一定是切20段嗎？應該是看內容判斷要幾段吧？盡量每段都塞滿上限連貫性比較好？」
-  → the segment count already follows the text (20 is a cap, not a target). Mid-run correction
-  from the owner: **not about seconds** — 「輸入上限2000字，那就盡量每段靠近這個上限」.
-  So the cap is the per-generation **input character count**, and each scene is packed as close
-  to 2000 chars as the text and sentence boundaries allow. `LAZY_CHARS_PER_SCENE_RANGE.max` is
-  already 2000 — use 2000 as the default. Do **not** change the clip duration default (5 s).
-  The 20-scene batch cap stays (one `POST /batches`); text past it still warns and is not silently
-  kept. No automatic multi-batch in this brief.
+  → the segment count already follows the text (20 is a cap, not a target). The owner then made
+  two mid-run corrections: it is **about the generation input character cap, not seconds**, and
+  「要看higgsfield的上限吧」 — do not hardcode his 2000-char example. Higgsfield has **no single
+  cap**: it is per model (Wan 3.0 documents none, Cinema Studio 4.0 = 10 000, Happy Wan = 25 000,
+  some models = 800). The authoritative source is `models_explore`: `parameters[]` carries the
+  `prompt` entry with `max`. So read the selected model's prompt max and pack each scene close to
+  it. Do **not** change the clip duration default (5 s). The 20-scene batch cap stays (one
+  `POST /batches`); text past it still warns. No automatic multi-batch in this brief.
 
 ## Frozen decisions — UI
 
@@ -35,23 +36,32 @@
 
 ## Frozen decisions — storyboard
 
-- `LAZY_CHARS_PER_SCENE` 240 → **2000** in `apps/server/src/lazy-split.ts` (matching the existing
-  `LAZY_CHARS_PER_SCENE_RANGE.max`), and update its comment to say this is the generation input
-  character cap, not a seconds target. **Leave #duration at 5 s** — the owner said this is not
-  about seconds. No charge or live call is made by the coding agent.
-- Change `chunkText` so a scene is **filled to the 2000-char cap before a new one opens**: merge
-  adjacent sentence/paragraph pieces while the combined length stays <= cap; do not leave a short
-  tail scene when it can join the previous one. Keep sentence-boundary breaks and the existing
-  cinematic suffix. Short text still yields one/few scenes; no padding to 20.
+- **Read the cap from Higgsfield, never hardcode it.** Extend `HiggsfieldMcpModel` with
+  `promptMax?: number`, parsed in `modelsOf()` from the model's `parameters[]` entry whose
+  `name` is `"prompt"` (`max` is a number; see the live `models_explore` output schema). The
+  server's `GET /mcp/models` already answers `{ default, models: [{ id, purpose }] }` — add
+  `promptMax` to each entry, unchanged for models that report none. No extra MCP call: the list
+  already carries `parameters`. Cache stays as it is.
+- The extension's `refreshTools()` remembers the `promptMax` of the selected model (`auto` → the
+  default's). `buildLazySplitBody()` includes `charsPerScene: promptMax - LAZY_SHOT_SUFFIX.length`
+  (the cinematic suffix is appended to every scene, so the finished prompt stays under the cap),
+  rounded down; when there is no metadata or no login, send nothing and the server keeps today's
+  240-char default. Do not add a new input field or a hardcoded 2000.
+- Raise `LAZY_CHARS_PER_SCENE_RANGE.max` from 2000 to 52000 (the largest cap in Higgsfield's
+  published model docs) so a metadata-derived value is accepted; keep the 240 default. Change
+  `chunkText` to **fill to the given cap before a new scene opens**: merge adjacent
+  sentence/paragraph pieces while they fit; no short tail scene when it can join the previous
+  one. Keep sentence-boundary breaks and the cinematic suffix. Short text yields one/few scenes;
+  no padding to 20.
+- **Leave #duration at 5 s** — the owner said this is not about seconds. No charge or live call.
 - Keep 20 scenes maximum, the `maxScenes: LAZY_PLAN_SCENES + 1` truncation flag and the existing
-  warning text (now in units of 2000 chars). Update server tests for the new default and the
-  cap-packing behaviour. No duration/extension-input change.
-- No change to Higgsfield tool calls, `/batches`, credits or the bulk-retry button.
+  warning text. Update server/provider/extension tests for metadata parsing, the suffix-safe
+  value, the fallback, and cap-packing. No change to `/batches`, credits or bulk-retry.
 
 ## Contract
 
 - **goal**: the working UI sits in the Chrome side panel next to the page being read; scenes are
-  content-sized and packed to the 2000-char input cap, with the clip duration unchanged.
+  content-sized and packed to the selected Higgsfield model's prompt cap, with unchanged duration.
 - **inputs**: repo `~/vivid` `main` (v15 at `084f357`, 454 tests green), this brief.
 - **output**: local commits on `main`, no push; orchestrator verifies/pushes/rebuilds the kit.
 - **constraints**: work on `main`, no branch/history rewrite/**no push**; commits authored
@@ -63,9 +73,10 @@
      permissions and a service worker; `setPanelBehavior` called with `openPanelOnActionClick:true`;
      panel CSS has a narrow-width rule; grab path queries the active tab and requests host
      permission before scripting, with the no-scriptable-tab message; the old source-tab fallback
-     still works; app.html ids/storage keys unchanged; with 2000 chars per scene a long text
-     makes fewer, fuller scenes than with 240; tiny tail scenes merge into the previous one;
-     duration stays 5 s; 20-scene truncation still reports.
+     still works; app.html ids/storage keys unchanged; `/mcp/models` exposes `promptMax` from
+     `parameters[]`; split body uses `promptMax - suffix.length` and falls back to no
+     `charsPerScene` when metadata is absent; a long text with a large cap makes fewer, fuller
+     scenes than with 240; tiny tail scenes merge; duration stays 5 s; 20-scene truncation reports.
   3. Browser/orchestrator: with a real Chrome for Testing profile, the toolbar icon opens the
      side panel beside a page; settings view opens from ⚙; no horizontal scroll at panel width;
      grab from the panel works against a local stub page; a plan shows the new scene sizes.
@@ -86,7 +97,9 @@
 ## Authority
 
 - Files you may touch: `apps/extension/{manifest.json,app.html,popup.js,background.js,api.js}`,
-  `apps/extension/test/*.js`, `apps/server/src/lazy-split.ts`, `apps/server/test/*.ts`,
+  `apps/extension/test/*.js`, `packages/providers/src/higgsfield-mcp.ts`,
+  `packages/providers/test/higgsfield-mcp.test.ts`, `apps/server/src/lazy-split.ts`,
+  `apps/server/src/server.ts`, `apps/server/test/*.ts`,
   `README.md`, `docs/decisions.md`, `docs/briefs/022-side-panel-fuller-scenes.md` and its
-  `-report.md`. Leave the other briefs, providers, `scripts/`, the kit, untracked dev scripts and
-  the Pages branch alone. No push.
+  `-report.md`. Leave the other briefs, other providers (fal/pika/comfy), `scripts/`, the kit,
+  untracked dev scripts and the Pages branch alone. No push.
