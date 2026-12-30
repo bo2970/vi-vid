@@ -2111,6 +2111,206 @@ export function describeCastResult(made, failed) {
   return `${done}${done === "" ? "" : "\n"}${failures.length} 個角色沒有產生圖（可以再按一次，只會重做沒有圖的）：\n${why}`;
 }
 
+// ---- Higgsfield Studio (brief 027): the whole text handed over, its breakdown reviewed, applied on request ----
+
+/** The longest text Higgsfield Studio takes as a script (`update_project_script`): 500 000 characters. The server refuses more. */
+export const STUDIO_MAX_CHARS = 500000;
+/** How often the panel asks how the breakdown stands, and for how long before it stops asking. */
+export const STUDIO_POLL_MS = 3000;
+export const STUDIO_WAIT_MS = 15 * 60 * 1000;
+/**
+ * What the Studio panel keeps in `chrome.storage.local` under the id of its element: where the
+ * server is, and the text. Nothing else of the panel is a setting — it has no credential field,
+ * no model, no engine, no clip length (the settings of the panels before it stay in storage, unread).
+ */
+export const STUDIO_FIELDS = ["serverUrl", "mainText"];
+/** The longest project name the panel makes from a text. */
+export const STUDIO_NAME_CHARS = 60;
+/** Said in the settings when 交給 Higgsfield Studio is pressed without a login. */
+export const STUDIO_NEEDS_LOGIN = "交給 Higgsfield Studio 需要先登入 Higgsfield：專案會建立在登入的帳號裡。";
+/** Said when the server no longer holds the project the panel remembers (it forgets them on logout, on a new login and on restart). */
+export const STUDIO_GONE = "這個 Studio 專案已經不在 server 的記錄裡（登出、重新登入或 server 重新啟動後就會清掉）。專案本身還在 Higgsfield：可以按「在 Studio 開啟」繼續，或重新交給 Higgsfield Studio 建立新的專案。";
+/** What the panel shows of a preview at most: this many lines, each value cut to this many characters. */
+const STUDIO_PREVIEW_LINES = 40;
+const STUDIO_PREVIEW_VALUE_CHARS = 120;
+const STUDIO_PREVIEW_NAMES = 8;
+
+/** Why `mainText` cannot be handed to Studio, or `""`: there is none, or it is longer than Studio takes. */
+export function studioTextProblem(mainText) {
+  const value = text(mainText);
+  if (value.trim() === "") {
+    return "請先抓取或貼上文字";
+  }
+  return value.length > STUDIO_MAX_CHARS ? `文字有 ${value.length} 字，超過 Higgsfield Studio 的上限 ${STUDIO_MAX_CHARS} 字` : "";
+}
+
+/**
+ * The name of the Studio project made for `mainText`: its first line that is not empty, on one
+ * line, cut to `STUDIO_NAME_CHARS` — usually the chapter's title. `""` for a text with no such
+ * line (the server then names the project itself). Nothing but that line: no summary, no guess.
+ */
+export function studioProjectName(mainText) {
+  const line = text(mainText).split(/\r?\n/).map((candidate) => candidate.replace(/\s+/g, " ").trim()).find((candidate) => candidate !== "");
+  return line === undefined ? "" : clipText(line, STUDIO_NAME_CHARS).trim();
+}
+
+/** Whether `value` is a Studio address the panel may open in a tab: a plain `https:` URL, held to what an image's address is held to. */
+export function isStudioUrl(value) {
+  return isImageUrl(value);
+}
+
+/**
+ * `POST {baseUrl}/studio/start` with the whole text — `{ text, name? }`, the text exactly as it
+ * is in the panel: not trimmed, not cut, with nothing added. The server makes a Studio project
+ * in the account that is logged in, writes the text into it and starts Higgsfield's breakdown.
+ * Resolves to `{ projectId, breakdownId, studioUrl }` (`studioUrl` is `""` when the server gave
+ * none that may be opened). Rejects with the reason (`.status`: 401 without a login, 404 from a
+ * server that has no such route, 413 for a text that is too long).
+ */
+export async function studioStart(baseUrl, mainText, fetchImpl = fetch) {
+  const problem = studioTextProblem(mainText);
+  if (problem !== "") {
+    throw new Error(problem);
+  }
+  const name = studioProjectName(mainText);
+  const answer = await call(fetchImpl, `${serverBase(baseUrl)}/studio/start`, {
+    method: "POST",
+    headers: JSON_POST,
+    body: JSON.stringify({ text: mainText, ...(name === "" ? {} : { name }) }),
+  });
+  if (typeof answer.projectId !== "string" || answer.projectId === "") {
+    throw new Error("server did not return a Studio project");
+  }
+  return {
+    projectId: answer.projectId,
+    breakdownId: typeof answer.breakdownId === "string" ? answer.breakdownId : "",
+    studioUrl: isStudioUrl(answer.studioUrl) ? answer.studioUrl : "",
+  };
+}
+
+/**
+ * `GET {baseUrl}/studio/status?project=<id>`. Resolves to how Higgsfield's breakdown of the
+ * project stands: `{ status, characters: [{ name, description }], episodes: [{ key, ordinal,
+ * title }], breakdownId, error }` — held to texts and numbers, whatever the server sent. The
+ * status is Higgsfield's word: `ready`, `failed`, or anything else while it is being made.
+ */
+export async function studioStatus(baseUrl, projectId, fetchImpl = fetch) {
+  const answer = await call(fetchImpl, `${serverBase(baseUrl)}/studio/status?project=${encodeURIComponent(text(projectId))}`);
+  if (typeof answer.status !== "string" || answer.status === "") {
+    throw new Error("server did not return the breakdown's status");
+  }
+  const characters = [];
+  for (const entry of Array.isArray(answer.characters) ? answer.characters : []) {
+    if (typeof entry?.name === "string" && entry.name.trim() !== "") {
+      characters.push({ name: entry.name.trim(), description: typeof entry.description === "string" ? entry.description.trim() : "" });
+    }
+  }
+  const episodes = [];
+  for (const entry of Array.isArray(answer.episodes) ? answer.episodes : []) {
+    const key = text(entry?.key).trim();
+    const title = typeof entry?.title === "string" ? entry.title.trim() : "";
+    if (key !== "" || title !== "") {
+      episodes.push({ key, ordinal: typeof entry.ordinal === "number" && Number.isFinite(entry.ordinal) ? entry.ordinal : episodes.length + 1, title });
+    }
+  }
+  return {
+    status: answer.status,
+    characters,
+    episodes,
+    breakdownId: typeof answer.breakdownId === "string" ? answer.breakdownId : "",
+    error: typeof answer.error === "string" ? answer.error : "",
+  };
+}
+
+/**
+ * `POST {baseUrl}/studio/apply` with `{ projectId, breakdownId }` — and `confirm: true` only when
+ * `confirm` is exactly `true`. Without it the server reads what applying would create and applies
+ * nothing: `{ applied: false, preview }`. With it the server reads that again and then applies:
+ * `{ applied: true, preview, studioUrl }`. There is no other way to apply, and none that does not
+ * say `confirm: true`.
+ */
+export async function studioApply(baseUrl, { projectId, breakdownId, confirm } = {}, fetchImpl = fetch) {
+  const answer = await call(fetchImpl, `${serverBase(baseUrl)}/studio/apply`, {
+    method: "POST",
+    headers: JSON_POST,
+    body: JSON.stringify({ projectId: text(projectId), breakdownId: text(breakdownId), ...(confirm === true ? { confirm: true } : {}) }),
+  });
+  return { applied: answer.applied === true, preview: isRecord(answer.preview) ? answer.preview : {}, studioUrl: isStudioUrl(answer.studioUrl) ? answer.studioUrl : "" };
+}
+
+/** Where a breakdown is: `"ready"`, `"failed"`, or `"working"` for every other word Higgsfield has for it. */
+export function studioPhase(status) {
+  return status === "ready" || status === "failed" ? status : "working";
+}
+
+/**
+ * The status line of ② for a breakdown as `studioStatus` reported it; `seconds` is how long the
+ * panel has waited. Ready says what there is to review and where the videos are made — here, never.
+ */
+export function describeStudioStatus(breakdown, seconds = 0) {
+  const phase = studioPhase(breakdown?.status);
+  if (phase === "failed") {
+    return `Higgsfield 的分鏡失敗了：${text(breakdown.error) || "Higgsfield 沒有說明原因"}。可以修改文字後重新交給 Higgsfield Studio（會建立新的專案）。`;
+  }
+  if (phase === "ready") {
+    const characters = Array.isArray(breakdown.characters) ? breakdown.characters.length : 0;
+    const episodes = Array.isArray(breakdown.episodes) ? breakdown.episodes.length : 0;
+    return `Higgsfield 的分鏡好了：${characters} 個角色、${episodes} 集。請看過下面的角色和分集；要採用就按「套用分鏡」，然後在 Studio 開啟——影片的生成和下載都在 Higgsfield 的 Studio 裡進行。`;
+  }
+  return `Higgsfield 正在讀全文、整理角色和分集…（${text(breakdown?.status) || "pending"}，已等 ${Math.max(0, Math.round(seconds))} 秒）`;
+}
+
+/** One episode as the panel lists it: its number, its title — or its key, for one that has no title. */
+export function describeStudioEpisode(episode) {
+  const title = text(episode?.title) || text(episode?.key);
+  return `${text(episode?.ordinal)}. ${title}`;
+}
+
+/**
+ * What applying would create, as text for the owner to read before 確認套用: the preview Higgsfield
+ * answered with, laid out as it is — a list as its length and the names in it, a value as itself —
+ * and not interpreted: ViVid does not know that answer's fields, and guesses none. At most
+ * `STUDIO_PREVIEW_LINES` lines; an answer with nothing in it says so.
+ */
+export function describeStudioPreview(preview) {
+  const lines = [];
+  let cut = false;
+  const nameOf = (entry) => (typeof entry === "string" ? entry : [entry?.name, entry?.title, entry?.key].find((value) => typeof value === "string" && value.trim() !== "") ?? "");
+  const add = (line) => {
+    if (lines.length < STUDIO_PREVIEW_LINES) {
+      lines.push(line);
+    } else {
+      cut = true;
+    }
+  };
+  const walk = (value, label, depth) => {
+    const pad = "　".repeat(depth);
+    if (Array.isArray(value)) {
+      const names = value.map(nameOf).map((name) => clipText(name.replace(/\s+/g, " ").trim(), 40)).filter((name) => name !== "");
+      const listed = names.length === 0 ? "" : `（${names.slice(0, STUDIO_PREVIEW_NAMES).join("、")}${names.length > STUDIO_PREVIEW_NAMES ? "…" : ""}）`;
+      add(`${pad}${label}：${value.length} 項${listed}`);
+    } else if (isRecord(value)) {
+      if (depth >= 3) {
+        return;
+      }
+      if (label !== "") {
+        add(`${pad}${label}：`);
+      }
+      for (const [key, entry] of Object.entries(value)) {
+        walk(entry, key, label === "" ? depth : depth + 1);
+      }
+    } else if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+      const shown = String(value).replace(/\s+/g, " ").trim();
+      add(`${pad}${label}：${shown.length > STUDIO_PREVIEW_VALUE_CHARS ? `${clipText(shown, STUDIO_PREVIEW_VALUE_CHARS)}…` : shown}`);
+    }
+  };
+  walk(isRecord(preview) ? preview : {}, "", 0);
+  if (lines.length === 0) {
+    return "Higgsfield 沒有列出套用後會建立的內容。";
+  }
+  return `${lines.join("\n")}${cut ? "\n…（其餘省略）" : ""}`;
+}
+
 // ---- Small rules for the settings view ------------------------------------------------------
 
 /**

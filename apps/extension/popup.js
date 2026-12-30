@@ -1,6 +1,19 @@
-// The wiring of both documents: DOM and chrome.* only. The rules live in api.js and grab.js.
+// The wiring of the documents: DOM and chrome.* only. The rules live in api.js and grab.js.
 //
-// app.html — the side panel (brief 022): the toolbar icon opens it beside the page being read,
+// app.html — the side panel as it ships (brief 027), `<body data-page="studio">`: ① 抓出文本 →
+// ② 製作影片, and ② has one way: the whole text is handed to Higgsfield's Studio (`startStudio`,
+// at the end of this file). Higgsfield reads it and writes the characters and the episodes; the
+// panel shows them for review, opens the project in Studio and — when asked, and confirmed —
+// applies the breakdown. The videos are generated and downloaded in Studio, not here. Its
+// settings are the server's address and the Higgsfield login.
+//
+// The panel of before brief 027 — a document that names no page: the wiring below (`startApp`)
+// is kept as it was, with everything it drives (the browser's own storyboard model, the LLM on
+// this machine, 快速單支, the scene plan, the batch, 重生 and 全部重生, the stitched video, the
+// model and the character images of the login). No document that ships is such a one, so none
+// of it can be reached from the panel; its tests run it on the page of v19.4.
+//
+// That panel (brief 022): the toolbar icon opens it beside the page being read,
 // and it stays there while that page is scrolled, changed or switched away from. One flow, two
 // cards sharing one text: ① 抓出文本 → ② 製作影片. A chapter's scene plan is a storyboard with a
 // character bible, shown for review before anything is generated (brief 024). By default it is
@@ -36,6 +49,12 @@ import {
   RETIRED_KEYS,
   SPLIT_ENGINE_WEBGPU,
   STORYBOARD_MATURE,
+  STUDIO_FIELDS,
+  STUDIO_GONE,
+  STUDIO_MAX_CHARS,
+  STUDIO_NEEDS_LOGIN,
+  STUDIO_POLL_MS,
+  STUDIO_WAIT_MS,
   accountModels,
   authStatus,
   batchVideoUrl,
@@ -57,6 +76,9 @@ import {
   describeCredits,
   describeDurations,
   describeStoryboardProgress,
+  describeStudioEpisode,
+  describeStudioPreview,
+  describeStudioStatus,
   durationForChars,
   generate,
   generationAuth,
@@ -65,6 +87,7 @@ import {
   health,
   heldCharacterImages,
   hostPattern,
+  isStudioUrl,
   loginRedirectProblem,
   logout,
   makeCharacterImage,
@@ -89,6 +112,11 @@ import {
   storyboardProblem,
   storyboardReview,
   storyboardWaiting,
+  studioApply,
+  studioPhase,
+  studioStart,
+  studioStatus,
+  studioTextProblem,
   uploadCharacter,
   usableSettings,
   videoUrl,
@@ -138,6 +166,12 @@ const DURATION_ID = "duration";
 const SOURCE_TAB_KEY = "sourceTab";
 /** Which document this is: popup.html says `data-page="launcher"`; app.html, the side panel, says nothing. */
 const LAUNCHER = document.body?.dataset?.page === "launcher";
+/**
+ * Since brief 027 app.html does say what it is: `data-page="studio"` — the panel whose one way to
+ * make a video is to hand the text to Higgsfield's Studio. A document that says nothing is the
+ * panel of before, and no such document ships.
+ */
+const STUDIO = document.body?.dataset?.page === "studio";
 
 const $ = (id) => document.getElementById(id);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -234,7 +268,9 @@ function showSettings(focusId, notice = "") {
   const bar = $("settingsNotice");
   bar.textContent = notice;
   bar.hidden = notice === "";
-  updateKeys();
+  if (!STUDIO) {
+    updateKeys(); // the Studio panel has no credential field
+  }
   refreshAccount();
   if (focusId) {
     const field = $(focusId);
@@ -250,9 +286,13 @@ function showMain() {
   clearTimeout(accountTimer); // a login under way carries on in its tab; the settings look again when they are opened
   $("settingsView").hidden = true;
   $("mainView").hidden = false;
-  refreshMain();
-  refreshCredits(); // the model or the login may have changed
-  syncCast(); // and with the login, the character images the server holds
+  if (STUDIO) {
+    refreshStudioMain(); // nothing of a plan, of credits or of character images is on that panel
+  } else {
+    refreshMain();
+    refreshCredits(); // the model or the login may have changed
+    syncCast(); // and with the login, the character images the server holds
+  }
   if (serverUrl() !== checkedUrl) {
     checkHealth();
   }
@@ -337,9 +377,13 @@ async function refreshAccount() {
   $("accountLogout").hidden = !status.authenticated;
   if (status.authenticated) {
     accountWaitUntil = 0;
-    await refreshTools(look);
+    if (!STUDIO) {
+      await refreshTools(look); // the Studio panel shows no model and no character image
+    }
   } else {
-    forgetTools();
+    if (!STUDIO) {
+      forgetTools();
+    }
     if (waiting) {
       accountTimer = setTimeout(refreshAccount, AUTH_POLL_MS);
     }
@@ -548,6 +592,11 @@ function clearKey() {
 function updateServerNote() {
   const host = remoteHost(serverUrl());
   $("serverHost").hidden = host === "";
+  if (STUDIO) {
+    // No credential and no prompt on this panel: the text is what goes, and the login is only lent on this machine.
+    $("serverHost").textContent = host === "" ? "" : `Server：${host} — 文字會送到這台主機；Higgsfield 登入只支援和瀏覽器同一台機器上的 server`;
+    return;
+  }
   $("serverHost").textContent = host === "" ? "" : `Server：${host} — 文字、prompt 和你的 Higgsfield 憑證會送到這台主機`;
 }
 
@@ -719,8 +768,10 @@ async function grab(button, limit) {
 
 function textChanged() {
   const count = $("mainText").value.length;
-  const over = count > MAX_SPLIT_CHARS;
-  show($("textCount"), over ? `${count} 字（超過上限 ${MAX_SPLIT_CHARS} 字）` : `${count} 字`, over);
+  // The Studio panel's limit is Studio's own; the panel of before had the server's limit on a scene plan.
+  const limit = STUDIO ? STUDIO_MAX_CHARS : MAX_SPLIT_CHARS;
+  const over = count > limit;
+  show($("textCount"), over ? `${count} 字（超過上限 ${limit} 字）` : `${count} 字`, over);
 }
 
 // ---- ② 製作影片 ------------------------------------------------------------------------------
@@ -1849,6 +1900,354 @@ async function startApp() {
   }
 }
 
+// ---- Higgsfield Studio (brief 027): the panel as it ships ---------------------------------------
+//
+// ② has one button. The whole text goes to the server, which makes a Studio project in the
+// account that is logged in, writes the text into it as it is and starts Higgsfield's own
+// breakdown; the panel then asks how that stands until it is ready, shows its characters and
+// episodes, opens the project in Studio, and applies the breakdown when asked and confirmed.
+// Nothing here cuts the text, writes a prompt, asks for a scene plan or generates a clip.
+
+/** The project of the last hand-over, kept in `chrome.storage.local`: its ids and its address in Studio. Never the text. */
+const STUDIO_KEY = "studioProject";
+
+const studio = {
+  /** The project being shown, and the server that made it. `""` while there is none. */
+  projectId: "",
+  base: "",
+  breakdownId: "",
+  studioUrl: "",
+  /** Whether the server still answers for the project: it forgets it on logout, on a new login and on restart. */
+  held: false,
+  /** The breakdown as it was last reported; `undefined` until it was. */
+  breakdown: undefined,
+  /** What applying would create, as text — there once 套用分鏡 has asked. `""` while there is none to confirm. */
+  preview: "",
+  /** One operation at a time; the buttons wait while it runs. */
+  busy: false,
+  /** Bumped by every hand-over, so a wait left over from the project before lets go. */
+  run: 0,
+};
+
+function saveStudio() {
+  if (studio.projectId === "") {
+    storeRemove(STUDIO_KEY);
+    return;
+  }
+  storeSet(STUDIO_KEY, { projectId: studio.projectId, base: studio.base, breakdownId: studio.breakdownId, studioUrl: studio.studioUrl });
+}
+
+function restoreStudio(saved) {
+  if (!saved || typeof saved.projectId !== "string" || saved.projectId === "" || typeof saved.base !== "string") {
+    return;
+  }
+  studio.projectId = saved.projectId;
+  studio.base = saved.base;
+  studio.breakdownId = typeof saved.breakdownId === "string" ? saved.breakdownId : "";
+  studio.studioUrl = isStudioUrl(saved.studioUrl) ? saved.studioUrl : "";
+  studio.held = true; // until the server says otherwise
+}
+
+/** One line of a list of ②: `title` in bold when there is `detail` under it, as text — never as markup. */
+function studioRow(title, detail = "") {
+  const head = document.createElement("div");
+  head.className = "cast-name";
+  head.textContent = title;
+  const row = document.createElement("div");
+  row.className = "studio-row";
+  row.append(head);
+  if (detail !== "") {
+    const body = document.createElement("div");
+    body.textContent = detail;
+    row.append(body);
+  }
+  return row;
+}
+
+/** Everything of ② that follows the project: the two lists, the two buttons, the preview to confirm. */
+function updateStudio() {
+  const ready = studio.breakdown !== undefined && studioPhase(studio.breakdown.status) === "ready";
+  const characters = ready ? studio.breakdown.characters : [];
+  const episodes = ready ? studio.breakdown.episodes : [];
+  $("studioCharacters").replaceChildren(...characters.map((character) => studioRow(character.name, character.description)));
+  $("studioCast").hidden = characters.length === 0;
+  $("studioEpisodes").replaceChildren(...episodes.map((episode) => studioRow(describeStudioEpisode(episode))));
+  $("studioPlan").hidden = episodes.length === 0;
+  const open = $("openStudio");
+  open.hidden = studio.studioUrl === "";
+  const apply = $("applyStudio");
+  // Only a breakdown the server reported as ready, for a project it still holds, can be applied.
+  apply.hidden = !ready || !studio.held;
+  apply.disabled = studio.busy;
+  $("studioActions").hidden = open.hidden && apply.hidden;
+  $("studioPreviewText").textContent = studio.preview;
+  $("studioPreview").hidden = studio.preview === "" || apply.hidden;
+  $("confirmApply").disabled = studio.busy;
+  $("makeVideo").disabled = studio.busy;
+}
+
+/** Run one Studio operation; a click while another one runs is ignored. An error ends up, in red, in the status line of ②. */
+async function studioOp(operation) {
+  if (studio.busy) {
+    return;
+  }
+  studio.busy = true;
+  updateStudio();
+  try {
+    await operation();
+  } catch (err) {
+    show($("studioStatus"), `錯誤：${message(err)}`, true);
+  } finally {
+    studio.busy = false;
+    updateStudio();
+  }
+}
+
+/**
+ * 交給 Higgsfield Studio（全文）: the text of ① as it is — all of it, nothing added — to the server,
+ * which hands it to Studio. Needs the login: without one the settings open instead, and nothing
+ * is sent. Every press makes a new project; the one before stays at Higgsfield as it is.
+ */
+async function handToStudio() {
+  const text = $("mainText").value;
+  const problem = studioTextProblem(text);
+  if (problem !== "") {
+    throw new Error(problem);
+  }
+  const base = serverUrl();
+  let account;
+  try {
+    account = await authStatus(base);
+  } catch (err) {
+    throw new Error(accountProblem(err));
+  }
+  if (account.authenticated !== true) {
+    showSettings("accountLogin", STUDIO_NEEDS_LOGIN);
+    return;
+  }
+  const out = $("studioStatus");
+  show(out, "交給 Higgsfield Studio 中…（建立專案、寫入全文、開始分鏡）");
+  const project = await studioStart(base, text);
+  studio.run += 1;
+  studio.projectId = project.projectId;
+  studio.base = base;
+  studio.breakdownId = project.breakdownId;
+  studio.studioUrl = project.studioUrl;
+  studio.held = true;
+  studio.breakdown = undefined;
+  studio.preview = "";
+  show($("applyStatus"), "");
+  saveStudio();
+  updateStudio();
+  followStudio();
+}
+
+/**
+ * Follow the project's breakdown in the background (`watchStudio`): the button of ② is free
+ * again meanwhile — Higgsfield may take minutes. What goes wrong with the asking ends up, in red,
+ * in the status line, unless another text was handed over since.
+ */
+function followStudio() {
+  const { run } = studio;
+  watchStudio().catch((err) => {
+    if (run === studio.run) {
+      show($("studioStatus"), `錯誤：${message(err)}`, true);
+    }
+  });
+}
+
+/**
+ * Ask the server how the breakdown stands every 3 s until Higgsfield says it is ready or has
+ * failed — or the panel has asked for 15 minutes. A project the server no longer holds stops
+ * the asking and says so; the project's address in Studio stays on screen.
+ */
+async function watchStudio() {
+  const { base, projectId, run } = studio;
+  const out = $("studioStatus");
+  const started = Date.now();
+  let errors = 0;
+  for (;;) {
+    let breakdown;
+    try {
+      breakdown = await studioStatus(base, projectId);
+    } catch (err) {
+      if (run !== studio.run) {
+        return;
+      }
+      if (err?.status === 404) {
+        studio.held = false;
+        studio.breakdown = undefined;
+        studio.preview = "";
+        updateStudio();
+        show(out, STUDIO_GONE, true);
+        return;
+      }
+      errors += 1;
+      if (err?.status === 401 || errors > MAX_POLL_ERRORS) {
+        throw err;
+      }
+      await sleep(STUDIO_POLL_MS);
+      continue;
+    }
+    if (run !== studio.run) {
+      return; // another text was handed over meanwhile
+    }
+    errors = 0;
+    studio.breakdown = breakdown;
+    if (breakdown.breakdownId !== "" && breakdown.breakdownId !== studio.breakdownId) {
+      studio.breakdownId = breakdown.breakdownId;
+      saveStudio();
+    }
+    const phase = studioPhase(breakdown.status);
+    show(out, describeStudioStatus(breakdown, (Date.now() - started) / 1000), phase === "failed");
+    updateStudio();
+    if (phase !== "working") {
+      return;
+    }
+    if (Date.now() - started >= STUDIO_WAIT_MS) {
+      show(out, `等了 ${Math.round(STUDIO_WAIT_MS / 60000)} 分鐘，Higgsfield 的分鏡仍未完成，已停止等待：重新開啟這個面板會再檢查一次，也可以直接在 Studio 開啟。`, true);
+      return;
+    }
+    await sleep(STUDIO_POLL_MS);
+  }
+}
+
+/** 在 Studio 開啟: the project's address, as the server answered it — a plain https one, or the button is not there. */
+async function openStudio() {
+  if (isStudioUrl(studio.studioUrl)) {
+    await openTab(studio.studioUrl);
+  }
+}
+
+/**
+ * 套用分鏡: ask what applying the breakdown would create, and show it. Nothing is applied by this:
+ * the request carries no `confirm`. What comes back is put on screen with 確認套用 under it.
+ */
+async function previewStudioApply() {
+  const { base, projectId, breakdownId } = studio;
+  const out = $("applyStatus");
+  show(out, "讀取套用後會建立的內容…");
+  const answer = await studioApplyOrGone(base, { projectId, breakdownId });
+  if (!answer) {
+    return;
+  }
+  studio.preview = describeStudioPreview(answer.preview);
+  show(out, "還沒有套用：請看過上面的內容，確定後按「確認套用」。");
+}
+
+/** 確認套用: the one request that confirms — sent only from this button, after the preview was shown. */
+async function confirmStudioApply() {
+  if (studio.preview === "") {
+    return;
+  }
+  const { base, projectId, breakdownId } = studio;
+  const out = $("applyStatus");
+  show(out, "套用中…");
+  const answer = await studioApplyOrGone(base, { projectId, breakdownId, confirm: true });
+  if (!answer) {
+    return;
+  }
+  if (!answer.applied) {
+    show(out, "錯誤：server 沒有回報已套用", true);
+    return;
+  }
+  studio.preview = "";
+  if (answer.studioUrl !== "" && answer.studioUrl !== studio.studioUrl) {
+    studio.studioUrl = answer.studioUrl;
+    saveStudio();
+  }
+  show(out, "已套用分鏡。接下來請按「在 Studio 開啟」：影片的生成和下載都在 Higgsfield 的 Studio 裡進行。");
+}
+
+/** One `/studio/apply`; resolves to its answer, or to `undefined` after saying that the server no longer holds the project. An error ends up in the apply line. */
+async function studioApplyOrGone(base, body) {
+  try {
+    return await studioApply(base, body);
+  } catch (err) {
+    if (err?.status === 404) {
+      studio.held = false;
+      studio.preview = "";
+      show($("applyStatus"), STUDIO_GONE, true);
+      return undefined;
+    }
+    show($("applyStatus"), `錯誤：${message(err)}`, true);
+    return undefined;
+  }
+}
+
+/** Everything in the main view of the Studio panel that follows the settings or the text. */
+function refreshStudioMain() {
+  updateServerNote();
+  textChanged();
+  updateStudio();
+}
+
+/**
+ * app.html as it ships (brief 027): wire ①, the one button of ② and the two settings, bring back
+ * the text and the last project, and look at how that project's breakdown stands.
+ */
+async function startStudio() {
+  for (const key of STUDIO_FIELDS) {
+    const input = $(key);
+    // A long text is not written to storage on every keystroke.
+    const save = input.tagName === "TEXTAREA" ? () => saveSoon(key, () => saveField(key)) : () => saveField(key);
+    input.addEventListener("input", save);
+    input.addEventListener("change", save);
+  }
+  // Closing the page must not lose the last few keystrokes.
+  window.addEventListener("pagehide", () => {
+    for (const name of [...pendingSaves.keys()]) {
+      flushSave(name);
+    }
+  });
+
+  $("openSettings").addEventListener("click", () => ($("settingsView").hidden ? showSettings() : showMain()));
+  $("closeSettings").addEventListener("click", showMain);
+  $("serverDownSettings").addEventListener("click", () => showSettings("serverUrl"));
+  $("checkHealth").addEventListener("click", async () => {
+    await allowServerHost(); // asked first, inside the click; the check then says what came of it
+    await checkHealth();
+  });
+  $("serverUrl").addEventListener("input", updateServerNote);
+  $("serverUrl").addEventListener("change", checkHealth);
+  $("serverUrl").addEventListener("change", refreshAccount);
+  $("accountLogin").addEventListener("click", loginAccount);
+  $("accountLogout").addEventListener("click", logoutAccount);
+
+  followPageTab();
+  $("mainText").addEventListener("input", textChanged);
+  $("grabFull").addEventListener("click", () => grab($("grabFull"), FULL_GRAB_CHARS));
+  $("grab").addEventListener("click", () => grab($("grab"), SINGLE_CHARS));
+
+  $("makeVideo").addEventListener("click", () => studioOp(handToStudio));
+  $("openStudio").addEventListener("click", openStudio);
+  $("applyStudio").addEventListener("click", () => studioOp(previewStudioApply));
+  $("confirmApply").addEventListener("click", () => studioOp(confirmStudioApply));
+
+  let saved = {};
+  try {
+    saved = await chrome.storage.local.get([...STUDIO_FIELDS, STUDIO_KEY]);
+  } catch {
+    // Nothing saved yet, or storage is unavailable: the defaults stand.
+  }
+  for (const key of STUDIO_FIELDS) {
+    if (typeof saved[key] === "string" && saved[key] !== "") {
+      $(key).value = saved[key];
+    }
+  }
+  restoreStudio(saved[STUDIO_KEY]);
+  refreshStudioMain();
+  checkHealth();
+  if (studio.projectId !== "") {
+    show($("studioStatus"), "讀取上次交給 Higgsfield Studio 的專案…");
+    followStudio();
+  }
+  // `app.html#settings` — the launcher's ⚙, and Chrome's own options entry — opens on the settings.
+  if (globalThis.location?.hash === "#settings") {
+    showSettings();
+  }
+}
+
 /**
  * popup.html: the launcher (no longer what the toolbar icon opens — brief 022). It says whether
  * the server answers and whether it holds a login, and opens app.html in a tab — on the two
@@ -1879,4 +2278,4 @@ async function startLauncher() {
   }
 }
 
-await (LAUNCHER ? startLauncher() : startApp());
+await (LAUNCHER ? startLauncher() : STUDIO ? startStudio() : startApp());

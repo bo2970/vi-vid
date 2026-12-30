@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 
 // Hermetic by construction: nothing in this file may reach a network. For the whole file `fetch`
@@ -522,18 +523,285 @@ test("getJob asks /jobs/{id} once; an unknown job rejects with the status", asyn
 // Since brief 020 the two cards and the settings are a full page, app.html; popup.html is its
 // launcher. Both load popup.js. What these tests held the popup's markup to, they hold app.html
 // to; the launcher has tests of its own further down, and is held to the same bans there.
-const APP_HTML = readFileSync(new URL("../app.html", import.meta.url), "utf8");
+//
+// Brief 027: app.html is now the Studio panel — one way to make a video, and none of the controls
+// the tests below are about. Those controls are off the screen, not out of the code: popup.js
+// keeps the wiring of the panel of before (`startApp`) for a document that names no page, and
+// api.js keeps every rule it used. So the tests of that panel stay as they were, assertion for
+// assertion, and run on the page they were written for: `LEGACY_HTML`, app.html as it was at
+// v19.4 (commit e6b9a52), kept here byte for byte — `LEGACY_HTML_SHA256` is the hash of that file.
+// Where a test below says "app.html", "the popup" or "the panel", it means that page. What ships —
+// `PANEL_HTML`, the app.html of today — has tests of its own at the end of this file ("brief 027"),
+// which hold it to having none of this.
+const LEGACY_HTML_SHA256 = "df10b65824ec5d1cc8d950a478b1caf51e0cd8f698d47c3d4a629058b8ae2800";
+const LEGACY_HTML = String.raw`<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>ViVid</title>
+<style>
+  body { font: 14px/1.5 system-ui, sans-serif; max-width: 760px; margin: 0 auto; padding: 16px; overflow-wrap: anywhere; }
+  [hidden] { display: none !important; }
+  header, .head { display: flex; align-items: center; justify-content: space-between; }
+  h1 { font-size: 16px; margin: 0; }
+  h2 { font-size: 14px; margin: 0 0 6px; display: flex; align-items: center; gap: 6px; }
+  label, .label { display: block; margin-top: 10px; }
+  input, select, textarea { display: block; width: 100%; box-sizing: border-box; font: inherit; padding: 4px; }
+  textarea { min-height: 96px; resize: vertical; }
+  button { font: inherit; padding: 4px 10px; }
+  #openSettings { padding: 2px 8px; font-size: 16px; line-height: 1.2; }
+  .card { margin-top: 10px; padding: 10px; border: 1px solid #ddd; border-radius: 8px; }
+  .step { display: inline-flex; width: 20px; height: 20px; align-items: center; justify-content: center;
+          border-radius: 50%; background: #222; color: #fff; font-size: 12px; }
+  .row { display: flex; gap: 6px; align-items: center; margin-top: 6px; }
+  .row input, .row select, .grow { flex: 1; min-width: 0; }
+  .row button { white-space: nowrap; }
+  .pair { display: flex; gap: 8px; }
+  .pair > label, .pair > div { flex: 1; min-width: 0; }
+  /* A display, not a field to type in (brief 023: the clip length follows each scene's text). */
+  input[readonly] { background: #f4f4f4; color: #555; cursor: default; }
+  .note { color: #666; font-size: 12px; margin-top: 4px; }
+  .error { color: #b00020; }
+  .bar { margin-top: 8px; padding: 6px 8px; border-radius: 6px; overflow-wrap: anywhere; }
+  .bar.error { background: #fdecee; }
+  .bar.warn { background: #fff4d6; color: #6b4e00; }
+  .bar button { margin-left: 6px; }
+  .primary { margin-top: 10px; width: 100%; padding: 6px; font-weight: 600; }
+  .check { display: flex; align-items: center; gap: 6px; margin-top: 0; }
+  .check input { width: auto; display: inline-block; }
+  #textCount { text-align: right; margin-top: 0; }
+  #notes { min-height: 48px; }
+  #grabStatus, #status, #cost, #chapterStatus, #healthResult { margin-top: 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  video { display: block; margin-top: 10px; width: 100%; }
+  #result a, #chapterResult a { display: inline-block; margin-top: 6px; }
+  details { margin-top: 8px; }
+  summary { cursor: pointer; }
+  #confirm { margin-top: 10px; padding: 8px; border-radius: 6px; background: #f2f6ff; }
+  #planHeader { font-weight: 600; }
+  #confirm .primary { margin-top: 6px; }
+  #regenerateAll { margin-top: 6px; width: 100%; padding: 6px; }
+  .scene { margin-top: 10px; padding-top: 8px; border-top: 1px dashed #ddd; }
+  .scene-head { display: flex; gap: 6px; align-items: baseline; justify-content: space-between; }
+  .scene-title { font-weight: 600; overflow-wrap: anywhere; }
+  .scene textarea { min-height: 64px; margin-top: 4px; }
+  .scene-status { margin-top: 2px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .scene-source { margin-top: 3px; font-size: 0.85em; opacity: 0.72; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .scene-status a { margin-left: 6px; }
+  .saved { margin-top: 2px; min-height: 22px; }
+  .saved .note { margin-top: 0; }
+  .saved button { padding: 0 8px; font-size: 12px; }
+  #accountStatus, #characterStatus { margin-top: 0; overflow-wrap: anywhere; }
+  #creditsNote { margin-top: 2px; }
+  /* The character bible of a storyboard (brief 024): read before anything is generated. */
+  #styleBlock { margin-top: 10px; padding: 8px; border-radius: 6px; background: #f7f3ea; }
+  #styleBlock .label { margin-top: 0; font-weight: 600; }
+  #planStyle { margin-top: 2px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  #characterFile { width: auto; flex: 1; }
+  /* The characters of a storyboard and their reference images (brief 025): made on request, shown small. */
+  #castBlock { margin-top: 10px; padding: 8px; border-radius: 6px; background: #eef5ee; }
+  #castBlock .label { margin-top: 0; font-weight: 600; }
+  .cast { display: flex; gap: 8px; align-items: flex-start; margin-top: 6px; }
+  .cast > div { flex: 1; min-width: 0; }
+  .cast img { flex: none; height: 72px; max-width: 96px; border-radius: 4px; object-fit: cover; }
+  .cast-name { font-weight: 600; }
+  .cast .note { margin-top: 0; }
+  #makeCast { margin-top: 8px; }
+  #castStatus { white-space: pre-wrap; overflow-wrap: anywhere; }
+  /* The side panel (brief 022): about 400 px wide, as tall as the window. One column, nothing
+     wider than the panel, a text area with room to read in, and buttons that wrap, not run off. */
+  @media (max-width: 480px) {
+    body { max-width: none; padding: 10px; }
+    .card { padding: 8px; }
+    .row { flex-wrap: wrap; }
+    .row input, .row select, .grow { flex: 1 1 120px; }
+    .row button { flex: 0 0 auto; }
+    .pair { flex-direction: column; gap: 0; }
+    .scene-head { flex-wrap: wrap; }
+    #mainText { min-height: 180px; }
+    button { min-height: 28px; }
+    input, select, textarea, video { max-width: 100%; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>ViVid</h1>
+  <button id="openSettings" type="button" title="設定" aria-label="設定">⚙</button>
+</header>
+
+<div id="mainView">
+  <div id="serverDown" class="bar error" hidden>
+    <span id="serverDownText"></span>
+    <button id="serverDownSettings" type="button">開啟設定</button>
+  </div>
+  <div id="serverHost" class="bar warn" hidden></div>
+
+  <section class="card">
+    <h2><span class="step">1</span>抓出文本</h2>
+    <textarea id="mainText" spellcheck="false" placeholder="按「抓取全章」，或直接貼上文字"></textarea>
+    <div class="row">
+      <button id="grabFull" type="button">抓取全章</button>
+      <button id="grab" type="button">抓取頁面文字</button>
+      <span id="textCount" class="note grow">0 字</span>
+    </div>
+    <div class="note">抓取全章：最多 50000 字；抓取頁面文字：前 2000 字。頁面上有選取文字時，只抓選取的部分。抓的是這個面板旁邊、目前顯示的那個分頁：換了頁面或章節，直接再按一次抓取。第一次抓取某個網站時，Chrome 會問是否允許 ViVid 讀取那個網站。</div>
+    <div id="grabStatus"></div>
+  </section>
+
+  <section class="card">
+    <h2><span class="step">2</span>製作影片</h2>
+    <label class="check"><input id="quickSingle" type="checkbox"> 快速單支</label>
+    <div id="modeNote" class="note"></div>
+    <details id="videoAdvanced">
+      <summary>進階</summary>
+      <label for="notes">補充說明</label>
+      <textarea id="notes"></textarea>
+      <div class="note">可選：風格、角色特徵、重點…。只用在「快速單支」；整章的分鏡不會用到。</div>
+    </details>
+    <div id="estimate" class="note"></div>
+    <button id="makeVideo" type="button" class="primary">製作影片</button>
+
+    <div id="singleArea" hidden>
+      <div id="status"></div>
+      <div id="cost"></div>
+      <div id="result"></div>
+    </div>
+    <div id="chapterArea">
+      <div id="styleBlock" hidden>
+        <div class="label">角色設定（每鏡會重複這些描述）</div>
+        <div id="planStyle"></div>
+        <div class="note">LLM 從全文整理出來的整體畫風和每個角色的外觀。生成前請先看過；要改某一段的描述，展開下面的「分鏡」直接改那一段的 prompt。</div>
+      </div>
+      <div id="castBlock" hidden>
+        <div class="label">角色圖（可選）</div>
+        <div id="castList"></div>
+        <button id="makeCast" type="button">產生角色圖</button>
+        <div id="castStatus" class="note"></div>
+        <div class="note">按下後，Higgsfield 會替每個角色產生一張參考圖：這會花登入帳號的 Higgsfield credits（張數就是按鈕上的數字；費用以 Higgsfield 帳單為準，ViVid 不會替你加購）。需要先在設定登入 Higgsfield。產生後，生成影片時角色出現的段落會帶上他的圖，讓各段的臉保持一致；沒有出現在任何一段的角色不會產生圖。不產生也可以直接按「開始生成」：各段仍然只靠 prompt 裡的文字描述角色。圖只由 server 記在記憶體裡，登出或 server 重新啟動後要重新產生；縮圖直接從 Higgsfield 給的圖片網址載入。</div>
+      </div>
+      <div id="confirm" hidden>
+        <div id="planHeader"></div>
+        <div id="creditsNote" class="note"></div>
+        <button id="startBatch" type="button" class="primary">開始生成</button>
+        <button id="regenerateAll" type="button" hidden>全部重生</button>
+        <div id="regenerateAllNote" class="note" hidden>只重送失敗的段落，成功的片段不動。被 ip_detected（偵測到受保護的角色或作品）擋下的 prompt，原樣重送通常會再被擋：請先展開「分鏡」改寫那一段，再按「全部重生」。ViVid 不會替你改寫。</div>
+      </div>
+      <details id="planDetails" hidden>
+        <summary>分鏡（可編輯）</summary>
+        <div id="plan"></div>
+      </details>
+      <div id="chapterStatus"></div>
+      <div id="chapterResult"></div>
+    </div>
+  </section>
+</div>
+
+<div id="settingsView" hidden>
+  <div class="head">
+    <h2>設定</h2>
+    <button id="closeSettings" type="button">完成</button>
+  </div>
+  <div id="settingsNotice" class="bar error" hidden></div>
+
+  <label for="serverUrl">Server URL</label>
+  <div class="row">
+    <input id="serverUrl" type="url" autocomplete="off" spellcheck="false" value="http://127.0.0.1:8787">
+    <button id="checkHealth" type="button">檢查連線</button>
+  </div>
+  <div id="healthResult"></div>
+
+  <div id="higgsfieldAccount">
+    <div class="label">Higgsfield 帳號</div>
+    <div class="row">
+      <span id="accountStatus" class="note grow">尚未檢查</span>
+      <button id="accountLogin" type="button">用 Higgsfield 登入</button>
+      <button id="accountLogout" type="button" hidden>登出</button>
+    </div>
+    <div id="accountNote" class="note">登入會在新分頁開啟 Higgsfield 的授權頁；完成後回到這裡，狀態會變成「已登入」。已登入時，按「製作影片」就直接用這個帳號生成，不需要 API 憑證：沒有指定模型時，模型由 Higgsfield 自動選擇（解析度設定不適用），整章的分鏡會一次送出（每次最多 12 段），費用以 Higgsfield 帳單為準。登入資料（token）只放在 Server URL 那台 server 的記憶體裡：不會進到瀏覽器，也不會寫進磁碟，server 重新啟動後要重新登入。只支援和瀏覽器同一台機器上的 server（http://127.0.0.1:8787）。</div>
+  </div>
+
+  <div id="higgsfieldTools">
+    <label for="higgsfieldModel">模型（用帳號生成時）</label>
+    <select id="higgsfieldModel">
+      <option value="auto" selected>auto（由 Higgsfield 自動選擇）</option>
+    </select>
+    <div id="higgsfieldModelNote" class="note">登入後，開啟設定時會載入這個帳號可以用的影片模型。</div>
+    <div class="label">角色參考圖（可選，用帳號生成時）</div>
+    <div class="row">
+      <input id="characterFile" type="file" accept="image/*">
+      <button id="characterRemove" type="button" hidden>移除</button>
+    </div>
+    <div id="characterStatus" class="note">尚未上傳</div>
+    <label class="check"><input id="useCharacter" type="checkbox"> 生成時使用角色參考圖</label>
+    <div class="note">只能上傳一張圖片（image/*，最多 10 MB）。圖片經由 Server URL 那台 server 交給 Higgsfield；server 只在記憶體裡記住 Higgsfield 回傳的媒體代號，不把圖片寫進磁碟，登出或 server 重新啟動後要重新上傳。模型和角色參考圖只在已登入時使用；用 API 憑證生成時不適用。</div>
+  </div>
+
+  <div id="higgsfieldKeyField">
+    <label for="higgsfieldKey">Higgsfield API 憑證（keyId:secret，沒有登入時使用）</label>
+    <input id="higgsfieldKey" type="password" autocomplete="off" spellcheck="false" placeholder="KEY_ID:KEY_SECRET">
+    <div class="row saved">
+      <span id="higgsfieldKeySaved" class="note grow"></span>
+      <button id="higgsfieldKeyClear" type="button" hidden>清除</button>
+    </div>
+    <div id="higgsfieldNote" class="note">備用：已登入 Higgsfield 帳號時不需要填，填了也不會使用（要改用憑證，請先登出）。Higgsfield（Wan 3.0 文字轉影片）：把 key id 和 key secret 用冒號接成一個字串貼上（keyId:secret）。憑證只由 Server URL 那台 server 送給 Higgsfield，瀏覽器不會直接呼叫 Higgsfield。每段 2–30 秒，解析度 480p／720p／1080p。費用以 Higgsfield 帳單為準。</div>
+  </div>
+
+  <div id="engineBlock">
+    <label for="splitEngine">分鏡引擎</label>
+    <select id="splitEngine">
+      <option value="webgpu" selected>瀏覽器 WebGPU（推薦、免安裝）</option>
+      <option value="local">本機 LLM（進階）</option>
+    </select>
+    <div id="engineNote" class="note">瀏覽器 WebGPU：整章的分鏡由 ViVid 在瀏覽器裡執行的小模型（Qwen2.5 1.5B）來寫，不用安裝任何東西、不需要 key，也不經過 server 上的 LLM。第一次按「製作影片」時會從網路下載約 1 GB 的模型，存進瀏覽器的快取，之後不用再下載；下載和載入的進度會顯示在「製作影片」下面，載入完成之前模型還不能用。需要支援 WebGPU 的瀏覽器和顯示卡；文字越長，需要的顯示卡記憶體越多，太長的文字這個模型讀不完。這個模型很小，分鏡和角色設定的品質比不上 7B 的本機模型：生成前請看過角色設定和各段的 prompt，不合適就直接改。不能用 WebGPU、模型載入失敗或回覆不能用時，會直接顯示錯誤，不會改用別的方式切段；那時可以在這裡改選「本機 LLM（進階）」，用下面「分鏡：本機 LLM」的設定。</div>
+  </div>
+
+  <div id="llmBlock">
+    <div class="label">分鏡：本機 LLM</div>
+    <label for="llmBaseUrl">Base URL</label>
+    <input id="llmBaseUrl" type="url" autocomplete="off" spellcheck="false" value="http://127.0.0.1:11434/v1">
+    <label for="llmModel">Model</label>
+    <input id="llmModel" type="text" autocomplete="off" spellcheck="false" value="qwen2.5:7b-instruct">
+    <div id="llmNote" class="note">上面的分鏡引擎選「本機 LLM（進階）」時，整章的分鏡由這個 LLM 來寫：它先讀完全文、整理出角色設定（整體畫風和每個角色的外觀），再替每一段寫一個畫面 prompt，並在每一段重複同一個角色的描述，讓各段的人物保持一致。段數由 LLM 決定（3–12 段）。LLM 必須在這台機器上（和 ViVid server 同一台）：Base URL 只接受 http://127.0.0.1 或 http://localhost，不需要 key，也不會送出任何 key。Model 填這個 LLM server 認得的代號，而且模型要先下載好、正在執行（例如 Ollama：先 ollama pull 那個模型，並讓 Ollama 保持開著）；第一次載入可能要幾分鐘。連不上、逾時或回覆不能用時，會直接顯示錯誤，不會改用別的方式切段。</div>
+    <div id="matureNote" class="note">18+ 內容：LLM 會把性、裸露和血腥暴力的段落改成含蓄的畫面或略過，不照原文描寫。即使如此，Higgsfield 的內容審核仍可能拒絕某一段（被拒絕的片段不計費）；那一段可以展開「分鏡」改寫後再重生。</div>
+  </div>
+  <div class="note">Higgsfield 憑證以明文存在這個瀏覽器（chrome.storage.local），而且沒有登入時每次生成都會送到上面的 Server URL。畫面上遮住只是不讓旁人看到，不是加密。</div>
+
+  <details id="settingsAdvanced">
+    <summary>進階（秒數與解析度）</summary>
+    <div class="pair">
+      <div>
+        <label for="duration">每段秒數（自動）</label>
+        <input id="duration" type="text" value="自動" readonly>
+        <div id="durationNote" class="note">依每段字數決定，2–30 秒</div>
+      </div>
+      <label>解析度
+        <select id="resolution">
+          <option value="480p" selected>480p</option>
+          <option value="720p">720p</option>
+          <option value="1080p">1080p</option>
+        </select>
+      </label>
+    </div>
+  </details>
+</div>
+<script type="module" src="popup.js"></script>
+</body>
+</html>
+`;
+assert.equal(createHash("sha256").update(LEGACY_HTML).digest("hex"), LEGACY_HTML_SHA256, "the page of v19.4, unchanged");
+/** app.html as it ships: the Studio panel (brief 027). */
+const PANEL_HTML = readFileSync(new URL("../app.html", import.meta.url), "utf8");
 const LAUNCHER_HTML = readFileSync(new URL("../popup.html", import.meta.url), "utf8");
 const POPUP_JS = readFileSync(new URL("../popup.js", import.meta.url), "utf8");
 // Brief 024: the one block of the settings that speaks of a text LLM on this machine — 「分鏡：本機 LLM」.
 // What the tests below ban from the page (本機, a port of Ollama's, a model's name) they still ban from
-// everything outside it (`APP_HTML_BUT_LLM`); the block has tests of its own at the end of this file.
-const LLM_BLOCK = /\n  <div id="llmBlock">\n[\s\S]*?\n  <\/div>\n/.exec(APP_HTML)?.[0] ?? assert.fail("app.html has no #llmBlock");
+// everything outside it (`LEGACY_HTML_BUT_LLM`); the block has tests of its own at the end of this file.
+const LLM_BLOCK = /\n  <div id="llmBlock">\n[\s\S]*?\n  <\/div>\n/.exec(LEGACY_HTML)?.[0] ?? assert.fail("app.html has no #llmBlock");
 // Brief 026: one more block of the settings says 本機 and names a model — 「分鏡引擎」, the choice between the browser's
 // own model and that LLM, right above it. It is taken out with the other, and has tests of its own with brief 026's.
-const ENGINE_BLOCK = /\n  <div id="engineBlock">\n[\s\S]*?\n  <\/div>\n/.exec(APP_HTML)?.[0] ?? assert.fail("app.html has no #engineBlock");
-const APP_HTML_BUT_LLM = APP_HTML.replace(LLM_BLOCK, "\n").replace(ENGINE_BLOCK, "\n");
-assert.equal(APP_HTML_BUT_LLM.length, APP_HTML.length - LLM_BLOCK.length - ENGINE_BLOCK.length + 2, "two blocks, each taken out once");
+const ENGINE_BLOCK = /\n  <div id="engineBlock">\n[\s\S]*?\n  <\/div>\n/.exec(LEGACY_HTML)?.[0] ?? assert.fail("app.html has no #engineBlock");
+const LEGACY_HTML_BUT_LLM = LEGACY_HTML.replace(LLM_BLOCK, "\n").replace(ENGINE_BLOCK, "\n");
+assert.equal(LEGACY_HTML_BUT_LLM.length, LEGACY_HTML.length - LLM_BLOCK.length - ENGINE_BLOCK.length + 2, "two blocks, each taken out once");
 
 test("the settings kept in storage are Higgsfield's four, since brief 020 the login's two (its model, its character-image switch) and, since brief 024, the storyboard LLM's two (its address, its model); of the six keys of earlier versions those two and serverUrl are settings, and no key is", () => {
   // (Brief 026 added one: `splitEngine`, which engine writes the storyboard. Not a key, and not one of the six of before.)
@@ -560,17 +828,17 @@ test("the settings kept in storage are Higgsfield's four, since brief 020 the lo
 
 test("every persisted key is the id of exactly one popup element, and popup.js persists that list", () => {
   for (const key of PERSISTED) {
-    assert.equal(APP_HTML.split(`id="${key}"`).length - 1, 1, key);
+    assert.equal(LEGACY_HTML.split(`id="${key}"`).length - 1, 1, key);
   }
   // The credential stays in a password field; the popup takes its list from api.js rather than keeping its own.
-  assert.match(APP_HTML, /<input id="higgsfieldKey" type="password"/);
+  assert.match(LEGACY_HTML, /<input id="higgsfieldKey" type="password"/);
   assert.match(POPUP_JS, /\bPERSISTED\b/);
   assert.match(POPUP_JS, /chrome\.storage\.local/);
   assert.equal(/chrome\.storage\.(sync|session)/.test(POPUP_JS), false);
 });
 
 test("the popup never builds markup from text: no innerHTML, outerHTML, insertAdjacentHTML or document.write", () => {
-  for (const source of [POPUP_JS, APP_HTML]) {
+  for (const source of [POPUP_JS, LEGACY_HTML]) {
     assert.equal(/innerHTML|outerHTML|insertAdjacentHTML|document\.write/.test(source), false);
   }
 });
@@ -595,7 +863,7 @@ test("the persisted fields are the settings and the draft — nothing of the tra
   for (const key of PERSISTED) {
     assert.equal(/translat|lang/i.test(key), false, key);
     // Each one is the id of exactly one element of the popup.
-    assert.equal(APP_HTML.split(`id="${key}"`).length - 1, 1, key);
+    assert.equal(LEGACY_HTML.split(`id="${key}"`).length - 1, 1, key);
   }
   // What a removed feature kept in storage is retired: never persisted again, no element left, deleted on opening.
   // Brief 010: the translation card. Brief 018: the provider choice, 分鏡方式, the text LLM's key and 18+ switch and the key pika and fal shared.
@@ -612,28 +880,28 @@ test("the persisted fields are the settings and the draft — nothing of the tra
   ]);
   for (const key of RETIRED_KEYS) {
     assert.equal(PERSISTED.includes(key), false, key);
-    assert.equal(APP_HTML.includes(`id="${key}"`), false, key);
+    assert.equal(LEGACY_HTML.includes(`id="${key}"`), false, key);
   }
   assert.match(POPUP_JS, /chrome\.storage\.local\.remove\(RETIRED_KEYS\)/);
 });
 
 test("the popup has exactly two cards, 抓出文本 and 製作影片, and nothing of the translation", () => {
-  const titles = [...APP_HTML.matchAll(/<section class="card">\s*<h2><span class="step">(\d)<\/span>([^<]*)/g)];
+  const titles = [...LEGACY_HTML.matchAll(/<section class="card">\s*<h2><span class="step">(\d)<\/span>([^<]*)/g)];
   assert.deepEqual(titles.map(([, step, title]) => [step, title]), [["1", "抓出文本"], ["2", "製作影片"]]);
-  assert.equal(APP_HTML.split("<section").length - 1, 2);
-  for (const source of [APP_HTML, POPUP_JS]) {
+  assert.equal(LEGACY_HTML.split("<section").length - 1, 2);
+  for (const source of [LEGACY_HTML, POPUP_JS]) {
     assert.equal(/翻譯|譯文|translat|targetLang/i.test(source), false);
   }
   for (const id of ["targetLang", "translate", "translation", "translationBox", "translateStatus", "translateParts", "copyTranslation", "retryFailed", "copyStatus", "defaultTargetLang"]) {
-    assert.equal(APP_HTML.includes(`id="${id}"`), false, id);
+    assert.equal(LEGACY_HTML.includes(`id="${id}"`), false, id);
   }
   // The settings view keeps the server URL, the Higgsfield credential and the advanced fold;
   // the two keys of the other providers and the LLM's 18+ switch are gone (brief 018).
   for (const id of ["serverUrl", "higgsfieldKey", "settingsAdvanced"]) {
-    assert.equal(APP_HTML.split(`id="${id}"`).length - 1, 1, id);
+    assert.equal(LEGACY_HTML.split(`id="${id}"`).length - 1, 1, id);
   }
   for (const id of ["apiKey", "llmApiKey", "llmMature"]) {
-    assert.equal(APP_HTML.includes(`id="${id}"`), false, id);
+    assert.equal(LEGACY_HTML.includes(`id="${id}"`), false, id);
   }
 });
 
@@ -841,45 +1109,45 @@ test("the popup has no provider choice and nothing of pika, fal or local generat
     "localNote", "localModels", "hfLink", "hfDownload", "hfCancel", "modelStatus", "hfProgress", "useLocal", "localStackStatus", "planNote",
   ];
   for (const id of gone) {
-    assert.equal(APP_HTML.includes(`id="${id}"`), false, id);
+    assert.equal(LEGACY_HTML.includes(`id="${id}"`), false, id);
     assert.equal(POPUP_JS.includes(`$("${id}")`), false, id);
   }
-  assert.equal(/#provider\b/.test(APP_HTML + POPUP_JS), false);
+  assert.equal(/#provider\b/.test(LEGACY_HTML + POPUP_JS), false);
   // Two selects: the resolution, and — brief 020 — the model of a generation by login. Neither is a choice
   // of provider, and the page itself offers one model: `auto`. The rest of that list is the account's own.
   // (Brief 026 adds a third, between them: `splitEngine` — which engine writes the storyboard. Not a provider of video either.)
-  assert.deepEqual([...APP_HTML.matchAll(/<select id="([^"]+)"/g)].map(([, id]) => id), ["higgsfieldModel", "splitEngine", "resolution"]);
-  const modelSelect = APP_HTML.slice(APP_HTML.indexOf('<select id="higgsfieldModel">')).split("</select>")[0];
+  assert.deepEqual([...LEGACY_HTML.matchAll(/<select id="([^"]+)"/g)].map(([, id]) => id), ["higgsfieldModel", "splitEngine", "resolution"]);
+  const modelSelect = LEGACY_HTML.slice(LEGACY_HTML.indexOf('<select id="higgsfieldModel">')).split("</select>")[0];
   assert.deepEqual([...modelSelect.matchAll(/<option value="([^"]*)"/g)].map(([, value]) => value), ["auto"]);
   // Not a word of the other providers or of local generation, in the markup or in the wiring. (Brief 024: the
   // settings have one block that says 本機 — 「分鏡：本機 LLM」, the text LLM of the storyboard — and it is held to its
   // own test. Everything outside that block, and all of popup.js, is held to what it was.)
   // (Brief 026: and in the block above it, 「分鏡引擎」, whose second option is that LLM.)
-  assert.equal(APP_HTML.split("本機").length - 1, LLM_BLOCK.split("本機").length - 1 + (ENGINE_BLOCK.split("本機").length - 1), "本機 is said in those two blocks and nowhere else");
-  for (const source of [APP_HTML_BUT_LLM, POPUP_JS]) {
+  assert.equal(LEGACY_HTML.split("本機").length - 1, LLM_BLOCK.split("本機").length - 1 + (ENGINE_BLOCK.split("本機").length - 1), "本機 is said in those two blocks and nowhere else");
+  for (const source of [LEGACY_HTML_BUT_LLM, POPUP_JS]) {
     assert.equal(/pika|\bfal\b|fal-ai|comfy|hugging|wan2\.2|TI2V|DGX|Spark|本機|全本機/i.test(source), false);
   }
-  for (const source of [APP_HTML, POPUP_JS]) {
+  for (const source of [LEGACY_HTML, POPUP_JS]) {
     assert.equal(/isLocal|LOCAL_|estimateTime|describeTime|waitBudgetMs|estimateCost|keyFieldFor|\bMODELS\b|DEFAULT_PROVIDER/.test(source), false);
   }
 
   // The confirm step: the header next to 開始生成, the login's credits under it (brief 020: what Higgsfield
   // quotes, in its credits), and nothing else — no note for a local estimate.
-  const confirm = APP_HTML.match(/<div id="confirm" hidden>([\s\S]*?)<\/div>\s*<details id="planDetails"/);
+  const confirm = LEGACY_HTML.match(/<div id="confirm" hidden>([\s\S]*?)<\/div>\s*<details id="planDetails"/);
   assert.ok(confirm);
   // (Brief 021 puts 全部重生 and its one note next to 開始生成: still an exact list, two ids longer.)
   assert.deepEqual([...confirm[1].matchAll(/ id="([^"]+)"/g)].map(([, id]) => id), ["planHeader", "creditsNote", "startBatch", "regenerateAll", "regenerateAllNote"]);
   // What it says is whose bill it is — the one string, from api.js. No price is computed, so none can be zero.
   assert.match(POPUP_JS, /\$\("planHeader"\)\.textContent = chapter\.planned \? `\$\{chapter\.scenes\.length\} 段・\$\{HIGGSFIELD_COST_NOTE\}` : "";/);
   assert.equal(POPUP_JS.split('$("planHeader").textContent').length - 1, 1, "the header is written in one place");
-  for (const source of [APP_HTML, POPUP_JS]) {
+  for (const source of [LEGACY_HTML, POPUP_JS]) {
     assert.equal(/\$0|預估時間|估計|預估 ≈|toFixed/.test(source), false);
   }
   // Generation still starts from that button and nowhere else.
   assert.equal(POPUP_JS.split("batchOp(startBatch)").length - 1, 1);
 
-  assert.equal(APP_HTML.split("<section").length - 1, 2);
-  assert.equal(APP_HTML.split('class="card"').length - 1, 2);
+  assert.equal(LEGACY_HTML.split("<section").length - 1, 2);
+  assert.equal(LEGACY_HTML.split('class="card"').length - 1, 2);
 });
 
 test("the manifest grants only this machine up front; any other host is optional, asked for one host at a time", () => {
@@ -965,29 +1233,29 @@ test("the text-LLM presets are kept in api.js — Ollama on this machine, OpenRo
   // Brief 018 took every LLM field out of the popup. Brief 024 put two back, in one block of the settings: the
   // base URL and the model of the LLM on this machine. Still no key field, no preset switch, no 18+ switch —
   for (const id of ["llmApiKey", "llmApiKeySaved", "llmApiKeyClear", "llmKeyField", "llmLocalNote", "llmUseLocal", "llmUseCloud", "llmMature", "llmFields"]) {
-    assert.equal(APP_HTML.includes(`id="${id}"`), false, id);
+    assert.equal(LEGACY_HTML.includes(`id="${id}"`), false, id);
   }
   for (const id of ["llmBaseUrl", "llmModel"]) {
-    assert.equal(APP_HTML.split(`id="${id}"`).length - 1, 1, id);
+    assert.equal(LEGACY_HTML.split(`id="${id}"`).length - 1, 1, id);
     assert.equal(LLM_BLOCK.split(`id="${id}"`).length - 1, 1, `${id} is in the block`);
   }
   // — and outside that block neither default is written anywhere: not in the rest of the page, not in popup.js.
-  for (const source of [APP_HTML_BUT_LLM, POPUP_JS]) {
+  for (const source of [LEGACY_HTML_BUT_LLM, POPUP_JS]) {
     assert.equal(/11434|ollama|openrouter|deepseek|qwen|gguf|Base URL/i.test(source), false);
   }
   // The cloud presets are named nowhere in the page, the block included.
-  assert.equal(/openrouter|deepseek|gguf/i.test(APP_HTML), false);
+  assert.equal(/openrouter|deepseek|gguf/i.test(LEGACY_HTML), false);
   // popup.js reads the two fields in one place — where the plan is asked for — and never through the rules
   // that can put a key into the request (`buildLlm`) or point it at a cloud service (`llmDefaults`).
-  assert.equal(/llmDefaults|buildLlm|LLM_BASE_URL|LLM_MODEL/.test(APP_HTML + POPUP_JS), false);
+  assert.equal(/llmDefaults|buildLlm|LLM_BASE_URL|LLM_MODEL/.test(LEGACY_HTML + POPUP_JS), false);
   assert.deepEqual([...POPUP_JS.matchAll(/\$\("llm[^"]*"\)(\.\w+)?/g)].map(([read]) => read), ['$("llmBaseUrl").value', '$("llmModel").value']);
-  assert.equal(/\$\("llm/.test(APP_HTML), false);
+  assert.equal(/\$\("llm/.test(LEGACY_HTML), false);
   // The 進階 fold holds what is left to tune: the resolution — and, since brief 023, the clip length as a read-only display with its note.
-  const fold = APP_HTML.match(/<details id="settingsAdvanced">([\s\S]*?)<\/details>/);
+  const fold = LEGACY_HTML.match(/<details id="settingsAdvanced">([\s\S]*?)<\/details>/);
   assert.ok(fold);
   assert.deepEqual([...fold[1].matchAll(/ id="([^"]+)"/g)].map(([, id]) => id), ["duration", "durationNote", "resolution"]);
   // No uncensored model is named anywhere in the extension: the model id is the user's to fill in.
-  for (const source of [APP_HTML, POPUP_JS, readFileSync(new URL("../api.js", import.meta.url), "utf8")]) {
+  for (const source of [LEGACY_HTML, POPUP_JS, readFileSync(new URL("../api.js", import.meta.url), "utf8")]) {
     assert.equal(/uncensored|abliterat|nsfw/i.test(source), false);
   }
   assert.equal(/uncensored|abliterat/i.test(LOCAL_LLM_MODEL), false);
@@ -1160,20 +1428,20 @@ test("describeModels: installed means usable; otherwise what is missing — and 
   const total = MODEL_FAMILIES[0].files.reduce((sum, file) => sum + file.bytes, 0);
   assert.equal(formatBytes(total), "18.1 GB");
   // Brief 018: the popup no longer offers the download, so it no longer quotes the size.
-  assert.equal(/18 GB|三個檔案/.test(APP_HTML), false);
+  assert.equal(/18 GB|三個檔案/.test(LEGACY_HTML), false);
 });
 
 test("the settings: one secret field — the Higgsfield credential — no model loader, no LLM key (the two LLM fields of brief 024 are an address and a model id); still two cards, nothing new asked of Chrome", () => {
   // Exactly one password field in the whole popup, and exactly one input that is a key.
-  assert.equal(APP_HTML.split('type="password"').length - 1, 1);
-  assert.match(APP_HTML, /<input id="higgsfieldKey" type="password"/);
+  assert.equal(LEGACY_HTML.split('type="password"').length - 1, 1);
+  assert.match(LEGACY_HTML, /<input id="higgsfieldKey" type="password"/);
   // (Brief 020 adds two inputs, neither of them a key: the character image's file field and its switch.
   // Brief 024 adds two more, neither of them a key either: the local LLM's base URL and its model id, in plain sight.)
-  assert.deepEqual([...APP_HTML.matchAll(/<input id="([^"]+)"/g)].map(([, id]) => id), ["quickSingle", "serverUrl", "characterFile", "useCharacter", "higgsfieldKey", "llmBaseUrl", "llmModel", "duration"]);
-  assert.match(APP_HTML, /<input id="llmBaseUrl" type="url" autocomplete="off" spellcheck="false" value="http:\/\/127\.0\.0\.1:11434\/v1">/);
-  assert.match(APP_HTML, /<input id="llmModel" type="text" autocomplete="off" spellcheck="false" value="[^"]+">/);
-  assert.match(APP_HTML, /<input id="characterFile" type="file" accept="image\/\*">/);
-  assert.match(APP_HTML, /<input id="useCharacter" type="checkbox">/);
+  assert.deepEqual([...LEGACY_HTML.matchAll(/<input id="([^"]+)"/g)].map(([, id]) => id), ["quickSingle", "serverUrl", "characterFile", "useCharacter", "higgsfieldKey", "llmBaseUrl", "llmModel", "duration"]);
+  assert.match(LEGACY_HTML, /<input id="llmBaseUrl" type="url" autocomplete="off" spellcheck="false" value="http:\/\/127\.0\.0\.1:11434\/v1">/);
+  assert.match(LEGACY_HTML, /<input id="llmModel" type="text" autocomplete="off" spellcheck="false" value="[^"]+">/);
+  assert.match(LEGACY_HTML, /<input id="characterFile" type="file" accept="image\/\*">/);
+  assert.match(LEGACY_HTML, /<input id="useCharacter" type="checkbox">/);
   // It is the only key there is. Since brief 019 it is read for a generation in exactly one place —
   // where the server's login and the credential are weighed — and both places a request is built ask there first.
   assert.match(POPUP_JS, /const KEY_ID = "higgsfieldKey";/);
@@ -1187,14 +1455,14 @@ test("the settings: one secret field — the Higgsfield credential — no model 
   assert.equal(POPUP_JS.split("buildBodyFor(").length - 1, 2);
   assert.equal(/buildGenerateBody|buildLoginGenerateBody/.test(POPUP_JS), false, "the popup does not pick the builder itself");
   // The demand of before — a credential, logged in or not — is gone, with its words.
-  assert.equal(/requireKey|NEED_HIGGSFIELD_KEY|還沒有 Higgsfield 憑證/.test(POPUP_JS + APP_HTML + API_JS_SOURCE), false);
+  assert.equal(/requireKey|NEED_HIGGSFIELD_KEY|還沒有 Higgsfield 憑證/.test(POPUP_JS + LEGACY_HTML + API_JS_SOURCE), false);
 
   // No model loader: nothing to paste a link into, nothing to download, no route for it.
   assert.equal(/listModels|downloadModel|cancelModelDownload|describeModels|describeDownload|\/models/.test(POPUP_JS), false);
-  assert.equal(/huggingface/i.test(POPUP_JS + APP_HTML), false);
+  assert.equal(/huggingface/i.test(POPUP_JS + LEGACY_HTML), false);
 
-  assert.equal(APP_HTML.split("<section").length - 1, 2);
-  assert.equal(APP_HTML.split('class="card"').length - 1, 2);
+  assert.equal(LEGACY_HTML.split("<section").length - 1, 2);
+  assert.equal(LEGACY_HTML.split('class="card"').length - 1, 2);
   // Nothing new is asked of Chrome: the popup talks to the server, and only the server to anyone else.
   assert.deepEqual(MANIFEST.host_permissions, ["http://127.0.0.1/*", "http://localhost/*"]);
   assert.equal(JSON.stringify(MANIFEST).includes("huggingface"), false);
@@ -1207,7 +1475,7 @@ test("the settings: one secret field — the Higgsfield credential — no model 
  * are the ones `popup.html` declares (id, tag, type, initial value, `hidden`, the options of a
  * select). Evidence about the wiring, not about Chrome.
  */
-async function openPopup(name, stored, respond, extraGlobals = {}, { html = APP_HTML, hash = "", activeTab = { id: 7 }, scripting, permissions, browser = browserOf() } = {}) {
+async function openPopup(name, stored, respond, extraGlobals = {}, { html = LEGACY_HTML, hash = "", activeTab = { id: 7 }, scripting, permissions, browser = browserOf() } = {}) {
   const elements = new Map();
   const makeElement = (tagName, attrs = {}) => {
     const listeners = new Map();
@@ -1308,6 +1576,8 @@ async function openPopup(name, stored, respond, extraGlobals = {}, { html = APP_
     fetch: async (url, init = {}) => {
       // A JSON body is read as JSON; an upload's body (a file) is kept as it was handed over.
       const request = { method: init.method ?? "GET", path: new URL(url).pathname, body: typeof init.body === "string" ? JSON.parse(init.body) : init.body };
+      // Brief 027: a route that is asked with a query (`/studio/status?project=`). Not enumerable: what the tests of before compare a request to is as it was.
+      Object.defineProperty(request, "search", { value: new URL(url).search });
       requests.push(request);
       const [status, body] = respond(request);
       answers.push([status, body]);
@@ -1459,8 +1729,8 @@ function fakeWebLlm({ reply, progress = [{ progress: 0.25, timeElapsed: 1, text:
  * it, so what those tests say about storage stands as written; that the choice is stored, and
  * comes back, is tested with brief 026's own tests, which use `openPopup` — the page as it ships.
  */
-const LOCAL_ENGINE_HTML = APP_HTML.replace('<option value="webgpu" selected>', '<option value="webgpu">').replace('<option value="local">', '<option value="local" selected>');
-assert.notEqual(LOCAL_ENGINE_HTML, APP_HTML);
+const LOCAL_ENGINE_HTML = LEGACY_HTML.replace('<option value="webgpu" selected>', '<option value="webgpu">').replace('<option value="local">', '<option value="local" selected>');
+assert.notEqual(LOCAL_ENGINE_HTML, LEGACY_HTML);
 function openLocalPopup(name, stored, respond, extraGlobals = {}, options = {}) {
   return openPopup(name, stored, respond, extraGlobals, { html: LOCAL_ENGINE_HTML, ...options });
 }
@@ -1925,16 +2195,16 @@ test("pollUntilDone: a provider that reports no cost is not waited on for one (m
 
 test("the settings are Higgsfield's: one credential field, the limits and whose bill it is — and the browser never calls Higgsfield", () => {
   // No provider select to pick it from: it is the only one.
-  assert.equal(APP_HTML.includes('<select id="provider"'), false);
-  assert.equal(/<option value="(fal|pika|comfy|higgsfield)"/.test(APP_HTML), false);
+  assert.equal(LEGACY_HTML.includes('<select id="provider"'), false);
+  assert.equal(/<option value="(fal|pika|comfy|higgsfield)"/.test(LEGACY_HTML), false);
 
   // The credential is one password field in one block of the settings view, on screen from the start (not `hidden`).
-  const block = APP_HTML.match(/<div id="higgsfieldKeyField">([\s\S]*?)\n  <\/div>/);
+  const block = LEGACY_HTML.match(/<div id="higgsfieldKeyField">([\s\S]*?)\n  <\/div>/);
   assert.ok(block, "the credential field is one block, and is not hidden");
-  assert.ok(APP_HTML.indexOf('<div id="settingsView" hidden>') < APP_HTML.indexOf('<div id="higgsfieldKeyField">'));
+  assert.ok(LEGACY_HTML.indexOf('<div id="settingsView" hidden>') < LEGACY_HTML.indexOf('<div id="higgsfieldKeyField">'));
   for (const id of ["higgsfieldKey", "higgsfieldKeySaved", "higgsfieldKeyClear", "higgsfieldNote"]) {
     assert.ok(block[1].includes(`id="${id}"`), id);
-    assert.equal(APP_HTML.split(`id="${id}"`).length - 1, 1, id);
+    assert.equal(LEGACY_HTML.split(`id="${id}"`).length - 1, 1, id);
   }
   assert.equal(block[1].split("<input").length - 1, 1, "a single field: keyId:secret in one string");
   assert.match(block[1], /<label for="higgsfieldKey">[^<]*keyId:secret[^<]*<\/label>/);
@@ -1949,23 +2219,23 @@ test("the settings are Higgsfield's: one credential field, the limits and whose 
     assert.ok(note.includes(part), part);
   }
   // Resolution stays a choice of the three; the clip length is not typed (brief 023): a read-only display, whose note names the adapter's limits.
-  const resolutions = [...APP_HTML.slice(APP_HTML.indexOf('<select id="resolution">')).split("</select>")[0].matchAll(/<option value="([^"]*)"/g)];
+  const resolutions = [...LEGACY_HTML.slice(LEGACY_HTML.indexOf('<select id="resolution">')).split("</select>")[0].matchAll(/<option value="([^"]*)"/g)];
   assert.deepEqual(resolutions.map(([, value]) => value), [...HIGGSFIELD_LIMITS.resolutions]);
   assert.deepEqual(resolutions.map(([, value]) => value), ["480p", "720p", "1080p"]);
-  assert.ok(APP_HTML.includes('<input id="duration" type="text" value="自動" readonly>'));
+  assert.ok(LEGACY_HTML.includes('<input id="duration" type="text" value="自動" readonly>'));
   assert.ok(
-    APP_HTML.includes(
+    LEGACY_HTML.includes(
       `<div id="durationNote" class="note">依每段字數決定，${HIGGSFIELD_LIMITS.minDurationSec}–${HIGGSFIELD_LIMITS.maxDurationSec} 秒</div>`,
     ),
   );
-  assert.ok(APP_HTML.includes('<div id="durationNote" class="note">依每段字數決定，2–30 秒</div>'));
-  assert.equal(APP_HTML.includes('type="number"'), false, "no number is typed anywhere in the page");
+  assert.ok(LEGACY_HTML.includes('<div id="durationNote" class="note">依每段字數決定，2–30 秒</div>'));
+  assert.equal(LEGACY_HTML.includes('type="number"'), false, "no number is typed anywhere in the page");
 
   // The wiring: the login or the credential is asked for in both paths, and the note stands where a price would.
   assert.equal(POPUP_JS.split("const auth = await credentialNow();").length - 1, 2, "asked for in both paths: single clip and batch");
   assert.match(POPUP_JS, /\$\("estimate"\)\.textContent = HIGGSFIELD_COST_NOTE;/);
   // The secret is only ever sent to the ViVid server: neither the popup nor the manifest knows Higgsfield's host.
-  for (const source of [POPUP_JS, API_JS_SOURCE, APP_HTML, JSON.stringify(MANIFEST)]) {
+  for (const source of [POPUP_JS, API_JS_SOURCE, LEGACY_HTML, JSON.stringify(MANIFEST)]) {
     assert.equal(/higgsfield\.ai/i.test(source), false);
   }
   assert.deepEqual(MANIFEST.host_permissions, ["http://127.0.0.1/*", "http://localhost/*"]);
@@ -2231,8 +2501,8 @@ test("分鏡方式 (the rule is kept in api.js; the popup has no such setting): 
   assert.ok(LAZY_PLAN_SCENES + 1 <= LAZY_MAX_SCENES);
   assert.equal(LAZY_CHARS_PER_SCENE, SERVER_LAZY_CHARS);
   // Brief 024: the page no longer says any of it — the mechanical cut is not offered, so its numbers are not the owner's to read.
-  assert.equal(APP_HTML.includes(`每段約 ${LAZY_CHARS_PER_SCENE} 字`), false);
-  assert.equal(APP_HTML.includes(`一次最多 ${LAZY_PLAN_SCENES} 段`), false);
+  assert.equal(LEGACY_HTML.includes(`每段約 ${LAZY_CHARS_PER_SCENE} 字`), false);
+  assert.equal(LEGACY_HTML.includes(`一次最多 ${LAZY_PLAN_SCENES} 段`), false);
 });
 
 test("buildLazySplitBody: the text and a scene count, nothing else — there is no place for an LLM key in it", () => {
@@ -2278,10 +2548,10 @@ test("splitLazy posts to /split-lazy and returns the plan, held to 20 scenes —
 
 test("the settings have no 分鏡方式 selector (brief 026: the engine is chosen in the block above this one, which has its own test): one block, 「分鏡：本機 LLM」, with the LLM's address and model and no key — its notes say who writes the scenes, that it must be on this machine, and what happens to 18+ text (brief 024)", () => {
   for (const id of ["splitMode", "llmFields", "llmMature", "lazyNote"]) {
-    assert.equal(APP_HTML.includes(`id="${id}"`), false, id);
+    assert.equal(LEGACY_HTML.includes(`id="${id}"`), false, id);
   }
   // The mechanical cut is not offered, by any of its names — and there is no other mode to name.
-  assert.equal(/智慧|懶人|機械|免 key|split-lazy/.test(APP_HTML), false, "there is no other mode to name");
+  assert.equal(/智慧|懶人|機械|免 key|split-lazy/.test(LEGACY_HTML), false, "there is no other mode to name");
 
   // The block: a title, two labelled fields on the defaults of api.js, two notes. Nothing in it is a secret, and nothing in it is a choice.
   assert.deepEqual([...LLM_BLOCK.matchAll(/ id="([^"]+)"/g)].map(([, id]) => id), ["llmBlock", "llmBaseUrl", "llmModel", "llmNote", "matureNote"]);
@@ -2301,9 +2571,9 @@ test("the settings have no 分鏡方式 selector (brief 026: the engine is chose
   // And what happens to 18+ text: the LLM softens it, Higgsfield's moderation may still refuse a clip, and that clip is not billed.
   assert.match(LLM_BLOCK, /<div id="matureNote" class="note">[^<]*18\+[^<]*含蓄[^<]*內容審核仍可能拒絕[^<]*不計費[^<]*<\/div>/);
   // It is in the settings view, in plain sight: not hidden, not inside the 進階 fold.
-  assert.ok(APP_HTML.indexOf('<div id="settingsView" hidden>') < APP_HTML.indexOf('<div id="llmBlock">'));
-  assert.equal(/<div id="llmBlock"[^>]*hidden/.test(APP_HTML), false);
-  const fold = APP_HTML.match(/<details id="settingsAdvanced">([\s\S]*?)<\/details>/);
+  assert.ok(LEGACY_HTML.indexOf('<div id="settingsView" hidden>') < LEGACY_HTML.indexOf('<div id="llmBlock">'));
+  assert.equal(/<div id="llmBlock"[^>]*hidden/.test(LEGACY_HTML), false);
+  const fold = LEGACY_HTML.match(/<details id="settingsAdvanced">([\s\S]*?)<\/details>/);
   assert.equal(/llm/i.test(fold[1]), false);
   assert.equal(/\$\("(llmBlock|llmNote|matureNote)"\)/.test(POPUP_JS), false, "nothing hides it, nothing rewrites it");
 
@@ -2632,12 +2902,12 @@ test("describeAccount: 已登入 with how long the current token lasts, or 尚�
 });
 
 test("the settings have a Higgsfield 帳號 block — 狀態, 用 Higgsfield 登入, 登出 — first, and the API credential right after it as the fallback", () => {
-  const block = APP_HTML.match(/<div id="higgsfieldAccount">([\s\S]*?)\n  <\/div>/);
+  const block = LEGACY_HTML.match(/<div id="higgsfieldAccount">([\s\S]*?)\n  <\/div>/);
   assert.ok(block, "the account is one block of the settings view");
-  assert.ok(APP_HTML.indexOf('<div id="settingsView" hidden>') < APP_HTML.indexOf('<div id="higgsfieldAccount">'));
+  assert.ok(LEGACY_HTML.indexOf('<div id="settingsView" hidden>') < LEGACY_HTML.indexOf('<div id="higgsfieldAccount">'));
   for (const id of ["accountStatus", "accountLogin", "accountLogout", "accountNote"]) {
     assert.ok(block[1].includes(`id="${id}"`), id);
-    assert.equal(APP_HTML.split(`id="${id}"`).length - 1, 1, id);
+    assert.equal(LEGACY_HTML.split(`id="${id}"`).length - 1, 1, id);
   }
   assert.match(block[1], /<div class="label">Higgsfield 帳號<\/div>/);
   assert.match(block[1], /<button id="accountLogin" type="button">用 Higgsfield 登入<\/button>/);
@@ -2652,20 +2922,20 @@ test("the settings have a Higgsfield 帳號 block — 狀態, 用 Higgsfield 登
   }
   assert.equal(/影片 API key/.test(note), false, "there is no other key to point at");
   // What brief 017 had to say here is no longer true, and no longer said — anywhere in the popup.
-  assert.equal(/還不會用來生成影片|生成仍然使用/.test(APP_HTML + POPUP_JS), false);
+  assert.equal(/還不會用來生成影片|生成仍然使用/.test(LEGACY_HTML + POPUP_JS), false);
 
   // The fallback: the API credential field, one password input, in a block of its own — after
   // the account (the login comes first), before the notes and the 進階 fold, and never hidden.
   assert.equal(block[1].includes('id="higgsfieldKey"'), false);
-  assert.match(APP_HTML, /<input id="higgsfieldKey" type="password" autocomplete="off"/);
+  assert.match(LEGACY_HTML, /<input id="higgsfieldKey" type="password" autocomplete="off"/);
   // (Brief 020: what the login can be told — its model, its character image — sits between the two, with the account it belongs to.
   // Brief 024: where the note about the mechanical cut stood, the block of the storyboard's LLM stands.)
-  const order = ['<div id="settingsView" hidden>', 'id="serverUrl"', '<div id="higgsfieldAccount">', '<div id="higgsfieldTools">', '<div id="higgsfieldKeyField">', '<div id="llmBlock">', '<details id="settingsAdvanced">'].map((mark) => APP_HTML.indexOf(mark));
+  const order = ['<div id="settingsView" hidden>', 'id="serverUrl"', '<div id="higgsfieldAccount">', '<div id="higgsfieldTools">', '<div id="higgsfieldKeyField">', '<div id="llmBlock">', '<details id="settingsAdvanced">'].map((mark) => LEGACY_HTML.indexOf(mark));
   assert.ok(order.every((at) => at !== -1), order.join(","));
   assert.deepEqual(order, [...order].sort((a, b) => a - b));
-  assert.equal(APP_HTML.split('type="password"').length - 1, 1);
-  assert.equal(APP_HTML.split("<section").length - 1, 2);
-  assert.equal(APP_HTML.split('class="card"').length - 1, 2);
+  assert.equal(LEGACY_HTML.split('type="password"').length - 1, 1);
+  assert.equal(LEGACY_HTML.split("<section").length - 1, 2);
+  assert.equal(LEGACY_HTML.split('class="card"').length - 1, 2);
   // Nothing of the login is a setting: no storage key for it, so nothing of it is ever written to chrome.storage.
   for (const key of PERSISTED) {
     assert.equal(/account|auth|token|login|state/i.test(key), false, key);
@@ -2678,12 +2948,14 @@ test("the settings have a Higgsfield 帳號 block — 狀態, 用 Higgsfield 登
   assert.match(POPUP_JS, /async function openTab\(url\) \{\n  await chrome\.tabs\.create\(\{ url \}\);\n\}/);
   assert.deepEqual(
     [...POPUP_JS.matchAll(/openTab\(([^)]*\)?)\)/g)].map(([, argument]) => argument),
-    ["url", "url", 'chrome.runtime.getURL("app.html")', 'chrome.runtime.getURL("app.html#settings")'],
-    "the definition, the login's URL, and the two pages of the launcher",
+    ["url", "url", "studio.studioUrl", 'chrome.runtime.getURL("app.html")', 'chrome.runtime.getURL("app.html#settings")'],
+    "the definition, the login's URL, since brief 027 the project's address in Studio, and the two pages of the launcher",
   );
+  // That third one is only handed over when it is a plain https address.
+  assert.match(POPUP_JS, /if \(isStudioUrl\(studio\.studioUrl\)\) \{\n    await openTab\(studio\.studioUrl\);\n  \}/);
   assert.match(POPUP_JS, /\$\("accountLogin"\)\.addEventListener\("click", loginAccount\);/);
   assert.match(POPUP_JS, /\$\("accountLogout"\)\.addEventListener\("click", logoutAccount\);/);
-  for (const source of [POPUP_JS, API_JS_SOURCE, APP_HTML, JSON.stringify(MANIFEST)]) {
+  for (const source of [POPUP_JS, API_JS_SOURCE, LEGACY_HTML, JSON.stringify(MANIFEST)]) {
     assert.equal(/higgsfield\.ai|_clerk|oauth-authorization-server|github\.io/i.test(source), false);
     assert.equal(/access_token|refresh_token|code_verifier|client_secret/i.test(source), false);
   }
@@ -2692,7 +2964,7 @@ test("the settings have a Higgsfield 帳號 block — 狀態, 用 Higgsfield 登
   assert.deepEqual(MANIFEST.host_permissions, ["http://127.0.0.1/*", "http://localhost/*"]);
   // Brief 018: Higgsfield is not one option among several — no other is offered.
   assert.equal(DEFAULT_PROVIDER, "higgsfield");
-  assert.equal(/<option value="(pika|fal|comfy)"/.test(APP_HTML), false);
+  assert.equal(/<option value="(pika|fal|comfy)"/.test(LEGACY_HTML), false);
 });
 
 /** Timers the test fires by hand: the popup's 2 s look-again never has to be waited for. */
@@ -3458,15 +3730,19 @@ test("brief 022, the manifest: the icon opens the side panel — app.html — an
   // The launcher stays a file of the extension, where it was — unreferenced, not deleted.
   assert.match(LAUNCHER_HTML, /<button id="openApp" type="button" class="primary">開啟完整介面<\/button>/);
   // Both documents are run by the one popup.js — no second copy of the logic, and no inline script (MV3 forbids one).
-  for (const [name, html] of [["app.html", APP_HTML], ["popup.html", LAUNCHER_HTML]]) {
+  for (const [name, html] of [["app.html", PANEL_HTML], ["app.html of v19.4", LEGACY_HTML], ["popup.html", LAUNCHER_HTML]]) {
     assert.deepEqual([...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/g)].map(([, attrs, body]) => [attrs.trim(), body]), [['type="module" src="popup.js"', ""]], name);
     assert.equal(/\son\w+=/.test(html), false, `${name}: no inline handler`);
   }
-  // The document says which it is: popup.html is the launcher, app.html says nothing.
+  // The document says which it is: popup.html is the launcher; the app.html of before brief 027 says nothing;
+  // the app.html that ships says it is the Studio panel — and that is what decides which wiring runs.
   assert.match(LAUNCHER_HTML, /<body data-page="launcher">/);
-  assert.equal(/data-page/.test(APP_HTML), false);
+  assert.equal(/data-page/.test(LEGACY_HTML), false);
+  assert.match(PANEL_HTML, /<body data-page="studio">/);
+  assert.equal(PANEL_HTML.split("data-page").length - 1, 1);
   assert.match(POPUP_JS, /const LAUNCHER = document\.body\?\.dataset\?\.page === "launcher";/);
-  assert.match(POPUP_JS, /await \(LAUNCHER \? startLauncher\(\) : startApp\(\)\);/);
+  assert.match(POPUP_JS, /const STUDIO = document\.body\?\.dataset\?\.page === "studio";/);
+  assert.match(POPUP_JS, /await \(LAUNCHER \? startLauncher\(\) : STUDIO \? startStudio\(\) : startApp\(\)\);/);
 });
 
 test("brief 020, popup.html is a launcher: the connection, the login, 開啟完整介面 and ⚙ — no card, no field, nothing of another provider", () => {
@@ -3485,7 +3761,7 @@ test("brief 020, popup.html is a launcher: the connection, the login, 開啟完�
   assert.equal(/higgsfield\.ai|access_token|refresh_token/i.test(LAUNCHER_HTML), false);
   // And the full page keeps everything the popup had: every id of before brief 020 that the wiring asks for.
   for (const id of ["mainView", "settingsView", "openSettings", "closeSettings", "mainText", "grab", "grabFull", "makeVideo", "startBatch", "confirm", "plan", "accountLogin", "accountLogout", "higgsfieldKey", "duration", "resolution"]) {
-    assert.equal(APP_HTML.split(` id="${id}"`).length - 1, 1, id);
+    assert.equal(LEGACY_HTML.split(` id="${id}"`).length - 1, 1, id);
   }
 });
 
@@ -4034,7 +4310,7 @@ test("brief 020, the wiring: what the login is told goes through accountFields i
   assert.match(POPUP_JS, /\.\.\.\(built\[0\]\.account \? \{ account: built\[0\]\.account \} : \{\}\),/);
   // The page never names a route of the account's tools itself, and never builds `account` by hand.
   assert.equal(/\/mcp\/|\/quote|\/credits|\/character/.test(POPUP_JS), false);
-  assert.equal(/providerOptions|medias|media_id/.test(POPUP_JS + API_JS_SOURCE + APP_HTML), false, "a media id never comes to the browser");
+  assert.equal(/providerOptions|medias|media_id/.test(POPUP_JS + API_JS_SOURCE + LEGACY_HTML), false, "a media id never comes to the browser");
   // The credits line is written by refreshCredits alone, from what describeCredits says: no figure is computed in the page.
   assert.equal(POPUP_JS.split('$("creditsNote")').length - 1, 1);
   assert.equal(/costUsd \*|credits \*|\* credits/.test(POPUP_JS), false);
@@ -4100,7 +4376,7 @@ function sceneRow(popup, n) {
 
 /** Everything the page says: the text of every declared element, and of every scene row with what its textarea holds. */
 function pageText(popup) {
-  const said = [...APP_HTML.matchAll(/ id="([^"]+)"/g)].map(([, id]) => popup.$(id).textContent);
+  const said = [...LEGACY_HTML.matchAll(/ id="([^"]+)"/g)].map(([, id]) => popup.$(id).textContent);
   const walk = (node) => {
     said.push(String(node.textContent ?? ""), String(node.value ?? ""), String(node.href ?? ""), String(node.src ?? ""));
     (node.children ?? []).forEach(walk);
@@ -4120,7 +4396,7 @@ function keptConsole() {
 
 test("brief 021, the markup and the wiring: 全部重生 sits next to 開始生成 with its note about ip_detected, starts one batch operation, and watches once — after the loop", () => {
   // Hidden until there is something to retry; the note is written in the markup, in full.
-  const placed = APP_HTML.match(/<button id="startBatch" type="button" class="primary">開始生成<\/button>\s*<button id="regenerateAll" type="button" hidden>全部重生<\/button>\s*<div id="regenerateAllNote" class="note" hidden>([^<]+)<\/div>/);
+  const placed = LEGACY_HTML.match(/<button id="startBatch" type="button" class="primary">開始生成<\/button>\s*<button id="regenerateAll" type="button" hidden>全部重生<\/button>\s*<div id="regenerateAllNote" class="note" hidden>([^<]+)<\/div>/);
   assert.ok(placed, "the button and its note follow 開始生成, inside the confirm step of card 2");
   const note = placed[1];
   assert.match(note, /ip_detected/);
@@ -4416,7 +4692,7 @@ const APP_IDS = [
 ];
 
 test("brief 022, app.html is the side panel's document: the ids and storage keys of the full page, unchanged but for the one note brief 023 added and the storyboard of brief 024 (its bible, its LLM block, and the lazy note gone), and CSS that fits a panel about 400 px wide", () => {
-  assert.deepEqual([...APP_HTML.matchAll(/ id="([^"]+)"/g)].map(([, id]) => id), APP_IDS, "no id renamed or moved; none removed but lazyNote; none added but durationNote, the seven of brief 024, the four of brief 025 and the three of brief 026");
+  assert.deepEqual([...LEGACY_HTML.matchAll(/ id="([^"]+)"/g)].map(([, id]) => id), APP_IDS, "no id renamed or moved; none removed but lazyNote; none added but durationNote, the seven of brief 024, the four of brief 025 and the three of brief 026");
   assert.equal(APP_IDS.length, 73, "59 of brief 020, + durationNote, + 7 of brief 024, − lazyNote, + 4 of brief 025, + 3 of brief 026");
   assert.equal(new Set(APP_IDS).size, APP_IDS.length);
   // What is kept in chrome.storage.local goes by the same names: the fields, the plan, the last clip, the noted tab.
@@ -4427,12 +4703,12 @@ test("brief 022, app.html is the side panel's document: the ids and storage keys
   assert.match(POPUP_JS, /\nconst SOURCE_TAB_KEY = "sourceTab";\n/);
   // No field was added for the scene size (never typed) and none for the clip length (brief 023: measured from the text — its
   // element is a read-only display). Brief 024 added two: the base URL and the model of the storyboard's LLM.
-  assert.equal(APP_HTML.split("<input").length - 1, 8);
-  assert.equal(APP_HTML.split("<textarea").length - 1, 2);
-  assert.equal(APP_HTML.split("<select").length - 1, 3, "brief 026 added one: the storyboard's engine");
-  assert.match(APP_HTML, /<input id="duration" type="text" value="自動" readonly>/);
+  assert.equal(LEGACY_HTML.split("<input").length - 1, 8);
+  assert.equal(LEGACY_HTML.split("<textarea").length - 1, 2);
+  assert.equal(LEGACY_HTML.split("<select").length - 1, 3, "brief 026 added one: the storyboard's engine");
+  assert.match(LEGACY_HTML, /<input id="duration" type="text" value="自動" readonly>/);
 
-  const [, style] = APP_HTML.match(/<style>([\s\S]*?)<\/style>/);
+  const [, style] = LEGACY_HTML.match(/<style>([\s\S]*?)<\/style>/);
   // One rule for the narrow panel — it applies at 400 px and well under it.
   const narrow = [...style.matchAll(/@media \(max-width: (\d+)px\) \{\n([\s\S]*?)\n  \}\n/g)];
   assert.equal(narrow.length, 1);
@@ -4458,8 +4734,8 @@ test("brief 022, app.html is the side panel's document: the ids and storage keys
   assert.match(POPUP_JS, /if \(globalThis\.location\?\.hash === "#settings"\) \{\n    showSettings\(\);\n  \}/);
   assert.equal(/tabGroups|chrome\.tabs\.group/.test(POPUP_JS + BACKGROUND_JS + JSON.stringify(MANIFEST)), false);
   // What the card says about where the text comes from is the panel's truth, not the launcher's.
-  assert.ok(APP_HTML.includes("抓的是這個面板旁邊、目前顯示的那個分頁"));
-  assert.equal(APP_HTML.includes("按下工具列 ViVid 圖示時所在的那個分頁"), false);
+  assert.ok(LEGACY_HTML.includes("抓的是這個面板旁邊、目前顯示的那個分頁"));
+  assert.equal(LEGACY_HTML.includes("按下工具列 ViVid 圖示時所在的那個分頁"), false);
 });
 
 /** Run background.js as a service worker would be started, against `chromeStub`. The stub stays `chrome` until the test ends. */
@@ -4809,7 +5085,7 @@ test("brief 022 → 024, popup: a storyboard is not sized by the chosen model's 
   $("higgsfieldModel").value = "kling-3.0";
   await $("higgsfieldModel").fire("change");
   assert.equal($("higgsfieldModelNote").textContent, "已載入 4 個影片模型。這個模型的 prompt 上限是 2000 字。");
-  assert.equal(/排滿|鏡頭描述/.test(POPUP_JS + APP_HTML), false, "the words of the mechanical cut are gone from the panel");
+  assert.equal(/排滿|鏡頭描述/.test(POPUP_JS + LEGACY_HTML), false, "the words of the mechanical cut are gone from the panel");
   await $("closeSettings").fire("click");
   await popup.settle();
 
@@ -4881,7 +5157,7 @@ test("brief 023, the note under 每段秒數（自動）: the rule while there i
   assert.equal(DURATION_NOTE, "依每段字數決定，2–30 秒");
   assert.equal(DURATION_NOTE, `依每段字數決定，${HIGGSFIELD_LIMITS.minDurationSec}–${HIGGSFIELD_LIMITS.maxDurationSec} 秒`);
   // The same words as the markup starts with.
-  assert.ok(APP_HTML.includes(`<div id="durationNote" class="note">${DURATION_NOTE}</div>`));
+  assert.ok(LEGACY_HTML.includes(`<div id="durationNote" class="note">${DURATION_NOTE}</div>`));
   for (const none of [[], undefined, null, "scenes", [{ prompt: "no length" }], [{ duration: "5" }, { duration: Number.NaN }, null]]) {
     assert.equal(describeDurations(none), DURATION_NOTE, JSON.stringify(none));
   }
@@ -4909,7 +5185,7 @@ test("brief 023, buildQuoteBody: a scene is quoted at its own length; the one le
 });
 
 test("brief 023, the markup and the wiring: 每段秒數（自動） is a read-only display — popup.js never reads it, restores it or saves it; 解析度 is as it was", () => {
-  const fold = APP_HTML.match(/<details id="settingsAdvanced">([\s\S]*?)<\/details>/)[1];
+  const fold = LEGACY_HTML.match(/<details id="settingsAdvanced">([\s\S]*?)<\/details>/)[1];
   // The label says it is automatic; the field cannot be typed in; the note under it says the rule.
   assert.match(fold, /<label for="duration">每段秒數（自動）<\/label>\s*<input id="duration" type="text" value="自動" readonly>\s*<div id="durationNote" class="note">依每段字數決定，2–30 秒<\/div>/);
   assert.equal(/每段秒數(?!（自動）)/.test(fold), false, "the label is never without （自動）");
@@ -4917,10 +5193,10 @@ test("brief 023, the markup and the wiring: 每段秒數（自動） is a read-o
   assert.equal(fold.split("<input").length - 1, 1);
   assert.equal(fold.split("<select").length - 1, 1);
   assert.equal(fold.split("<textarea").length - 1, 0);
-  assert.equal(APP_HTML.split(" readonly").length - 1, 1);
+  assert.equal(LEGACY_HTML.split(" readonly").length - 1, 1);
   // 解析度: unchanged, and still the owner's to choose.
   assert.match(fold, /<label>解析度\s*<select id="resolution">\s*<option value="480p" selected>480p<\/option>\s*<option value="720p">720p<\/option>\s*<option value="1080p">1080p<\/option>\s*<\/select>\s*<\/label>/);
-  assert.equal(/<select id="resolution"[^>]*(disabled|readonly)/.test(APP_HTML), false);
+  assert.equal(/<select id="resolution"[^>]*(disabled|readonly)/.test(LEGACY_HTML), false);
   assert.equal(POPUP_JS.split('resolution: $("resolution").value,').length - 1, 2, "single clip and batch still send the chosen resolution");
 
   // popup.js: the element is only ever written to through its note. Its value is never read — not for a request, not for a quote.
@@ -5250,13 +5526,13 @@ test("brief 024, the words: what a failed storyboard says (the reason, where to 
 });
 
 test("brief 024, the markup: 角色設定（每鏡會重複這些描述） stands above the confirm step and the scene list, hidden until a plan has one; popup.js writes it in one place, as text", () => {
-  const block = APP_HTML.match(/<div id="styleBlock" hidden>([\s\S]*?)\n      <\/div>/);
+  const block = LEGACY_HTML.match(/<div id="styleBlock" hidden>([\s\S]*?)\n      <\/div>/);
   assert.ok(block, "one block of the chapter area, hidden as the page opens");
   assert.match(block[1], /<div class="label">角色設定（每鏡會重複這些描述）<\/div>\s*<div id="planStyle"><\/div>\s*<div class="note">[^<]*生成前請先看過[^<]*展開下面的「分鏡」[^<]*<\/div>/);
   // Nothing in it is typed or clicked: it is there to be read.
   assert.equal(/<input|<textarea|<select|<button/.test(block[1]), false);
   // Above the confirm step (開始生成) and above the scene list — in the main view, not in the settings.
-  const order = ['<div id="chapterArea">', '<div id="styleBlock" hidden>', '<div id="confirm" hidden>', 'id="startBatch"', '<details id="planDetails" hidden>', '<div id="plan">', '<div id="settingsView" hidden>'].map((mark) => APP_HTML.indexOf(mark));
+  const order = ['<div id="chapterArea">', '<div id="styleBlock" hidden>', '<div id="confirm" hidden>', 'id="startBatch"', '<details id="planDetails" hidden>', '<div id="plan">', '<div id="settingsView" hidden>'].map((mark) => LEGACY_HTML.indexOf(mark));
   assert.ok(order.every((at) => at !== -1), order.join(","));
   assert.deepEqual(order, [...order].sort((a, b) => a - b));
   // Written in one place, as text, from the plan; shown only while there is a plan with scenes and a bible.
@@ -5425,7 +5701,7 @@ test("brief 024, popup: a storyboard of 5 scenes with repeated descriptors — t
     assert.equal(/Bearer |access_token|refresh_token/i.test(said), false);
   }
   assert.deepEqual(kept.logged, [], "nothing is logged at all");
-  const values = [...APP_HTML.matchAll(/ id="([^"]+)"/g)].map(([, id]) => [id, String($(id).value ?? "")]);
+  const values = [...LEGACY_HTML.matchAll(/ id="([^"]+)"/g)].map(([, id]) => [id, String($(id).value ?? "")]);
   assert.deepEqual(values.filter(([, value]) => /STALE|SECRET|sk-/.test(value)).map(([id]) => id), ["higgsfieldKey"], "the one field that holds a secret is the Higgsfield credential's own");
 });
 
@@ -5807,7 +6083,7 @@ test("brief 025, the clients: makeCharacterImage posts one { name, description }
 });
 
 test("brief 025, the markup and the wiring: 角色圖（可選） stands between the character bible and the confirm step with one button and a note about credits — no field, no key; popup.js names no route, keeps no image and sends only names", () => {
-  const block = APP_HTML.match(/<div id="castBlock" hidden>([\s\S]*?)\n      <\/div>/);
+  const block = LEGACY_HTML.match(/<div id="castBlock" hidden>([\s\S]*?)\n      <\/div>/);
   assert.ok(block, "one block of the chapter area, hidden as the page opens");
   assert.match(block[1], /<div class="label">角色圖（可選）<\/div>\s*<div id="castList"><\/div>\s*<button id="makeCast" type="button">產生角色圖<\/button>\s*<div id="castStatus" class="note"><\/div>\s*<div class="note">([^<]+)<\/div>$/);
   // The note says what a click costs and that nothing is bought — and that generation does not depend on it.
@@ -5821,7 +6097,7 @@ test("brief 025, the markup and the wiring: 角色圖（可選） stands between
   assert.equal(/key|憑證|apiKey/i.test(block[1]), false);
   assert.deepEqual(SETTINGS_FIELDS, ["serverUrl", "higgsfieldKey", "duration", "resolution", "higgsfieldModel", "useCharacter", "splitEngine", "llmBaseUrl", "llmModel"], "no settings field was added (the one after useCharacter is brief 026's)");
   // After the bible, before 開始生成 — in the main view.
-  const order = ['<div id="styleBlock" hidden>', '<div id="castBlock" hidden>', '<div id="confirm" hidden>', 'id="startBatch"', '<div id="settingsView" hidden>'].map((mark) => APP_HTML.indexOf(mark));
+  const order = ['<div id="styleBlock" hidden>', '<div id="castBlock" hidden>', '<div id="confirm" hidden>', 'id="startBatch"', '<div id="settingsView" hidden>'].map((mark) => LEGACY_HTML.indexOf(mark));
   assert.ok(order.every((at) => at !== -1), order.join(","));
   assert.deepEqual(order, [...order].sort((a, b) => a - b));
 
@@ -5832,8 +6108,8 @@ test("brief 025, the markup and the wiring: 角色圖（可選） stands between
   // The page spells no route, and nothing of how the server attaches an image.
   assert.equal(/\/characters|\/images/.test(POPUP_JS), false);
   assert.equal(/providerOptions|medias|media_id|mediaId/.test(POPUP_JS), false);
-  assert.equal(/providerOptions|medias|media_id/.test(API_JS_SOURCE + APP_HTML), false);
-  assert.equal(/mediaId/.test(APP_HTML), false);
+  assert.equal(/providerOptions|medias|media_id/.test(API_JS_SOURCE + LEGACY_HTML), false);
+  assert.equal(/mediaId/.test(LEGACY_HTML), false);
   // A thumbnail is an element with a checked address — never markup; and it tells the image's site nothing of this page.
   assert.match(POPUP_JS, /const image = document\.createElement\("img"\);\n      image\.src = entry\.imageUrl;/);
   assert.match(POPUP_JS, /image\.referrerPolicy = "no-referrer";/);
@@ -6145,10 +6421,10 @@ test("brief 026, the markup and the wiring: 分鏡引擎 is one select in the se
   assert.deepEqual([...ENGINE_BLOCK.matchAll(/<option value="([^"]*)"/g)].map(([, value]) => value), SPLIT_ENGINES);
   assert.equal(ENGINE_BLOCK.split(" selected").length - 1, 1);
   assert.equal(/<input|<textarea|<button|type="password"|type="checkbox"/.test(ENGINE_BLOCK), false, "one choice, nothing to type, no key");
-  const order = ['<div id="settingsView" hidden>', '<div id="higgsfieldKeyField">', '<div id="engineBlock">', '<div id="llmBlock">', '<details id="settingsAdvanced">'].map((mark) => APP_HTML.indexOf(mark));
+  const order = ['<div id="settingsView" hidden>', '<div id="higgsfieldKeyField">', '<div id="engineBlock">', '<div id="llmBlock">', '<details id="settingsAdvanced">'].map((mark) => LEGACY_HTML.indexOf(mark));
   assert.ok(order.every((at) => at !== -1), order.join(","));
   assert.deepEqual(order, [...order].sort((a, b) => a - b));
-  assert.equal(/<div id="engineBlock"[^>]*hidden/.test(APP_HTML), false);
+  assert.equal(/<div id="engineBlock"[^>]*hidden/.test(LEGACY_HTML), false);
   // The note: what it is, what the first use costs in time and disk, that the model is not ready until it is loaded,
   // that it is weaker than a 7B local model, and what happens when it fails — an error and a pointer, never another way of cutting.
   const note = ENGINE_BLOCK.match(/<div id="engineNote" class="note">([^<]*)<\/div>/)?.[1] ?? "";
@@ -6160,8 +6436,8 @@ test("brief 026, the markup and the wiring: 分鏡引擎 is one select in the se
   // The LLM's own block says when it is used.
   assert.match(LLM_BLOCK, /<div id="llmNote" class="note">上面的分鏡引擎選「本機 LLM（進階）」時，整章的分鏡由這個 LLM 來寫：/);
   // Nothing in the page loads a script from anywhere but the extension — the engine's bundle is not loaded by the panel at all.
-  assert.deepEqual([...APP_HTML.matchAll(/<script([^>]*)>/g)].map(([, attributes]) => attributes.trim()), ['type="module" src="popup.js"']);
-  assert.equal(/web-llm|vendor\//.test(APP_HTML + POPUP_JS), false, "the bundle is the offscreen document's to read");
+  assert.deepEqual([...LEGACY_HTML.matchAll(/<script([^>]*)>/g)].map(([, attributes]) => attributes.trim()), ['type="module" src="popup.js"']);
+  assert.equal(/web-llm|vendor\//.test(LEGACY_HTML + POPUP_JS), false, "the bundle is the offscreen document's to read");
 
   // The wiring: the engine is read where the plan is made, and decides between the two — the browser unless "local" is chosen.
   assert.match(POPUP_JS, /const engine = splitEngineFor\(\$\("splitEngine"\)\.value\);\n  show\(\$\("chapterStatus"\), storyboardWaiting\(engine\)\);\n  const plan = engine === SPLIT_ENGINE_WEBGPU \? await browserPlan\(text\) : await serverPlan\(text\);/);
@@ -6557,6 +6833,756 @@ test("brief 026, popup: the engine's document outlives the panel — reopened, t
   assert.equal(said[0], WEBGPU_WAITING);
   assert.equal(said[1], "模型正在讀全文、整理角色設定…（文字越長越久）");
   assert.notEqual(browser.asked[0].id, browser.asked[1].id);
+});
+
+// ---- Brief 027: the panel as it ships — the whole text handed to Higgsfield's Studio ------------------
+//
+// Everything above this line that opens a panel opens the page of v19.4 (`LEGACY_HTML`). From here
+// on it is `PANEL_HTML`, the app.html of today, run by the same popup.js. The stand-in for the DOM
+// fails any `getElementById` for an id the document does not declare — so a panel that opens, and
+// goes through a whole hand-over, has touched none of the controls that were taken off the screen.
+
+import {
+  STUDIO_FIELDS,
+  STUDIO_GONE,
+  STUDIO_MAX_CHARS,
+  STUDIO_NAME_CHARS,
+  STUDIO_NEEDS_LOGIN,
+  STUDIO_POLL_MS,
+  STUDIO_WAIT_MS,
+  describeStudioEpisode,
+  describeStudioPreview,
+  describeStudioStatus,
+  isStudioUrl,
+  studioApply,
+  studioPhase,
+  studioProjectName,
+  studioStart,
+  studioStatus,
+  studioTextProblem,
+} from "../api.js";
+
+/** Every id app.html declares since brief 027, in document order. */
+const PANEL_IDS = [
+  "openSettings",
+  "mainView",
+  "serverDown",
+  "serverDownText",
+  "serverDownSettings",
+  "serverHost",
+  "mainText",
+  "grabFull",
+  "grab",
+  "textCount",
+  "grabStatus",
+  "studioNote",
+  "makeVideo",
+  "studioStatus",
+  "studioCast",
+  "studioCharacters",
+  "studioPlan",
+  "studioEpisodes",
+  "studioActions",
+  "openStudio",
+  "applyStudio",
+  "studioPreview",
+  "studioPreviewText",
+  "confirmApply",
+  "applyStatus",
+  "settingsView",
+  "closeSettings",
+  "settingsNotice",
+  "serverUrl",
+  "checkHealth",
+  "healthResult",
+  "higgsfieldAccount",
+  "accountStatus",
+  "accountLogin",
+  "accountLogout",
+  "accountNote",
+];
+/** The part of popup.js that is the Studio panel's own: from its heading to the launcher's. */
+const STUDIO_JS = POPUP_JS.slice(POPUP_JS.indexOf("// ---- Higgsfield Studio (brief 027)"), POPUP_JS.indexOf(" * popup.html: the launcher"));
+const STUDIO_URL = "https://higgsfield.example/studio/proj-1";
+const STUDIO_READY = {
+  status: "ready",
+  characters: [{ name: "林", description: "三十多歲的瘦高男子，灰色羊毛大衣。" }, { name: "Mei" }],
+  episodes: [
+    { key: "ep-1", ordinal: 1, title: "風起" },
+    { key: "ep-2", ordinal: 2, title: "" },
+  ],
+  breakdownId: "bd-1",
+};
+const STUDIO_PREVIEW = { apply_preview: { characters: [{ name: "林" }, { name: "Mei" }], episodes: [{ key: "ep-1", title: "風起" }], scenes: 12 } };
+/** Every route of the panels before brief 027, and of the tools of the login: the Studio panel asks none of them. */
+const LEGACY_ROUTES = ["/split", "/split-lazy", "/generate", "/batches", "/quote", "/credits", "/mcp/models", "/mcp/tools", "/character", "/characters/images", "/models", "/jobs"];
+
+/**
+ * A ViVid server for the Studio panel: `/health`, the account routes, and the three Studio
+ * routes. `state.status` is what `/studio/status` answers next (a test moves it along as
+ * Higgsfield would); `state.start`, `state.poll` and `state.apply` answer in their stead when
+ * set. Every other route is a 404 — the panel has no business asking it.
+ */
+function studioServer(account, state = {}) {
+  let projects = 0;
+  return accountServer(account, ({ method, path, body }) => {
+    if (method === "POST" && path === "/studio/start") {
+      if (state.start) {
+        return state.start(body);
+      }
+      projects += 1;
+      return [201, { projectId: `proj-${projects}`, workspaceId: "ws-mine", studioUrl: state.studioUrl ?? `https://higgsfield.example/studio/proj-${projects}`, breakdownId: state.breakdownId ?? `bd-${projects}` }];
+    }
+    if (method === "GET" && path === "/studio/status") {
+      return state.poll ? state.poll() : [200, state.status ?? { status: "pending", characters: [], episodes: [], breakdownId: "bd-1" }];
+    }
+    if (method === "POST" && path === "/studio/apply") {
+      if (state.apply) {
+        return state.apply(body);
+      }
+      return [200, body.confirm === true ? { applied: true, preview: STUDIO_PREVIEW, studioUrl: STUDIO_URL } : { applied: false, preview: STUDIO_PREVIEW }];
+    }
+    return undefined;
+  });
+}
+
+function openPanel(name, stored, respond, extraGlobals = {}, options = {}) {
+  return openPopup(name, stored, respond, extraGlobals, { html: PANEL_HTML, ...options });
+}
+
+/** What a panel asked that the Studio panel never asks: a route of before, or anything of the engine in the browser. */
+function legacyAsks(popup) {
+  return [
+    ...popup.requests.filter(({ path }) => LEGACY_ROUTES.some((route) => path === route || path.startsWith(`${route}/`))).map(({ method, path }) => `${method} ${path}`),
+    ...popup.browser.asked.map(() => "a message to the WebGPU host"),
+    ...popup.browser.documents.map(() => "an offscreen document"),
+    ...popup.browser.contexts.map(() => "a look for the offscreen document"),
+  ];
+}
+
+test("brief 027, app.html is the Studio panel: ① 抓出文本, ② 製作影片 with one button, the lists to review, 在 Studio 開啟 and 套用分鏡 — and none of the controls of before", () => {
+  assert.deepEqual([...PANEL_HTML.matchAll(/ id="([^"]+)"/g)].map(([, id]) => id), PANEL_IDS);
+  assert.equal(new Set(PANEL_IDS).size, PANEL_IDS.length);
+
+  // The gate, by name: none of these is in the page.
+  for (const id of ["splitEngine", "llmBaseUrl", "characterFile", "quickSingle", "startBatch"]) {
+    assert.equal(PANEL_HTML.includes(`id="${id}"`), false, `#${id}`);
+    assert.equal(LEGACY_HTML.includes(`id="${id}"`), true, `#${id} was a control of the page of before`);
+  }
+  // And all of them, by what the page of v19.4 had: every id it declared that this page does not.
+  const gone = [...LEGACY_HTML.matchAll(/ id="([^"]+)"/g)].map(([, id]) => id).filter((id) => !PANEL_IDS.includes(id));
+  assert.deepEqual(gone, [
+    // ②: 快速單支 and its note, 進階/補充說明, the estimate, the single clip's lines.
+    "quickSingle", "modeNote", "videoAdvanced", "notes", "estimate", "singleArea", "status", "cost", "result",
+    // ②: the storyboard of our own making — its character bible, the character images, the confirm step with its credits line, 重生, the editable scenes, the batch's progress and its player.
+    "chapterArea", "styleBlock", "planStyle", "castBlock", "castList", "makeCast", "castStatus", "confirm", "planHeader", "creditsNote", "startBatch", "regenerateAll", "regenerateAllNote", "planDetails", "plan", "chapterStatus", "chapterResult",
+    // Settings: the model, the character reference image, the API credential.
+    "higgsfieldTools", "higgsfieldModel", "higgsfieldModelNote", "characterFile", "characterRemove", "characterStatus", "useCharacter", "higgsfieldKeyField", "higgsfieldKey", "higgsfieldKeySaved", "higgsfieldKeyClear", "higgsfieldNote",
+    // Settings: the engine, the LLM on this machine, the clip length and the resolution.
+    "engineBlock", "splitEngine", "engineNote", "llmBlock", "llmBaseUrl", "llmModel", "llmNote", "matureNote", "settingsAdvanced", "duration", "durationNote", "resolution",
+  ]);
+  // What is left of the page of before is what ① and the two settings need — nothing was renamed.
+  const kept = PANEL_IDS.filter((id) => LEGACY_HTML.includes(` id="${id}"`));
+  assert.deepEqual(PANEL_IDS.filter((id) => !kept.includes(id)), ["studioNote", "studioStatus", "studioCast", "studioCharacters", "studioPlan", "studioEpisodes", "studioActions", "openStudio", "applyStudio", "studioPreview", "studioPreviewText", "confirmApply", "applyStatus"]);
+
+  // Two cards, and what can be typed into or pressed: one text, one address — no choice, no file, no key, no switch, no fold, no player.
+  const titles = [...PANEL_HTML.matchAll(/<section class="card">\s*<h2><span class="step">(\d)<\/span>([^<]*)/g)];
+  assert.deepEqual(titles.map(([, step, title]) => [step, title]), [["1", "抓出文本"], ["2", "製作影片"]]);
+  assert.equal(PANEL_HTML.split("<section").length - 1, 2);
+  assert.deepEqual([...PANEL_HTML.matchAll(/<input id="([^"]+)" type="([^"]+)"/g)].map(([, id, type]) => [id, type]), [["serverUrl", "url"]]);
+  assert.equal(PANEL_HTML.split("<input").length - 1, 1);
+  assert.deepEqual([...PANEL_HTML.matchAll(/<textarea id="([^"]+)"/g)].map(([, id]) => id), ["mainText"]);
+  assert.equal(/<select|<option|<details|<summary|<video|<img|<a\b|type="(password|file|checkbox|number|radio)"/.test(PANEL_HTML), false);
+  assert.deepEqual(
+    [...PANEL_HTML.matchAll(/<button id="([^"]+)"[^>]*>([^<]*)<\/button>/g)].map(([, id, label]) => [id, label]),
+    [
+      ["openSettings", "⚙"],
+      ["serverDownSettings", "開啟設定"],
+      ["grabFull", "抓取全章"],
+      ["grab", "抓取頁面文字"],
+      ["makeVideo", "交給 Higgsfield Studio（全文）"],
+      ["openStudio", "在 Studio 開啟"],
+      ["applyStudio", "套用分鏡"],
+      ["confirmApply", "確認套用"],
+      ["closeSettings", "完成"],
+      ["checkHealth", "檢查連線"],
+      ["accountLogin", "用 Higgsfield 登入"],
+      ["accountLogout", "登出"],
+    ],
+  );
+  assert.equal(PANEL_HTML.split("<button").length - 1, 12);
+
+  // ②, in order: the note, the one button, the status line, the two lists, the two actions, the preview with its confirm, the apply line.
+  const second = PANEL_HTML.slice(PANEL_HTML.indexOf('<span class="step">2</span>'), PANEL_HTML.indexOf('<div id="settingsView" hidden>'));
+  const order = ['id="studioNote"', '<button id="makeVideo" type="button" class="primary">交給 Higgsfield Studio（全文）</button>', '<div id="studioStatus"></div>', '<div id="studioCast" hidden>', '<div id="studioPlan" hidden>', '<div id="studioActions" class="row" hidden>', '<button id="openStudio" type="button" hidden>在 Studio 開啟</button>', '<button id="applyStudio" type="button" hidden>套用分鏡</button>', '<div id="studioPreview" hidden>', '<button id="confirmApply" type="button" class="primary">確認套用</button>', '<div id="applyStatus"></div>'].map((mark) => second.indexOf(mark));
+  assert.equal(order.includes(-1), false, JSON.stringify(order));
+  assert.deepEqual(order, order.toSorted((a, b) => a - b));
+  // Nothing of ② is on screen before there is something to show: the lists, the actions and the preview start hidden.
+  assert.equal(second.split('class="primary"').length - 1, 2, "交給 Higgsfield Studio, and 確認套用 inside the hidden preview");
+
+  // The copy says it plainly: the whole text goes as it is, and the videos are made and downloaded in Higgsfield's Studio.
+  const note = PANEL_HTML.match(/<div id="studioNote" class="note">([^<]*)<\/div>/)?.[1] ?? "";
+  for (const said of ["整篇文字會原封不動交給 Higgsfield Studio", `最多 ${STUDIO_MAX_CHARS} 字`, "ViVid 不會先切段，也不會加上任何自己的 prompt 或角色設定", "影片的生成和下載都在 Higgsfield 的 Studio 裡進行", "這個面板不生成影片，也沒有下載", "需要先在設定登入 Higgsfield", "每按一次都會在登入的帳號裡建立一個新的 Studio 專案"]) {
+    assert.ok(note.includes(said), said);
+  }
+  const preview = PANEL_HTML.match(/<div id="studioPreview" hidden>([\s\S]*?)\n    <\/div>/)?.[1] ?? "";
+  for (const said of ["「套用分鏡」只會先讀出上面這份內容，不會套用", "按下「確認套用」才會把分鏡套用到 Studio 專案", "ViVid 不會自動套用，也不會替你加購 credits", "在 Higgsfield 的 Studio 裡生成和下載影片"]) {
+    assert.ok(preview.includes(said), said);
+  }
+  // No word of what was taken off the screen: the engines, the LLM on this machine, a model to choose, a quote, a clip's length or size, 重生, 快速單支.
+  assert.equal(/WebGPU|本機|LLM|Ollama|Qwen|模型|預計|剩餘|秒數|解析度|\b(480|720|1080)p\b|重生|快速單支|分鏡引擎|角色參考圖|角色圖|憑證|keyId|API key|補充說明|合併|開始生成/i.test(PANEL_HTML), false);
+  // And what every page before it was held to.
+  assert.equal(/innerHTML|outerHTML|insertAdjacentHTML|document\.write/.test(PANEL_HTML), false);
+  assert.equal(/pika|\bfal\b|fal-ai|comfy|hugging|翻譯|譯文|translat|\$0|access_token|refresh_token|higgsfield\.ai|web-llm|vendor\//i.test(PANEL_HTML), false);
+  assert.equal(/providerOptions|medias|media_id|mediaId|workspace|idempotency/i.test(PANEL_HTML), false);
+
+  // Settings: the server's address with its check, and the Higgsfield login. Nothing else.
+  const settings = PANEL_HTML.slice(PANEL_HTML.indexOf('<div id="settingsView" hidden>'));
+  assert.deepEqual([...settings.matchAll(/ id="([^"]+)"/g)].map(([, id]) => id), ["settingsView", "closeSettings", "settingsNotice", "serverUrl", "checkHealth", "healthResult", "higgsfieldAccount", "accountStatus", "accountLogin", "accountLogout", "accountNote"]);
+  assert.match(settings, /<input id="serverUrl" type="url" autocomplete="off" spellcheck="false" value="http:\/\/127\.0\.0\.1:8787">/);
+  assert.match(settings, /<button id="accountLogin" type="button">用 Higgsfield 登入<\/button>\s*<button id="accountLogout" type="button" hidden>登出<\/button>/);
+  const account = settings.match(/<div id="accountNote" class="note">([^<]*)<\/div>/)?.[1] ?? "";
+  for (const said of ["登入資料（token）只放在 Server URL 那台 server 的記憶體裡", "不會進到瀏覽器，也不會寫進磁碟", "server 也不再記得之前建立的 Studio 專案（專案本身還在 Higgsfield）", "只支援和瀏覽器同一台機器上的 server"]) {
+    assert.ok(account.includes(said), said);
+  }
+
+  // Still a side panel about 400 px wide (brief 022): one column, a text area with room to read in.
+  const [, style] = PANEL_HTML.match(/<style>([\s\S]*?)<\/style>/);
+  assert.match(style, /@media \(max-width: 480px\) \{[\s\S]*body \{ max-width: none; padding: 10px; \}[\s\S]*#mainText \{ min-height: 180px; \}/);
+  assert.match(style, /\[hidden\] \{ display: none !important; \}/);
+  // No rule is left for an element the page no longer has.
+  for (const id of gone) {
+    assert.equal(new RegExp(`#${id}\\b`).test(style), false, `a CSS rule for #${id}`);
+  }
+});
+
+test("brief 027, the wiring: the Studio panel's part of popup.js names none of the paths of before — and the page that would run them is not one that ships", () => {
+  assert.ok(STUDIO_JS.length > 2000 && STUDIO_JS.includes("async function startStudio()"));
+  // The Studio part calls nothing of the storyboard, the batch, the single clip, the quote, the model list or the character images.
+  assert.equal(
+    /splitText|splitEngineFor|webgpuStoryboard|browserPlan|serverPlan|makePlan|ensureStoryboardHost|chrome\.offscreen|sendMessage|createBatch|startBatch|regenerate|stitchBatch|getBatch|generate\(|startSingle|quoteCredits|creditBalance|accountModels|characterStatus|uploadCharacter|makeCharacterImage|heldCharacterImages|buildBodyFor|generationAuth|credentialNow|composePrompt|durationForChars|KEY_ID|MODEL_ID|PERSISTED|RETIRED_KEYS|chapter\.|single\./.test(
+      STUDIO_JS,
+    ),
+    false,
+  );
+  // Every element it asks for by name is one the page declares.
+  const asked = [...new Set([...STUDIO_JS.matchAll(/\$\("([^"]+)"\)/g)].map(([, id]) => id))];
+  assert.deepEqual(asked.filter((id) => !PANEL_IDS.includes(id)), []);
+  // Its four buttons, each wired once; `confirm: true` is written in one place — the handler of 確認套用.
+  assert.match(STUDIO_JS, /\$\("makeVideo"\)\.addEventListener\("click", \(\) => studioOp\(handToStudio\)\);/);
+  assert.match(STUDIO_JS, /\$\("openStudio"\)\.addEventListener\("click", openStudio\);/);
+  assert.match(STUDIO_JS, /\$\("applyStudio"\)\.addEventListener\("click", \(\) => studioOp\(previewStudioApply\)\);/);
+  assert.match(STUDIO_JS, /\$\("confirmApply"\)\.addEventListener\("click", \(\) => studioOp\(confirmStudioApply\)\);/);
+  assert.equal(POPUP_JS.split("confirm: true").length - 1, 1);
+  assert.match(POPUP_JS, /async function confirmStudioApply\(\) \{\n  if \(studio\.preview === ""\) \{\n    return;\n  \}[\s\S]*?studioApplyOrGone\(base, \{ projectId, breakdownId, confirm: true \}\);/);
+  // What it keeps is the address of the server and the text, plus the last project's ids — no key, no plan.
+  assert.deepEqual(STUDIO_FIELDS, ["serverUrl", "mainText"]);
+  for (const key of STUDIO_FIELDS) {
+    assert.equal(PANEL_HTML.split(`id="${key}"`).length - 1, 1, key);
+  }
+  assert.match(STUDIO_JS, /storeSet\(STUDIO_KEY, \{ projectId: studio\.projectId, base: studio\.base, breakdownId: studio\.breakdownId, studioUrl: studio\.studioUrl \}\);/);
+  // The wiring of the page of before is still in the file, for a document that names no page; neither document that ships is one.
+  assert.match(POPUP_JS, /async function startApp\(\) \{/);
+  assert.match(PANEL_HTML, /<body data-page="studio">/);
+  assert.match(LAUNCHER_HTML, /<body data-page="launcher">/);
+  assert.deepEqual(MANIFEST.side_panel, { default_path: "app.html" });
+});
+
+test("brief 027, studioTextProblem and studioProjectName: a text is handed over whole or not at all; the project is named after its first line", () => {
+  assert.equal(STUDIO_MAX_CHARS, 500000);
+  assert.equal(studioTextProblem("第一章"), "");
+  assert.equal(studioTextProblem("x".repeat(STUDIO_MAX_CHARS)), "");
+  for (const empty of ["", "  \n\t ", undefined, null, []]) {
+    assert.equal(studioTextProblem(empty), "請先抓取或貼上文字", JSON.stringify(empty));
+  }
+  assert.equal(studioTextProblem("x".repeat(STUDIO_MAX_CHARS + 1)), "文字有 500001 字，超過 Higgsfield Studio 的上限 500000 字");
+
+  assert.equal(STUDIO_NAME_CHARS, 60);
+  assert.equal(studioProjectName("\n\n  第一章　風起  \r\n\r\n「你來了。」"), "第一章 風起");
+  assert.equal(studioProjectName("One\tline   with  spaces\nsecond"), "One line with spaces");
+  assert.equal(studioProjectName("x".repeat(200)), "x".repeat(60));
+  // Never half a character.
+  assert.equal(studioProjectName(`${"x".repeat(59)}🌧️ rain`), "x".repeat(59));
+  for (const none of ["", " \n \n", undefined, null]) {
+    assert.equal(studioProjectName(none), "", JSON.stringify(none));
+  }
+});
+
+test("brief 027, studioStart posts the whole text to /studio/start — exactly as it is, with the first line as the name — and nothing else", async () => {
+  const text = "\n  第一章　風起\n\n「你來了。」林說。\n\nHe said: \"wait\" — and left.\n\n";
+  const fetchImpl = fakeFetch([reply(201, { projectId: "proj-1", workspaceId: "ws-mine", studioUrl: STUDIO_URL, breakdownId: "bd-1" })]);
+  assert.deepEqual(await studioStart(`${BASE}/`, text, fetchImpl), { projectId: "proj-1", breakdownId: "bd-1", studioUrl: STUDIO_URL });
+  const [{ url, init }] = fetchImpl.calls;
+  assert.equal(url, `${BASE}/studio/start`);
+  assert.equal(init.method, "POST");
+  assert.equal(init.headers["Content-Type"], "application/json");
+  // The body: the text, untouched — white space at both ends and all — and the name. No plan, no characters, no suffix, no workspace.
+  assert.deepEqual(JSON.parse(init.body), { text, name: "第一章 風起" });
+  assert.equal(JSON.parse(init.body).text === text, true);
+
+  // The longest text Studio takes goes in one request; one character more is refused here, and nothing is sent.
+  const longest = fakeFetch([reply(201, { projectId: "proj-2", breakdownId: "" })]);
+  const whole = `${"風".repeat(STUDIO_MAX_CHARS - 1)}\n`;
+  assert.deepEqual(await studioStart(BASE, whole, longest), { projectId: "proj-2", breakdownId: "", studioUrl: "" });
+  assert.equal(JSON.parse(longest.calls[0].init.body).text === whole, true);
+  assert.equal(longest.calls.length, 1);
+  const none = fakeFetch([reply(201, { projectId: "proj-3" })]);
+  await assert.rejects(studioStart(BASE, `${whole}風`, none), { message: "文字有 500001 字，超過 Higgsfield Studio 的上限 500000 字" });
+  await assert.rejects(studioStart(BASE, "   ", none), { message: "請先抓取或貼上文字" });
+  assert.equal(none.calls.length, 0);
+
+  // An address that is not a plain https one is not an address to open; an answer without a project is not one.
+  for (const studioUrl of ["http://higgsfield.example/p", "javascript:alert(1)", "https://user:pass@higgsfield.example/p", "", undefined, 7]) {
+    const answer = await studioStart(BASE, "a chapter", fakeFetch([reply(201, { projectId: "proj-1", studioUrl, breakdownId: "bd-1" })]));
+    assert.equal(answer.studioUrl, "", JSON.stringify(studioUrl));
+  }
+  assert.equal(isStudioUrl(STUDIO_URL), true);
+  for (const answer of [{}, { projectId: "" }, { projectId: 7 }, { studioUrl: STUDIO_URL }]) {
+    await assert.rejects(studioStart(BASE, "a chapter", fakeFetch([reply(201, answer)])), { message: "server did not return a Studio project" }, JSON.stringify(answer));
+  }
+  // The server's own words, and its status, for what it refuses.
+  await assertErrorsPropagate((base, fetchImpl2) => studioStart(base, "a chapter", fetchImpl2));
+  await assert.rejects(studioStart(BASE, "a chapter", fakeFetch([reply(401, { error: "請先登入 Higgsfield" })])), (err) => err.message === "請先登入 Higgsfield" && err.status === 401);
+});
+
+test("brief 027, studioStatus and studioApply: the breakdown is asked about by project, read as texts and numbers — and confirm goes out only when it is exactly true", async () => {
+  const fetchImpl = fakeFetch([reply(200, { ...STUDIO_READY, characters: [...STUDIO_READY.characters, { name: "" }, { description: "nobody" }, "a string", null], episodes: [...STUDIO_READY.episodes, { ordinal: 9 }, { key: 3, title: " Third " }, null] })]);
+  assert.deepEqual(await studioStatus(BASE, "proj 1/&?", fetchImpl), {
+    status: "ready",
+    characters: [{ name: "林", description: "三十多歲的瘦高男子，灰色羊毛大衣。" }, { name: "Mei", description: "" }],
+    episodes: [
+      { key: "ep-1", ordinal: 1, title: "風起" },
+      { key: "ep-2", ordinal: 2, title: "" },
+      { key: "3", ordinal: 3, title: "Third" },
+    ],
+    breakdownId: "bd-1",
+    error: "",
+  });
+  // The project id is one query value, whatever is in it; nothing else is in the request.
+  assert.equal(fetchImpl.calls[0].url, `${BASE}/studio/status?project=proj%201%2F%26%3F`);
+  assert.equal(fetchImpl.calls[0].init, undefined);
+  assert.deepEqual(await studioStatus(BASE, "proj-1", fakeFetch([reply(200, { status: "failed", error: "the script is empty" })])), { status: "failed", characters: [], episodes: [], breakdownId: "", error: "the script is empty" });
+  for (const answer of [{}, { status: "" }, { status: 7 }, { characters: [] }]) {
+    await assert.rejects(studioStatus(BASE, "proj-1", fakeFetch([reply(200, answer)])), { message: "server did not return the breakdown's status" }, JSON.stringify(answer));
+  }
+  await assert.rejects(studioStatus(BASE, "proj-1", fakeFetch([reply(404, { error: "unknown Studio project" })])), (err) => err.status === 404);
+  assert.deepEqual(["ready", "failed", "pending", "processing", "", undefined].map(studioPhase), ["ready", "failed", "working", "working", "working", "working"]);
+
+  // Apply: without confirm the body has no such field at all — and anything but `true` is "without".
+  for (const confirm of [undefined, false, "true", 1, "yes", null, {}]) {
+    const asked = fakeFetch([reply(200, { applied: false, preview: STUDIO_PREVIEW })]);
+    assert.deepEqual(await studioApply(BASE, { projectId: "proj-1", breakdownId: "bd-1", confirm }, asked), { applied: false, preview: STUDIO_PREVIEW, studioUrl: "" });
+    assert.equal(asked.calls[0].url, `${BASE}/studio/apply`);
+    assert.equal(asked.calls[0].init.method, "POST");
+    assert.deepEqual(JSON.parse(asked.calls[0].init.body), { projectId: "proj-1", breakdownId: "bd-1" }, JSON.stringify(confirm));
+  }
+  const confirmed = fakeFetch([reply(200, { applied: true, preview: STUDIO_PREVIEW, studioUrl: STUDIO_URL })]);
+  assert.deepEqual(await studioApply(BASE, { projectId: "proj-1", breakdownId: "bd-1", confirm: true }, confirmed), { applied: true, preview: STUDIO_PREVIEW, studioUrl: STUDIO_URL });
+  assert.deepEqual(JSON.parse(confirmed.calls[0].init.body), { projectId: "proj-1", breakdownId: "bd-1", confirm: true });
+  // `applied` is only ever what the server said, as a yes.
+  for (const applied of [undefined, "true", 1, null]) {
+    assert.equal((await studioApply(BASE, { projectId: "proj-1", breakdownId: "bd-1", confirm: true }, fakeFetch([reply(200, { applied, preview: "nothing" })]))).applied, false, JSON.stringify(applied));
+  }
+  await assert.rejects(studioApply(BASE, { projectId: "proj-1", breakdownId: "bd-1" }, fakeFetch([reply(409, { error: "not ready" })])), (err) => err.message === "not ready" && err.status === 409);
+});
+
+test("brief 027, what the panel says: the status line, an episode, and the preview laid out as Higgsfield answered it — not interpreted", () => {
+  assert.equal(describeStudioStatus({ status: "pending" }, 12.4), "Higgsfield 正在讀全文、整理角色和分集…（pending，已等 12 秒）");
+  assert.equal(describeStudioStatus({ status: "processing" }), "Higgsfield 正在讀全文、整理角色和分集…（processing，已等 0 秒）");
+  assert.equal(
+    describeStudioStatus(STUDIO_READY, 40),
+    "Higgsfield 的分鏡好了：2 個角色、2 集。請看過下面的角色和分集；要採用就按「套用分鏡」，然後在 Studio 開啟——影片的生成和下載都在 Higgsfield 的 Studio 裡進行。",
+  );
+  assert.equal(describeStudioStatus({ status: "failed", error: "the script is empty" }), "Higgsfield 的分鏡失敗了：the script is empty。可以修改文字後重新交給 Higgsfield Studio（會建立新的專案）。");
+  assert.equal(describeStudioStatus({ status: "failed" }), "Higgsfield 的分鏡失敗了：Higgsfield 沒有說明原因。可以修改文字後重新交給 Higgsfield Studio（會建立新的專案）。");
+  assert.equal(describeStudioEpisode({ key: "ep-1", ordinal: 1, title: "風起" }), "1. 風起");
+  assert.equal(describeStudioEpisode({ key: "ep-2", ordinal: 2, title: "" }), "2. ep-2");
+
+  // A list is its length and the names in it; a value is itself; what is nested is indented. No field is singled out or renamed.
+  assert.equal(describeStudioPreview(STUDIO_PREVIEW), ["apply_preview：", "　characters：2 項（林、Mei）", "　episodes：1 項（風起）", "　scenes：12"].join("\n"));
+  assert.equal(describeStudioPreview({ will_create: ["A", "B"], cost: { credits: 40, currency: "credits" }, ok: true, note: "  two\nlines  " }), ["will_create：2 項（A、B）", "cost：", "　credits：40", "　currency：credits", "ok：true", "note：two lines"].join("\n"));
+  // More names than fit are counted, not listed; a long value is cut; a long answer is cut and says so.
+  assert.equal(describeStudioPreview({ shots: Array.from({ length: 30 }, (_, n) => ({ title: `shot ${n + 1}` })) }), "shots：30 項（shot 1、shot 2、shot 3、shot 4、shot 5、shot 6、shot 7、shot 8…）");
+  assert.equal(describeStudioPreview({ text: "x".repeat(500) }), `text：${"x".repeat(120)}…`);
+  const many = describeStudioPreview(Object.fromEntries(Array.from({ length: 60 }, (_, n) => [`k${n}`, n]))).split("\n");
+  assert.equal(many.length, 41);
+  assert.equal(many.at(-1), "…（其餘省略）");
+  // Nothing to show is said, not left blank.
+  for (const empty of [{}, undefined, null, "a string", [], { a: null, b: undefined }]) {
+    assert.equal(describeStudioPreview(empty), "Higgsfield 沒有列出套用後會建立的內容。", JSON.stringify(empty));
+  }
+  assert.equal(STUDIO_POLL_MS, 3000);
+  assert.equal(STUDIO_WAIT_MS, 15 * 60 * 1000);
+});
+
+test("brief 027, the panel opens: it asks the server whether it is there and nothing else — what the panels before it left in storage is not read, not shown and not sent", async (t) => {
+  const account = { authenticated: true };
+  // An install that used every panel before this one: a credential, the engine and the LLM of the storyboard, a plan with a batch, a single clip.
+  const stored = {
+    serverUrl: "http://127.0.0.1:9000",
+    mainText: "第一章\n\n夜色很深。",
+    higgsfieldKey: HF_CREDENTIAL,
+    higgsfieldModel: "kling-3.0",
+    useCharacter: "1",
+    splitEngine: "local",
+    llmBaseUrl: "http://127.0.0.1:11434/v1",
+    llmModel: "qwen2.5:7b-instruct",
+    resolution: "1080p",
+    quickSingle: "1",
+    notes: "ink-wash",
+    chapterDraft: { scenes: [{ title: "One", prompt: "a scene", id: "s1" }], batchId: "batch-1", base: BASE },
+    singleJob: { id: "job-1", base: BASE, started: 1 },
+  };
+  const popup = await openPanel("studio-open", stored, studioServer(account));
+  t.after(popup.close);
+  const { $ } = popup;
+
+  // One request: is the server there. Not the batch, not the clip, not the login, not a model list.
+  assert.deepEqual(popup.requests.map(({ method, path }) => `${method} ${path}`), ["GET /health"]);
+  assert.deepEqual(legacyAsks(popup), []);
+  // The two things this panel keeps came back; the main view is what shows.
+  assert.equal($("serverUrl").value, "http://127.0.0.1:9000");
+  assert.equal($("mainText").value, "第一章\n\n夜色很深。");
+  assert.equal($("textCount").textContent, "10 字");
+  assert.equal($("mainView").hidden, false);
+  assert.equal($("settingsView").hidden, true);
+  assert.equal($("makeVideo").disabled, false);
+  for (const id of ["studioCast", "studioPlan", "studioActions", "openStudio", "applyStudio", "studioPreview"]) {
+    assert.equal($(id).hidden, true, id);
+  }
+  assert.equal($("studioStatus").textContent, "");
+  // Storage is as it was: nothing of the panels before is deleted by opening this one (see the report), and nothing was added.
+  assert.deepEqual(popup.storage, stored);
+  // The credential is on no element of the page.
+  for (const id of PANEL_IDS) {
+    assert.equal(String($(id).value ?? "").includes("SECRET") || $(id).textContent.includes("SECRET"), false, id);
+  }
+
+  // The settings: the address and the login — opening them asks about the login, and about nothing of the login's tools.
+  await $("openSettings").fire("click");
+  await popup.settle();
+  assert.equal($("settingsView").hidden, false);
+  assert.equal($("accountStatus").textContent, "已登入");
+  assert.equal($("accountLogin").hidden, true);
+  assert.equal($("accountLogout").hidden, false);
+  assert.deepEqual(popup.requests.map(({ method, path }) => `${method} ${path}`), ["GET /health", "GET /auth/status"]);
+  // 登出 goes to the server; the panel is then logged out.
+  await $("accountLogout").fire("click");
+  await popup.settle();
+  assert.equal($("accountStatus").textContent, "尚未登入");
+  assert.deepEqual(paths(popup, "/auth"), ["GET /auth/status", "POST /auth/logout", "GET /auth/status"]);
+  await $("closeSettings").fire("click");
+  await popup.settle();
+  assert.equal($("mainView").hidden, false);
+  assert.deepEqual(legacyAsks(popup), []);
+  assert.deepEqual(strayRequests(popup), []);
+});
+
+test("brief 027, 製作影片: the whole text is posted to /studio/start, the breakdown is polled until it is ready, and its characters and episodes are shown — /split, /split-lazy and the WebGPU host are never asked", async (t) => {
+  const timers = handTimers();
+  const account = { authenticated: true };
+  const state = {};
+  // Longer than the 100 000 characters a scene plan of before could take: Studio takes it whole.
+  const text = `\n  第一章　風起\n\n${"夜色很深，風從河面上吹過來。".repeat(9000)}\n\n「你來了。」林說。\n`;
+  assert.ok(text.length > 100000 && text.length < STUDIO_MAX_CHARS);
+  const popup = await openPanel("studio-make", {}, studioServer(account, state), timers.globals);
+  t.after(popup.close);
+  const { $ } = popup;
+  const said = textsOf($("studioStatus"));
+  $("mainText").value = text;
+  await $("mainText").fire("input");
+  assert.equal($("textCount").textContent, `${text.length} 字`, "not over a limit: Studio's is 500000");
+  // The draft of ① is saved a moment after the last keystroke, as it always was.
+  await timers.fire();
+  assert.equal(popup.storage.mainText === text, true);
+
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  // In order: is there a login; the hand-over; the first look at the breakdown.
+  assert.deepEqual(popup.requests.map(({ method, path }) => `${method} ${path}`), ["GET /health", "GET /auth/status", "POST /studio/start", "GET /studio/status"]);
+  const start = popup.requests[2];
+  // The whole text, exactly as it stands in ① — and the first line as the project's name. Nothing else: no plan, no characters of our guessing, no prompt suffix.
+  assert.deepEqual(Object.keys(start.body), ["text", "name"]);
+  assert.equal(start.body.text === text, true, "all of it, unchanged");
+  assert.equal(start.body.name, "第一章 風起");
+  assert.equal(popup.requests[3].search, "?project=proj-1");
+  assert.deepEqual(said.slice(0, 2), ["交給 Higgsfield Studio 中…（建立專案、寫入全文、開始分鏡）", "Higgsfield 正在讀全文、整理角色和分集…（pending，已等 0 秒）"]);
+  // While Higgsfield works the project can already be opened; there is nothing to review or apply yet, and the button is free again.
+  assert.equal($("studioActions").hidden, false);
+  assert.equal($("openStudio").hidden, false);
+  assert.equal($("applyStudio").hidden, true);
+  assert.equal($("studioCast").hidden, true);
+  assert.equal($("makeVideo").disabled, false);
+
+  // 3 s later it is asked again; still being made.
+  assert.equal([...timers.pending.values()].at(-1).ms, STUDIO_POLL_MS);
+  state.status = { status: "processing", characters: [], episodes: [], breakdownId: "bd-1" };
+  await timers.fire();
+  await popup.settle();
+  assert.equal($("studioStatus").textContent, "Higgsfield 正在讀全文、整理角色和分集…（processing，已等 0 秒）");
+  assert.equal($("applyStudio").hidden, true);
+
+  // Ready: the status says what to do, the two lists are Higgsfield's own words, and 套用分鏡 is there.
+  state.status = STUDIO_READY;
+  await timers.fire();
+  await popup.settle();
+  assert.equal($("studioStatus").textContent, describeStudioStatus(STUDIO_READY));
+  assert.equal($("studioCast").hidden, false);
+  assert.deepEqual($("studioCharacters").children.map((row) => row.children.map((cell) => cell.textContent)), [["林", "三十多歲的瘦高男子，灰色羊毛大衣。"], ["Mei"]]);
+  assert.equal($("studioPlan").hidden, false);
+  assert.deepEqual($("studioEpisodes").children.map((row) => row.children.map((cell) => cell.textContent)), [["1. 風起"], ["2. ep-2"]]);
+  assert.equal($("applyStudio").hidden, false);
+  assert.equal($("studioPreview").hidden, true, "nothing to confirm until 套用分鏡 was pressed");
+  // The asking stops: no timer is left, and nothing was applied.
+  assert.equal(timers.pending.size, 0);
+  assert.deepEqual(paths(popup, "/studio"), ["POST /studio/start", "GET /studio/status", "GET /studio/status", "GET /studio/status"]);
+
+  // 在 Studio 開啟: the project's address, in a tab.
+  await $("openStudio").fire("click");
+  assert.deepEqual(popup.tabs, [{ url: STUDIO_URL }]);
+
+  // What is kept of the project: its ids and its address — the text is in ①'s own draft and nowhere else, and there is nothing of a plan.
+  assert.deepEqual(popup.storage.studioProject, { projectId: "proj-1", base: BASE, breakdownId: "bd-1", studioUrl: STUDIO_URL });
+  assert.equal(JSON.stringify(popup.storage.studioProject).includes("夜色"), false);
+  assert.deepEqual(Object.keys(popup.storage).sort(), ["mainText", "studioProject"]);
+
+  // Through all of it: no scene plan was asked of anyone — not the server's LLM, not the mechanical cut, not the model in the browser — and nothing was generated here.
+  assert.deepEqual(legacyAsks(popup), []);
+  assert.deepEqual(strayRequests(popup), []);
+  assert.equal(popup.requests.some(({ path }) => path === "/split" || path === "/split-lazy"), false);
+  assert.deepEqual([popup.browser.asked.length, popup.browser.documents.length, popup.browser.contexts.length], [0, 0, 0]);
+});
+
+test("brief 027, 製作影片 sends nothing it should not: no text, too much text, or no login — the settings open on the login instead", async (t) => {
+  const account = { authenticated: false };
+  const popup = await openPanel("studio-refuse", {}, studioServer(account), handTimers().globals);
+  t.after(popup.close);
+  const { $ } = popup;
+
+  await $("makeVideo").fire("click");
+  assert.equal($("studioStatus").textContent, "錯誤：請先抓取或貼上文字");
+  $("mainText").value = "x".repeat(STUDIO_MAX_CHARS + 1);
+  await $("mainText").fire("input");
+  assert.equal($("textCount").textContent, "500001 字（超過上限 500000 字）");
+  await $("makeVideo").fire("click");
+  assert.equal($("studioStatus").textContent, "錯誤：文字有 500001 字，超過 Higgsfield Studio 的上限 500000 字");
+  assert.deepEqual(popup.requests.map(({ path }) => path), ["/health"], "neither reached the server");
+
+  // A text, but no login: the settings open on 用 Higgsfield 登入 and say why. Nothing is handed over.
+  $("mainText").value = "第一章\n\n夜色很深。";
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  assert.equal($("settingsView").hidden, false);
+  assert.equal($("settingsNotice").textContent, STUDIO_NEEDS_LOGIN);
+  assert.equal($("settingsNotice").hidden, false);
+  assert.equal(paths(popup, "/studio").length, 0);
+  assert.equal($("makeVideo").disabled, false);
+
+  // Logged in now: the same press goes through.
+  account.authenticated = true;
+  await $("closeSettings").fire("click");
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  assert.deepEqual(paths(popup, "/studio"), ["POST /studio/start", "GET /studio/status"]);
+  assert.deepEqual(legacyAsks(popup), []);
+});
+
+test("brief 027, 套用分鏡 only looks; 確認套用 is the one press that applies — and it is not there until the preview was shown", async (t) => {
+  const timers = handTimers();
+  const account = { authenticated: true };
+  const state = { status: STUDIO_READY };
+  const popup = await openPanel("studio-apply", { mainText: "第一章\n\n夜色很深。" }, studioServer(account, state), timers.globals);
+  t.after(popup.close);
+  const { $ } = popup;
+  const applies = () => popup.requests.filter(({ path }) => path === "/studio/apply").map(({ body }) => body);
+
+  // Before there is a breakdown, and before 套用分鏡 was pressed, 確認套用 does nothing at all.
+  await $("confirmApply").fire("click");
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  assert.equal($("applyStudio").hidden, false);
+  await $("confirmApply").fire("click");
+  await popup.settle();
+  assert.deepEqual(applies(), [], "no preview was shown: nothing to confirm");
+
+  // 套用分鏡: one request without `confirm` — the server reads the preview and applies nothing.
+  await $("applyStudio").fire("click");
+  await popup.settle();
+  assert.deepEqual(applies(), [{ projectId: "proj-1", breakdownId: "bd-1" }]);
+  assert.equal($("studioPreview").hidden, false);
+  assert.equal($("studioPreviewText").textContent, describeStudioPreview(STUDIO_PREVIEW));
+  assert.equal($("applyStatus").textContent, "還沒有套用：請看過上面的內容，確定後按「確認套用」。");
+  // Pressed again, it looks again — still nothing applied.
+  await $("applyStudio").fire("click");
+  await popup.settle();
+  assert.deepEqual(applies().map((body) => body.confirm), [undefined, undefined]);
+
+  // 確認套用: the one request that says confirm: true, for the same project and breakdown.
+  await $("confirmApply").fire("click");
+  await popup.settle();
+  assert.deepEqual(applies().at(-1), { projectId: "proj-1", breakdownId: "bd-1", confirm: true });
+  assert.equal(applies().filter((body) => body.confirm === true).length, 1);
+  assert.equal($("applyStatus").textContent, "已套用分鏡。接下來請按「在 Studio 開啟」：影片的生成和下載都在 Higgsfield 的 Studio 裡進行。");
+  assert.equal($("studioPreview").hidden, true, "applied: nothing is left to confirm");
+  // A second press of 確認套用 does not apply a second time.
+  await $("confirmApply").fire("click");
+  await popup.settle();
+  assert.equal(applies().filter((body) => body.confirm === true).length, 1);
+
+  // The server refuses: said in the apply line, and nothing claims to be applied.
+  state.apply = () => [409, { error: "this breakdown is not one GET /studio/status has reported as ready for the project: nothing was previewed or applied" }];
+  await $("applyStudio").fire("click");
+  await popup.settle();
+  assert.equal($("applyStatus").textContent, "錯誤：this breakdown is not one GET /studio/status has reported as ready for the project: nothing was previewed or applied");
+  // A server that answers a confirmed request without saying it applied is not taken at its word.
+  state.apply = () => [200, { applied: false, preview: STUDIO_PREVIEW }];
+  await $("applyStudio").fire("click");
+  await popup.settle();
+  await $("confirmApply").fire("click");
+  await popup.settle();
+  assert.equal($("applyStatus").textContent, "錯誤：server 沒有回報已套用");
+  // Nothing was generated, quoted or bought anywhere in this.
+  assert.deepEqual(legacyAsks(popup), []);
+  assert.deepEqual([...new Set(popup.requests.map(({ path }) => path))], ["/health", "/auth/status", "/studio/start", "/studio/status", "/studio/apply"]);
+});
+
+test("brief 027, a breakdown that fails, a start the server refuses, and an address that may not be opened: each is said, and nothing is offered that cannot be done", async (t) => {
+  const timers = handTimers();
+  const account = { authenticated: true };
+  const state = { status: { status: "failed", characters: [], episodes: [], breakdownId: "bd-1", error: "the script has no dialogue" }, studioUrl: "http://higgsfield.example/studio/proj-1" };
+  const popup = await openPanel("studio-fail", { mainText: "第一章" }, studioServer(account, state), timers.globals);
+  t.after(popup.close);
+  const { $ } = popup;
+
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  assert.equal($("studioStatus").textContent, "Higgsfield 的分鏡失敗了：the script has no dialogue。可以修改文字後重新交給 Higgsfield Studio（會建立新的專案）。");
+  assert.equal($("applyStudio").hidden, true, "a failed breakdown is not one to apply");
+  // The address the server gave is plain http: it is not opened, and there is no button for it.
+  assert.equal($("openStudio").hidden, true);
+  assert.equal($("studioActions").hidden, true);
+  await $("openStudio").fire("click");
+  assert.deepEqual(popup.tabs, []);
+  assert.equal(popup.storage.studioProject.studioUrl, "");
+  assert.equal(timers.pending.size, 0, "failed is an end: the asking stops");
+
+  // The server refuses the hand-over: its reason, in red — and the project of before stays what is on record.
+  state.start = () => [502, { error: "the selected workspace could not be read: higgsfield-mcp: no workspace is selected in the Higgsfield account" }];
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  assert.equal($("studioStatus").textContent, "錯誤：the selected workspace could not be read: higgsfield-mcp: no workspace is selected in the Higgsfield account");
+  assert.equal(popup.storage.studioProject.projectId, "proj-1");
+  assert.equal($("makeVideo").disabled, false);
+  // A server from before brief 027 has no such route: said as what it is.
+  state.start = () => [404, { error: "not found" }];
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  assert.equal($("studioStatus").textContent, "錯誤：not found");
+  assert.deepEqual(legacyAsks(popup), []);
+});
+
+test("brief 027, the panel reopened: the last project is looked at again — and a project the server no longer holds is said to be gone, with its address in Studio still there", async (t) => {
+  const timers = handTimers();
+  const account = { authenticated: true };
+  const state = {};
+  const stored = { mainText: "第一章", studioProject: { projectId: "proj-1", base: BASE, breakdownId: "bd-1", studioUrl: STUDIO_URL } };
+  const popup = await openPanel("studio-resume", stored, studioServer(account, state), timers.globals);
+  t.after(popup.close);
+  const { $ } = popup;
+
+  // On opening: is the server there, and how the breakdown stands. Nothing is handed over again.
+  assert.deepEqual(popup.requests.map(({ method, path }) => `${method} ${path}`).sort(), ["GET /health", "GET /studio/status"]);
+  assert.equal(popup.requests.find(({ path }) => path === "/studio/status").search, "?project=proj-1");
+  assert.equal($("studioStatus").textContent, "Higgsfield 正在讀全文、整理角色和分集…（pending，已等 0 秒）");
+  assert.equal($("openStudio").hidden, false);
+  state.status = STUDIO_READY;
+  await timers.fire();
+  await popup.settle();
+  assert.equal($("applyStudio").hidden, false);
+  assert.equal($("studioCharacters").children.length, 2);
+  popup.close();
+
+  // The server was restarted, or the login changed: it does not know the project any more.
+  const gone = await openPanel("studio-gone", stored, studioServer(account, { poll: () => [404, { error: "unknown Studio project" }] }), handTimers().globals);
+  t.after(gone.close);
+  assert.equal(gone.$("studioStatus").textContent, STUDIO_GONE);
+  assert.equal(gone.$("applyStudio").hidden, true, "nothing the server does not hold can be applied");
+  assert.equal(gone.$("studioCast").hidden, true);
+  assert.equal(gone.$("openStudio").hidden, false, "the project itself is still at Higgsfield");
+  await gone.$("openStudio").fire("click");
+  assert.deepEqual(gone.tabs, [{ url: STUDIO_URL }]);
+  assert.equal(paths(gone, "/studio").length, 1, "asked once, not in a loop");
+
+  // Logged out on the server: said as that, and the asking stops.
+  const out = await openPanel("studio-loggedout", stored, studioServer(account, { poll: () => [401, { error: "請先登入 Higgsfield" }] }), handTimers().globals);
+  t.after(out.close);
+  assert.equal(out.$("studioStatus").textContent, "錯誤：請先登入 Higgsfield");
+  assert.equal(paths(out, "/studio").length, 1);
+
+  // What was stored for a project is ids and an https address: anything else is not brought back.
+  for (const bad of [{ projectId: "", base: BASE }, { projectId: 7, base: BASE }, { base: BASE }, "proj-1", null]) {
+    const none = await openPanel(`studio-bad-${JSON.stringify(bad).length}`, { studioProject: bad }, studioServer(account), handTimers().globals);
+    assert.deepEqual(none.requests.map(({ path }) => path), ["/health"], JSON.stringify(bad));
+    none.close();
+  }
+  const unsafe = await openPanel("studio-unsafe", { studioProject: { projectId: "proj-1", base: BASE, studioUrl: "javascript:alert(1)" } }, studioServer(account, { status: STUDIO_READY }), handTimers().globals);
+  t.after(unsafe.close);
+  assert.equal(unsafe.$("openStudio").hidden, true);
+  await unsafe.$("openStudio").fire("click");
+  assert.deepEqual(unsafe.tabs, []);
+});
+
+test("brief 027, another text handed over while the first is still being read: the panel follows the new project, and the old one's answers change nothing", async (t) => {
+  const timers = handTimers();
+  const account = { authenticated: true };
+  const state = {};
+  const popup = await openPanel("studio-again", { mainText: "第一章" }, studioServer(account, state), timers.globals);
+  t.after(popup.close);
+  const { $ } = popup;
+
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  assert.equal(popup.storage.studioProject.projectId, "proj-1");
+  $("mainText").value = "第二章";
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  // A new project, with a key and a name of its own on the server's side; the panel now keeps this one.
+  assert.equal(popup.storage.studioProject.projectId, "proj-2");
+  assert.deepEqual(popup.requests.filter(({ path }) => path === "/studio/start").map(({ body }) => body), [{ text: "第一章", name: "第一章" }, { text: "第二章", name: "第二章" }]);
+  // Both waits are still on the clock; when the old one wakes it asks once more and lets go — it shows nothing.
+  assert.equal(timers.pending.size, 2);
+  const [[first, old]] = timers.pending;
+  timers.pending.delete(first);
+  state.status = STUDIO_READY;
+  await old.run();
+  await popup.settle();
+  assert.equal($("applyStudio").hidden, true, "the answer for the project before is not this project's");
+  assert.equal(timers.pending.size, 1);
+  await timers.fire();
+  await popup.settle();
+  assert.equal($("applyStudio").hidden, false);
+  assert.equal(popup.requests.filter(({ path }) => path === "/studio/status").at(-1).search, "?project=proj-2");
+});
+
+test("brief 027, ① is as it was: the Studio panel grabs the page beside it, and keeps the text — and the server's address — in storage", async (t) => {
+  const scripting = { executeScript: async () => [{ result: "第一章　夜色很深。" }] };
+  const permissions = { request: async () => true };
+  const popup = await openPanel("studio-grab", {}, studioServer({ authenticated: false }), {}, { scripting, permissions, activeTab: { id: 7, url: "https://novel.example/book/1/ch/3" } });
+  t.after(popup.close);
+  const { $ } = popup;
+  await $("grabFull").fire("click");
+  assert.equal($("mainText").value, "第一章　夜色很深。");
+  assert.equal($("grabStatus").textContent, "已抓取 9 字");
+  assert.equal($("textCount").textContent, "9 字");
+  assert.equal(popup.storage.mainText, "第一章　夜色很深。");
+  // The address of the server is the one other thing it keeps; a server on another machine is said, without a word of a credential.
+  $("serverUrl").value = "http://192.168.1.20:8787";
+  await $("serverUrl").fire("input");
+  assert.equal(popup.storage.serverUrl, "http://192.168.1.20:8787");
+  assert.equal($("serverHost").hidden, false);
+  assert.equal($("serverHost").textContent, "Server：192.168.1.20:8787 — 文字會送到這台主機；Higgsfield 登入只支援和瀏覽器同一台機器上的 server");
+  assert.deepEqual(Object.keys(popup.storage).sort(), ["mainText", "serverUrl"]);
+  assert.deepEqual(legacyAsks(popup), []);
 });
 
 test("these tests never used the real fetch", () => {

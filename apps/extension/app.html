@@ -10,7 +10,7 @@
   h1 { font-size: 16px; margin: 0; }
   h2 { font-size: 14px; margin: 0 0 6px; display: flex; align-items: center; gap: 6px; }
   label, .label { display: block; margin-top: 10px; }
-  input, select, textarea { display: block; width: 100%; box-sizing: border-box; font: inherit; padding: 4px; }
+  input, textarea { display: block; width: 100%; box-sizing: border-box; font: inherit; padding: 4px; }
   textarea { min-height: 96px; resize: vertical; }
   button { font: inherit; padding: 4px 10px; }
   #openSettings { padding: 2px 8px; font-size: 16px; line-height: 1.2; }
@@ -18,12 +18,8 @@
   .step { display: inline-flex; width: 20px; height: 20px; align-items: center; justify-content: center;
           border-radius: 50%; background: #222; color: #fff; font-size: 12px; }
   .row { display: flex; gap: 6px; align-items: center; margin-top: 6px; }
-  .row input, .row select, .grow { flex: 1; min-width: 0; }
+  .row input, .grow { flex: 1; min-width: 0; }
   .row button { white-space: nowrap; }
-  .pair { display: flex; gap: 8px; }
-  .pair > label, .pair > div { flex: 1; min-width: 0; }
-  /* A display, not a field to type in (brief 023: the clip length follows each scene's text). */
-  input[readonly] { background: #f4f4f4; color: #555; cursor: default; }
   .note { color: #666; font-size: 12px; margin-top: 4px; }
   .error { color: #b00020; }
   .bar { margin-top: 8px; padding: 6px 8px; border-radius: 6px; overflow-wrap: anywhere; }
@@ -31,63 +27,34 @@
   .bar.warn { background: #fff4d6; color: #6b4e00; }
   .bar button { margin-left: 6px; }
   .primary { margin-top: 10px; width: 100%; padding: 6px; font-weight: 600; }
-  .check { display: flex; align-items: center; gap: 6px; margin-top: 0; }
-  .check input { width: auto; display: inline-block; }
   #textCount { text-align: right; margin-top: 0; }
-  #notes { min-height: 48px; }
-  #grabStatus, #status, #cost, #chapterStatus, #healthResult { margin-top: 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
-  video { display: block; margin-top: 10px; width: 100%; }
-  #result a, #chapterResult a { display: inline-block; margin-top: 6px; }
-  details { margin-top: 8px; }
-  summary { cursor: pointer; }
-  #confirm { margin-top: 10px; padding: 8px; border-radius: 6px; background: #f2f6ff; }
-  #planHeader { font-weight: 600; }
-  #confirm .primary { margin-top: 6px; }
-  #regenerateAll { margin-top: 6px; width: 100%; padding: 6px; }
-  .scene { margin-top: 10px; padding-top: 8px; border-top: 1px dashed #ddd; }
-  .scene-head { display: flex; gap: 6px; align-items: baseline; justify-content: space-between; }
-  .scene-title { font-weight: 600; overflow-wrap: anywhere; }
-  .scene textarea { min-height: 64px; margin-top: 4px; }
-  .scene-status { margin-top: 2px; white-space: pre-wrap; overflow-wrap: anywhere; }
-  .scene-source { margin-top: 3px; font-size: 0.85em; opacity: 0.72; white-space: pre-wrap; overflow-wrap: anywhere; }
-  .scene-status a { margin-left: 6px; }
-  .saved { margin-top: 2px; min-height: 22px; }
-  .saved .note { margin-top: 0; }
-  .saved button { padding: 0 8px; font-size: 12px; }
-  #accountStatus, #characterStatus { margin-top: 0; overflow-wrap: anywhere; }
-  #creditsNote { margin-top: 2px; }
-  /* The character bible of a storyboard (brief 024): read before anything is generated. */
-  #styleBlock { margin-top: 10px; padding: 8px; border-radius: 6px; background: #f7f3ea; }
-  #styleBlock .label { margin-top: 0; font-weight: 600; }
-  #planStyle { margin-top: 2px; white-space: pre-wrap; overflow-wrap: anywhere; }
-  #characterFile { width: auto; flex: 1; }
-  /* The characters of a storyboard and their reference images (brief 025): made on request, shown small. */
-  #castBlock { margin-top: 10px; padding: 8px; border-radius: 6px; background: #eef5ee; }
-  #castBlock .label { margin-top: 0; font-weight: 600; }
-  .cast { display: flex; gap: 8px; align-items: flex-start; margin-top: 6px; }
-  .cast > div { flex: 1; min-width: 0; }
-  .cast img { flex: none; height: 72px; max-width: 96px; border-radius: 4px; object-fit: cover; }
+  #grabStatus, #studioStatus, #applyStatus, #healthResult { margin-top: 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  #accountStatus { margin-top: 0; overflow-wrap: anywhere; }
+  /* What Higgsfield wrote of the text (brief 027): its characters and its episodes, read before anything is applied. */
+  #studioCast, #studioPlan { margin-top: 10px; padding: 8px; border-radius: 6px; background: #eef5ee; }
+  #studioPlan { background: #f7f3ea; }
+  #studioCast .label, #studioPlan .label, #studioPreview .label { margin-top: 0; font-weight: 600; }
+  .studio-row { margin-top: 6px; }
   .cast-name { font-weight: 600; }
-  .cast .note { margin-top: 0; }
-  #makeCast { margin-top: 8px; }
-  #castStatus { white-space: pre-wrap; overflow-wrap: anywhere; }
+  /* What applying would create, and the one button that applies it. */
+  #studioPreview { margin-top: 10px; padding: 8px; border-radius: 6px; background: #f2f6ff; }
+  #studioPreviewText { margin-top: 2px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  #studioPreview .primary { margin-top: 6px; }
   /* The side panel (brief 022): about 400 px wide, as tall as the window. One column, nothing
      wider than the panel, a text area with room to read in, and buttons that wrap, not run off. */
   @media (max-width: 480px) {
     body { max-width: none; padding: 10px; }
     .card { padding: 8px; }
     .row { flex-wrap: wrap; }
-    .row input, .row select, .grow { flex: 1 1 120px; }
+    .row input, .grow { flex: 1 1 120px; }
     .row button { flex: 0 0 auto; }
-    .pair { flex-direction: column; gap: 0; }
-    .scene-head { flex-wrap: wrap; }
     #mainText { min-height: 180px; }
     button { min-height: 28px; }
-    input, select, textarea, video { max-width: 100%; }
+    input, textarea { max-width: 100%; }
   }
 </style>
 </head>
-<body>
+<body data-page="studio">
 <header>
   <h1>ViVid</h1>
   <button id="openSettings" type="button" title="設定" aria-label="設定">⚙</button>
@@ -114,49 +81,28 @@
 
   <section class="card">
     <h2><span class="step">2</span>製作影片</h2>
-    <label class="check"><input id="quickSingle" type="checkbox"> 快速單支</label>
-    <div id="modeNote" class="note"></div>
-    <details id="videoAdvanced">
-      <summary>進階</summary>
-      <label for="notes">補充說明</label>
-      <textarea id="notes"></textarea>
-      <div class="note">可選：風格、角色特徵、重點…。只用在「快速單支」；整章的分鏡不會用到。</div>
-    </details>
-    <div id="estimate" class="note"></div>
-    <button id="makeVideo" type="button" class="primary">製作影片</button>
-
-    <div id="singleArea" hidden>
-      <div id="status"></div>
-      <div id="cost"></div>
-      <div id="result"></div>
+    <div id="studioNote" class="note">按下後，上面的整篇文字會原封不動交給 Higgsfield Studio（最多 500000 字）：由 Higgsfield 自己讀全文，整理出角色和分集。ViVid 不會先切段，也不會加上任何自己的 prompt 或角色設定。影片的生成和下載都在 Higgsfield 的 Studio 裡進行：這個面板不生成影片，也沒有下載。需要先在設定登入 Higgsfield；每按一次都會在登入的帳號裡建立一個新的 Studio 專案，費用以 Higgsfield 帳單為準。</div>
+    <button id="makeVideo" type="button" class="primary">交給 Higgsfield Studio（全文）</button>
+    <div id="studioStatus"></div>
+    <div id="studioCast" hidden>
+      <div class="label">角色（Higgsfield 整理的）</div>
+      <div id="studioCharacters"></div>
     </div>
-    <div id="chapterArea">
-      <div id="styleBlock" hidden>
-        <div class="label">角色設定（每鏡會重複這些描述）</div>
-        <div id="planStyle"></div>
-        <div class="note">LLM 從全文整理出來的整體畫風和每個角色的外觀。生成前請先看過；要改某一段的描述，展開下面的「分鏡」直接改那一段的 prompt。</div>
-      </div>
-      <div id="castBlock" hidden>
-        <div class="label">角色圖（可選）</div>
-        <div id="castList"></div>
-        <button id="makeCast" type="button">產生角色圖</button>
-        <div id="castStatus" class="note"></div>
-        <div class="note">按下後，Higgsfield 會替每個角色產生一張參考圖：這會花登入帳號的 Higgsfield credits（張數就是按鈕上的數字；費用以 Higgsfield 帳單為準，ViVid 不會替你加購）。需要先在設定登入 Higgsfield。產生後，生成影片時角色出現的段落會帶上他的圖，讓各段的臉保持一致；沒有出現在任何一段的角色不會產生圖。不產生也可以直接按「開始生成」：各段仍然只靠 prompt 裡的文字描述角色。圖只由 server 記在記憶體裡，登出或 server 重新啟動後要重新產生；縮圖直接從 Higgsfield 給的圖片網址載入。</div>
-      </div>
-      <div id="confirm" hidden>
-        <div id="planHeader"></div>
-        <div id="creditsNote" class="note"></div>
-        <button id="startBatch" type="button" class="primary">開始生成</button>
-        <button id="regenerateAll" type="button" hidden>全部重生</button>
-        <div id="regenerateAllNote" class="note" hidden>只重送失敗的段落，成功的片段不動。被 ip_detected（偵測到受保護的角色或作品）擋下的 prompt，原樣重送通常會再被擋：請先展開「分鏡」改寫那一段，再按「全部重生」。ViVid 不會替你改寫。</div>
-      </div>
-      <details id="planDetails" hidden>
-        <summary>分鏡（可編輯）</summary>
-        <div id="plan"></div>
-      </details>
-      <div id="chapterStatus"></div>
-      <div id="chapterResult"></div>
+    <div id="studioPlan" hidden>
+      <div class="label">分集（Higgsfield 整理的）</div>
+      <div id="studioEpisodes"></div>
     </div>
+    <div id="studioActions" class="row" hidden>
+      <button id="openStudio" type="button" hidden>在 Studio 開啟</button>
+      <button id="applyStudio" type="button" hidden>套用分鏡</button>
+    </div>
+    <div id="studioPreview" hidden>
+      <div class="label">套用後 Higgsfield 會建立的內容</div>
+      <div id="studioPreviewText"></div>
+      <button id="confirmApply" type="button" class="primary">確認套用</button>
+      <div class="note">「套用分鏡」只會先讀出上面這份內容，不會套用；按下「確認套用」才會把分鏡套用到 Studio 專案。ViVid 不會自動套用，也不會替你加購 credits。套用後請按「在 Studio 開啟」，在 Higgsfield 的 Studio 裡生成和下載影片。</div>
+    </div>
+    <div id="applyStatus"></div>
   </section>
 </div>
 
@@ -181,72 +127,8 @@
       <button id="accountLogin" type="button">用 Higgsfield 登入</button>
       <button id="accountLogout" type="button" hidden>登出</button>
     </div>
-    <div id="accountNote" class="note">登入會在新分頁開啟 Higgsfield 的授權頁；完成後回到這裡，狀態會變成「已登入」。已登入時，按「製作影片」就直接用這個帳號生成，不需要 API 憑證：沒有指定模型時，模型由 Higgsfield 自動選擇（解析度設定不適用），整章的分鏡會一次送出（每次最多 12 段），費用以 Higgsfield 帳單為準。登入資料（token）只放在 Server URL 那台 server 的記憶體裡：不會進到瀏覽器，也不會寫進磁碟，server 重新啟動後要重新登入。只支援和瀏覽器同一台機器上的 server（http://127.0.0.1:8787）。</div>
+    <div id="accountNote" class="note">登入會在新分頁開啟 Higgsfield 的授權頁；完成後回到這裡，狀態會變成「已登入」。已登入時，按「交給 Higgsfield Studio（全文）」就會用這個帳號建立 Studio 專案。登入資料（token）只放在 Server URL 那台 server 的記憶體裡：不會進到瀏覽器，也不會寫進磁碟，server 重新啟動後要重新登入；登出、重新登入或 server 重新啟動後，server 也不再記得之前建立的 Studio 專案（專案本身還在 Higgsfield）。只支援和瀏覽器同一台機器上的 server（http://127.0.0.1:8787）。</div>
   </div>
-
-  <div id="higgsfieldTools">
-    <label for="higgsfieldModel">模型（用帳號生成時）</label>
-    <select id="higgsfieldModel">
-      <option value="auto" selected>auto（由 Higgsfield 自動選擇）</option>
-    </select>
-    <div id="higgsfieldModelNote" class="note">登入後，開啟設定時會載入這個帳號可以用的影片模型。</div>
-    <div class="label">角色參考圖（可選，用帳號生成時）</div>
-    <div class="row">
-      <input id="characterFile" type="file" accept="image/*">
-      <button id="characterRemove" type="button" hidden>移除</button>
-    </div>
-    <div id="characterStatus" class="note">尚未上傳</div>
-    <label class="check"><input id="useCharacter" type="checkbox"> 生成時使用角色參考圖</label>
-    <div class="note">只能上傳一張圖片（image/*，最多 10 MB）。圖片經由 Server URL 那台 server 交給 Higgsfield；server 只在記憶體裡記住 Higgsfield 回傳的媒體代號，不把圖片寫進磁碟，登出或 server 重新啟動後要重新上傳。模型和角色參考圖只在已登入時使用；用 API 憑證生成時不適用。</div>
-  </div>
-
-  <div id="higgsfieldKeyField">
-    <label for="higgsfieldKey">Higgsfield API 憑證（keyId:secret，沒有登入時使用）</label>
-    <input id="higgsfieldKey" type="password" autocomplete="off" spellcheck="false" placeholder="KEY_ID:KEY_SECRET">
-    <div class="row saved">
-      <span id="higgsfieldKeySaved" class="note grow"></span>
-      <button id="higgsfieldKeyClear" type="button" hidden>清除</button>
-    </div>
-    <div id="higgsfieldNote" class="note">備用：已登入 Higgsfield 帳號時不需要填，填了也不會使用（要改用憑證，請先登出）。Higgsfield（Wan 3.0 文字轉影片）：把 key id 和 key secret 用冒號接成一個字串貼上（keyId:secret）。憑證只由 Server URL 那台 server 送給 Higgsfield，瀏覽器不會直接呼叫 Higgsfield。每段 2–30 秒，解析度 480p／720p／1080p。費用以 Higgsfield 帳單為準。</div>
-  </div>
-
-  <div id="engineBlock">
-    <label for="splitEngine">分鏡引擎</label>
-    <select id="splitEngine">
-      <option value="webgpu" selected>瀏覽器 WebGPU（推薦、免安裝）</option>
-      <option value="local">本機 LLM（進階）</option>
-    </select>
-    <div id="engineNote" class="note">瀏覽器 WebGPU：整章的分鏡由 ViVid 在瀏覽器裡執行的小模型（Qwen2.5 1.5B）來寫，不用安裝任何東西、不需要 key，也不經過 server 上的 LLM。第一次按「製作影片」時會從網路下載約 1 GB 的模型，存進瀏覽器的快取，之後不用再下載；下載和載入的進度會顯示在「製作影片」下面，載入完成之前模型還不能用。需要支援 WebGPU 的瀏覽器和顯示卡；文字越長，需要的顯示卡記憶體越多，太長的文字這個模型讀不完。這個模型很小，分鏡和角色設定的品質比不上 7B 的本機模型：生成前請看過角色設定和各段的 prompt，不合適就直接改。不能用 WebGPU、模型載入失敗或回覆不能用時，會直接顯示錯誤，不會改用別的方式切段；那時可以在這裡改選「本機 LLM（進階）」，用下面「分鏡：本機 LLM」的設定。</div>
-  </div>
-
-  <div id="llmBlock">
-    <div class="label">分鏡：本機 LLM</div>
-    <label for="llmBaseUrl">Base URL</label>
-    <input id="llmBaseUrl" type="url" autocomplete="off" spellcheck="false" value="http://127.0.0.1:11434/v1">
-    <label for="llmModel">Model</label>
-    <input id="llmModel" type="text" autocomplete="off" spellcheck="false" value="qwen2.5:7b-instruct">
-    <div id="llmNote" class="note">上面的分鏡引擎選「本機 LLM（進階）」時，整章的分鏡由這個 LLM 來寫：它先讀完全文、整理出角色設定（整體畫風和每個角色的外觀），再替每一段寫一個畫面 prompt，並在每一段重複同一個角色的描述，讓各段的人物保持一致。段數由 LLM 決定（3–12 段）。LLM 必須在這台機器上（和 ViVid server 同一台）：Base URL 只接受 http://127.0.0.1 或 http://localhost，不需要 key，也不會送出任何 key。Model 填這個 LLM server 認得的代號，而且模型要先下載好、正在執行（例如 Ollama：先 ollama pull 那個模型，並讓 Ollama 保持開著）；第一次載入可能要幾分鐘。連不上、逾時或回覆不能用時，會直接顯示錯誤，不會改用別的方式切段。</div>
-    <div id="matureNote" class="note">18+ 內容：LLM 會把性、裸露和血腥暴力的段落改成含蓄的畫面或略過，不照原文描寫。即使如此，Higgsfield 的內容審核仍可能拒絕某一段（被拒絕的片段不計費）；那一段可以展開「分鏡」改寫後再重生。</div>
-  </div>
-  <div class="note">Higgsfield 憑證以明文存在這個瀏覽器（chrome.storage.local），而且沒有登入時每次生成都會送到上面的 Server URL。畫面上遮住只是不讓旁人看到，不是加密。</div>
-
-  <details id="settingsAdvanced">
-    <summary>進階（秒數與解析度）</summary>
-    <div class="pair">
-      <div>
-        <label for="duration">每段秒數（自動）</label>
-        <input id="duration" type="text" value="自動" readonly>
-        <div id="durationNote" class="note">依每段字數決定，2–30 秒</div>
-      </div>
-      <label>解析度
-        <select id="resolution">
-          <option value="480p" selected>480p</option>
-          <option value="720p">720p</option>
-          <option value="1080p">1080p</option>
-        </select>
-      </label>
-    </div>
-  </details>
 </div>
 <script type="module" src="popup.js"></script>
 </body>
