@@ -16,7 +16,9 @@ export const HIGGSFIELD_MCP_DEFAULTS = {
 export const HIGGSFIELD_MCP_PROTOCOL_VERSION = "2025-06-18";
 
 const CLIENT_INFO = { name: "vivid", version: "0.0.0" };
-const DEFAULT_TIMEOUT_MS = 30 * 1000;
+// The first call also opens an MCP session (initialize + initialized + the tool call). A fresh
+// login on a cold connection took longer than 30 s on the owner's machine — false "no answer".
+const DEFAULT_TIMEOUT_MS = 60 * 1000;
 /** `generate_video` is given longer: giving up on it leaves a generation nobody holds a handle to. */
 const DEFAULT_SUBMIT_TIMEOUT_MS = 120 * 1000;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
