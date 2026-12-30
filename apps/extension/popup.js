@@ -20,6 +20,8 @@ import {
   ACCOUNT_MODEL_AUTO,
   AUTH_POLL_MS,
   AUTH_WAIT_MS,
+  CAST_GONE,
+  CAST_NEEDS_LOGIN,
   DEFAULT_SERVER_URL,
   HIGGSFIELD_COST_NOTE,
   MAX_COST_POLLS,
@@ -34,6 +36,8 @@ import {
   batchVideoUrl,
   buildBodyFor,
   buildQuoteBody,
+  castButton,
+  castPlan,
   characterProblem,
   characterStatus,
   clipText,
@@ -42,6 +46,8 @@ import {
   createBatch,
   creditBalance,
   describeAccount,
+  describeCastResult,
+  describeCastScenes,
   describeCharacter,
   describeCredits,
   describeDurations,
@@ -51,18 +57,23 @@ import {
   getBatch,
   getJob,
   health,
+  heldCharacterImages,
   hostPattern,
   loginRedirectProblem,
   logout,
+  makeCharacterImage,
   maskKey,
   modelOptions,
   pageTarget,
+  planCharacters,
   pollUntilDone,
   promptMaxFor,
   quoteCredits,
   regenerateScene,
   remoteHost,
   removeCharacter,
+  sceneCast,
+  sceneCharacters,
   splitText,
   startLogin,
   stitchBatch,
@@ -90,7 +101,8 @@ const SINGLE_TIMEOUT_MS = 10 * 60 * 1000;
 const SAVE_DELAY_MS = 300;
 /**
  * State kept in `chrome.storage.local` next to the fields of `PERSISTED`: the scene plan with
- * its character bible and its batch, and the last single clip. No key is ever part of these.
+ * its character bible, its characters (and for which of them an image was made — the names, no
+ * image) and its batch, and the last single clip. No key is ever part of these.
  */
 const CHAPTER_KEY = "chapterDraft";
 const SINGLE_KEY = "singleJob";
@@ -228,6 +240,7 @@ function showMain() {
   $("mainView").hidden = false;
   refreshMain();
   refreshCredits(); // the model or the login may have changed
+  syncCast(); // and with the login, the character images the server holds
   if (serverUrl() !== checkedUrl) {
     checkHealth();
   }
@@ -886,6 +899,19 @@ const chapter = {
    * what Higgsfield gets is each scene's own prompt, which repeats them. `""` when there is none.
    */
   style: "",
+  /**
+   * The plan's recurring characters as a list (brief 025), `[{ name, description }]` — `[]` for a
+   * plan whose LLM listed none. Each scene has `characters`, the names of those seen in it.
+   */
+  characters: [],
+  /** The names of the characters this plan had an image made for. Kept with the plan; the images are not. */
+  cast: [],
+  /**
+   * Those images as the server holds them now, name → address (`syncCast`): what a thumbnail
+   * shows, and what decides whether a scene sends a character's name. Never stored — the server
+   * forgets its images with the login, and only it knows what it still has.
+   */
+  images: new Map(),
   /** Whether a plan has been made (it may since have been emptied by deleting its scenes). */
   planned: false,
   /** The batch being generated, and the server it lives on. `""` while there is only a plan. */
@@ -916,15 +942,21 @@ function showDurationNote() {
   show($(`${DURATION_ID}Note`), describeDurations(chapter.planned ? chapter.scenes : []));
 }
 
-/** The plan and its batch survive the popup closing: the prompts, the character bible (when there is one), the batch id, each scene's id. */
+/**
+ * The plan and its batch survive the popup closing: the prompts, the character bible (when there
+ * is one), the batch id, each scene's id — and, for a plan that lists its characters (brief 025),
+ * that list, each scene's names and the names an image was made for.
+ */
 function saveChapter() {
   if (!chapter.planned) {
     storeRemove(CHAPTER_KEY);
     return;
   }
   storeSet(CHAPTER_KEY, {
-    scenes: chapter.scenes.map((scene) => ({ title: scene.title, prompt: scene.prompt, id: scene.id ?? "" })),
+    scenes: chapter.scenes.map((scene) => ({ title: scene.title, prompt: scene.prompt, id: scene.id ?? "", ...(scene.characters.length === 0 ? {} : { characters: scene.characters }) })),
     ...(chapter.style === "" ? {} : { style: chapter.style }),
+    ...(chapter.characters.length === 0 ? {} : { characters: chapter.characters }),
+    ...(chapter.cast.length === 0 ? {} : { cast: chapter.cast }),
     batchId: chapter.batchId,
     base: chapter.base,
   });
@@ -934,14 +966,19 @@ function restoreChapter(saved) {
   if (!saved || !Array.isArray(saved.scenes)) {
     return;
   }
+  // A plan saved before brief 025 lists no characters: its scenes name none, and no image was made for it.
+  const characters = planCharacters(saved.characters);
   const scenes = [];
   for (const scene of saved.scenes) {
     if (scene && typeof scene.title === "string" && typeof scene.prompt === "string") {
       // The length is not stored with the plan: it is what the prompt measures, now as then.
-      scenes.push(measure({ title: scene.title, prompt: scene.prompt, id: typeof scene.id === "string" ? scene.id : "" }));
+      scenes.push(measure({ title: scene.title, prompt: scene.prompt, id: typeof scene.id === "string" ? scene.id : "", characters: sceneCharacters(scene.characters, characters) }));
     }
   }
   chapter.scenes = scenes;
+  chapter.characters = characters;
+  chapter.cast = sceneCharacters(saved.cast, characters);
+  chapter.images = new Map();
   // A plan saved before brief 024 has no character bible: nothing is shown for it.
   chapter.style = typeof saved.style === "string" ? saved.style : "";
   chapter.planned = true;
@@ -976,6 +1013,148 @@ function showStyle() {
   const style = chapter.planned && chapter.scenes.length > 0 ? chapter.style : "";
   $("planStyle").textContent = style;
   $("styleBlock").hidden = style === "";
+}
+
+// ---- 角色圖 (brief 025): the plan's characters, and one image of each made by Higgsfield on request ----
+
+/** The plan's characters as the block lists them (`castPlan`): none while there is no plan, or no scene left. */
+function castEntries() {
+  return chapter.planned && chapter.scenes.length > 0 ? castPlan(chapter.characters, chapter.scenes, chapter.cast, chapter.images) : [];
+}
+
+/** The button of the block: what it says and whether it is there follow the characters; it waits while an operation runs. */
+function updateCastButton() {
+  const { hidden, label } = castButton(castEntries());
+  const button = $("makeCast");
+  button.hidden = hidden;
+  button.disabled = chapter.busy;
+  button.textContent = label;
+}
+
+/**
+ * 角色圖（可選）, between the character bible and the confirm step: each character of the plan with
+ * its description, the scenes it is seen in, and — once Higgsfield has made one — a small image.
+ * Hidden for a plan that lists no characters. Also the one place a scene learns which of its
+ * characters have an image (`scene.cast`): what its request names when it is generated by login.
+ */
+function showCast() {
+  const entries = castEntries();
+  const withImage = new Set(entries.filter((entry) => entry.imageUrl !== "").map((entry) => entry.name));
+  for (const scene of chapter.scenes) {
+    scene.cast = scene.characters.filter((name) => withImage.has(name));
+  }
+  const rows = entries.map((entry) => {
+    const name = document.createElement("div");
+    name.className = "cast-name";
+    name.textContent = entry.name;
+    const description = document.createElement("div");
+    description.textContent = entry.description;
+    const where = document.createElement("div");
+    where.className = "note";
+    where.textContent = describeCastScenes(entry);
+    const words = document.createElement("div");
+    words.append(name, description, where);
+    const row = document.createElement("div");
+    row.className = "cast";
+    if (entry.imageUrl !== "") {
+      // The address is one `castPlan` let through: plain https, nothing else. The site it is on is told nothing of this page.
+      const image = document.createElement("img");
+      image.src = entry.imageUrl;
+      image.alt = `${entry.name} 的角色圖`;
+      image.referrerPolicy = "no-referrer";
+      row.append(image);
+    }
+    row.append(words);
+    return row;
+  });
+  $("castList").replaceChildren(...rows);
+  $("castBlock").hidden = entries.length === 0;
+  updateCastButton();
+}
+
+/** Bumped by every look at the server's character images, so an answer that comes back late does not overwrite a newer one. */
+let castLook = 0;
+
+/**
+ * Ask the server which character images it still holds, and keep those of this plan
+ * (`chapter.images`). Nothing is asked for a plan that had none made. The server's answer is the
+ * truth: a name it no longer holds — it forgets them with the login — is no longer one of the
+ * plan's (`chapter.cast`), and the block says so. A server that cannot be asked leaves the names
+ * as they were and shows no image: nothing is sent for a character whose image is not known to be there.
+ */
+async function syncCast() {
+  const look = (castLook += 1);
+  if (chapter.cast.length === 0) {
+    chapter.images = new Map();
+    showCast();
+    return;
+  }
+  let held;
+  try {
+    held = await heldCharacterImages(serverUrl());
+  } catch (err) {
+    // Without a login the server holds nothing for anyone: that is an answer. Anything else is not one.
+    held = err?.status === 401 ? [] : undefined;
+  }
+  if (look !== castLook) {
+    return;
+  }
+  const ours = (held ?? []).filter((image) => chapter.cast.includes(image.name));
+  chapter.images = new Map(ours.map((image) => [image.name, image.imageUrl]));
+  if (held !== undefined && ours.length < chapter.cast.length) {
+    chapter.cast = ours.map((image) => image.name);
+    saveChapter();
+    show($("castStatus"), CAST_GONE, true);
+  }
+  showCast();
+}
+
+/**
+ * 產生角色圖: one image per character that is seen in a scene and has none yet (all of them
+ * again, once each has one) — `castButton` says who. Made by Higgsfield with the login, one
+ * character to a request, so each image shows as it arrives; this spends the account's credits,
+ * and nothing is bought. Without a login the settings open instead. A character whose image
+ * did not come keeps none and says why; the others still go. Generation never waits for any of it.
+ */
+async function makeCast() {
+  const { wanted } = castButton(castEntries());
+  if (wanted.length === 0) {
+    return;
+  }
+  const base = serverUrl();
+  let account;
+  try {
+    account = await authStatus(base);
+  } catch {
+    account = undefined;
+  }
+  if (account?.authenticated !== true) {
+    showSettings("accountLogin", CAST_NEEDS_LOGIN);
+    return;
+  }
+  const out = $("castStatus");
+  let made = 0;
+  const failed = [];
+  for (const [index, character] of wanted.entries()) {
+    show(out, `產生角色圖 ${index + 1}/${wanted.length}：${character.name}…（每張可能要一兩分鐘）`);
+    try {
+      const image = await makeCharacterImage(base, character);
+      chapter.images.set(image.name, image.imageUrl);
+      if (!chapter.cast.includes(image.name)) {
+        chapter.cast.push(image.name);
+      }
+      made += 1;
+      saveChapter();
+      showCast();
+    } catch (err) {
+      failed.push({ name: character.name, error: message(err) });
+      if (err?.status === 401) {
+        break; // the login is gone: the rest cannot be made either
+      }
+    }
+  }
+  show(out, describeCastResult(made, failed), failed.length > 0);
+  refreshCredits(); // the scenes that carry an image may be quoted differently
 }
 
 /** Bumped by every look at the credits, so an answer that comes back late does not overwrite a newer one. */
@@ -1064,6 +1243,7 @@ function updateChapter() {
   }
   updatePlanHeader();
   showStyle();
+  updateCastButton();
   showDurationNote();
   $("confirm").hidden = !chapter.planned || chapter.scenes.length === 0;
   $("planDetails").hidden = !chapter.planned;
@@ -1118,6 +1298,7 @@ function renderPlan() {
     return row;
   });
   $("plan").replaceChildren(...rows);
+  showCast();
   updateChapter();
   refreshCredits();
 }
@@ -1185,18 +1366,26 @@ async function makePlan() {
   } catch (err) {
     throw new Error(storyboardProblem(err));
   }
+  // Brief 025: the characters the LLM listed, and for each scene the names of those seen in it.
+  const characters = planCharacters(plan.characters);
   const scenes = [];
   for (const scene of plan.scenes) {
     if (scene && typeof scene.prompt === "string" && scene.prompt.trim() !== "") {
       const title = typeof scene.title === "string" && scene.title !== "" ? scene.title : `Scene ${scenes.length + 1}`;
-      scenes.push(measure({ title, prompt: scene.prompt }));
+      scenes.push(measure({ title, prompt: scene.prompt, characters: sceneCharacters(scene.characters, characters) }));
     }
   }
   if (scenes.length === 0) {
     throw new Error("沒有產生任何分鏡");
   }
-  // A new plan starts over: whatever batch was on screen is no longer what the list shows.
+  // A new plan starts over: whatever batch was on screen is no longer what the list shows —
+  // and no image was made for this plan's characters yet, whatever their names.
   chapter.scenes = scenes;
+  chapter.characters = characters;
+  chapter.cast = [];
+  chapter.images = new Map();
+  castLook += 1; // a look at the images of the plan before is stale now
+  show($("castStatus"), "");
   chapter.style = typeof plan.style === "string" ? plan.style.trim() : "";
   chapter.planned = true;
   chapter.batchId = "";
@@ -1224,6 +1413,10 @@ async function startBatch() {
   if (!auth) {
     return;
   }
+  if (auth.login && chapter.cast.length > 0) {
+    // What the server still holds decides which names go: a scene never names a character whose image is gone.
+    await syncCast();
+  }
   const built = chapter.scenes.map((scene) =>
     buildBodyFor(auth, {
       prompt: scene.prompt,
@@ -1242,10 +1435,12 @@ async function startBatch() {
     model: built[0].request.model,
     // What only the login is told — its model, the character image — and only when it is not the default.
     ...(built[0].account ? { account: built[0].account } : {}),
-    scenes: built.map(({ request }) => ({
+    scenes: built.map(({ request }, index) => ({
       prompt: request.prompt,
       durationSec: request.durationSec,
       resolution: request.resolution,
+      // By login only: the names of the scene's characters that have an image (brief 025). A credential has no such images.
+      ...(auth.login ? sceneCast(chapter.scenes[index]) : {}),
     })),
   });
   chapter.base = base;
@@ -1547,6 +1742,7 @@ async function startApp() {
   $("quickSingle").addEventListener("change", updateMode);
   $("makeVideo").addEventListener("click", () => (isSingle() ? singleOp(startSingle) : chapterOp(makePlan)));
   $("startBatch").addEventListener("click", () => batchOp(startBatch));
+  $("makeCast").addEventListener("click", () => chapterOp(makeCast));
   $("regenerateAll").addEventListener("click", () => batchOp(regenerateAll));
 
   const saved = await restore();
@@ -1557,6 +1753,10 @@ async function startApp() {
   renderPlan();
   refreshMain();
   checkHealth();
+  if (chapter.cast.length > 0) {
+    // The images made for this plan, if the server still has them: thumbnails, and then a quote that counts them.
+    syncCast().then(refreshCredits);
+  }
   resumeSingle(saved[SINGLE_KEY]);
   if (chapter.batchId !== "") {
     batchOp(resumeBatch);

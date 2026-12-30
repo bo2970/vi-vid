@@ -27,6 +27,10 @@ const MAX_DOWNLOAD_REDIRECTS = 3;
 export const HIGGSFIELD_MCP_BATCH_MAX = 12;
 /** The largest reference image `uploadImage()` takes: 10 MB. */
 export const HIGGSFIELD_MCP_MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+/** The longest prompt `generateImage()` sends. A cap of this adapter's own — the tool's limit is not known here. */
+export const HIGGSFIELD_MCP_MAX_IMAGE_PROMPT_CHARS = 4000;
+/** The longest image URL that is passed on (`generateImage()`, `importImage()`). */
+const MAX_IMAGE_URL_CHARS = 2048;
 
 /**
  * How the tools besides `generate_video` and `jobs_wait` are called — the one place their
@@ -51,6 +55,10 @@ const TOOL_ARGUMENTS = {
   media_upload: (fileName: string, contentType: string): Record<string, unknown> => ({ filename: fileName, content_type: contentType }),
   /** Live schema requires `type:"image"`; a bare `media_id` is refused. */
   media_confirm: (mediaId: string): Record<string, unknown> => ({ type: "image", media_id: mediaId }),
+  /** Brief 025, from the owner's live `/mcp/tools`: `{ params: { model: "auto", prompt } }`. The model is always `auto`. */
+  generate_image: (prompt: string): Record<string, unknown> => ({ params: { model: HIGGSFIELD_MCP_MODEL, prompt } }),
+  /** Brief 025, from the same list: `{ url, type: "image", filename }`; the answer carries `media_id`. */
+  media_import_url: (url: string, fileName: string): Record<string, unknown> => ({ url, type: "image", filename: fileName }),
 } as const;
 
 /** `jobs_wait` statuses of a job that has not started. */
@@ -134,8 +142,9 @@ class ToolMissing extends Error {}
  *   forgotten (HTTP 404) is opened again, once. The contract's three methods call two tools:
  *   `generate_video` and `jobs_wait`. The methods beyond the contract call one each —
  *   `submitBatch()` `generate_video_batch`, `listModels()` `models_explore`, `estimateCredits()`
- *   `estimate_video_cost`, `balance()` `balance` — and `uploadImage()` `media_upload` and
- *   `media_confirm`. No other tool is ever called.
+ *   `estimate_video_cost`, `balance()` `balance`, `generateImage()` `generate_image`,
+ *   `importImage()` `media_import_url` — and `uploadImage()` `media_upload` and `media_confirm`.
+ *   No other tool is ever called.
  * - **Auth**: `Authorization: Bearer <token>` on the MCP requests only — never on the download
  *   of the finished clip, and never to a redirect (none is followed). The token is not part of
  *   `Job.raw`, and is cut out of every error message and job error this adapter produces.
@@ -496,6 +505,70 @@ export class HiggsfieldMcpProvider implements VideoProvider {
     const mediaId = uploadOf(confirmed.output).mediaId ?? upload.mediaId;
     if (!isMediaId(mediaId)) {
       throw new Error("higgsfield-mcp: media_confirm gave no usable media id (an id, not a URL)");
+    }
+    return mediaId;
+  }
+
+  /**
+   * Not part of the contract (brief 025): one image from `generate_image` — `params: { model:
+   * "auto", prompt }` — resolved to where Higgsfield serves it: `results[0].results[0].rawUrl`.
+   * This spends the account's credits. The call is made once, like `generate_video`: it has no
+   * idempotency key, so one that got no answer is not repeated.
+   * Throws before anything is sent for a prompt that is empty or longer than
+   * `HIGGSFIELD_MCP_MAX_IMAGE_PROMPT_CHARS`; throws when the tool refuses, and when its answer
+   * holds no URL at that place or one that may not be passed on (`isImageUrl`: https only) —
+   * no other URL of the answer is taken in its stead.
+   */
+  async generateImage(prompt: string): Promise<string> {
+    if (typeof prompt !== "string" || prompt.trim() === "") {
+      throw new Error("higgsfield-mcp: the image prompt must be a non-empty string");
+    }
+    if (prompt.length > HIGGSFIELD_MCP_MAX_IMAGE_PROMPT_CHARS) {
+      throw new Error(`higgsfield-mcp: the image prompt is longer than ${HIGGSFIELD_MCP_MAX_IMAGE_PROMPT_CHARS} characters`);
+    }
+    const { token, output, isError, text } = await this.#callTool("generate_image", TOOL_ARGUMENTS.generate_image(prompt), this.#submitTimeoutMs);
+    if (isError) {
+      throw new Error(`higgsfield-mcp: generate_image was refused: ${quote(describe(output?.error) || text.trim(), token) || "no reason given"}`);
+    }
+    const first = Array.isArray(output?.results) ? asRecord(output.results[0]) : undefined;
+    const image = Array.isArray(first?.results) ? asRecord(first.results[0]) : undefined;
+    const url = image?.rawUrl;
+    if (typeof url !== "string" || url === "") {
+      if (!first && isPresent(output?.error)) {
+        throw new Error(`higgsfield-mcp: generate_image failed: ${quote(describe(output?.error), token)}`);
+      }
+      throw new Error(
+        `higgsfield-mcp: unexpected generate_image answer (no results[0].results[0].rawUrl): ${quote(output ? JSON.stringify(output) : text, token)}` +
+          " — an image may or may not have been made: check the Higgsfield account before generating it again.",
+      );
+    }
+    if (!isImageUrl(url)) {
+      // Passed on to `media_import_url` and shown by the browser: nothing but a plain https address is.
+      throw new Error("higgsfield-mcp: generate_image gave an image URL that may not be used (https only, no credentials)");
+    }
+    return url;
+  }
+
+  /**
+   * Not part of the contract (brief 025): have Higgsfield take an image from `url` into the
+   * account's media (`media_import_url` with `{ url, type: "image", filename }`) and resolve to
+   * its `media_id` — what `params.medias` names. The URL is fetched by Higgsfield, never by this
+   * adapter. Throws before anything is sent for a URL that is not a plain https one; throws when
+   * the tool refuses or answers without a usable id — an id is never made up.
+   */
+  async importImage(url: string, fileName = "reference.png"): Promise<string> {
+    if (!isImageUrl(url)) {
+      throw new Error("higgsfield-mcp: the image URL may not be imported (https only, no credentials)");
+    }
+    const name = /^[\w.-]{1,80}$/.test(fileName) ? fileName : "reference.png";
+    const { token, output, isError, text } = await this.#callTool("media_import_url", TOOL_ARGUMENTS.media_import_url(url, name), this.#submitTimeoutMs);
+    if (isError) {
+      throw new Error(`higgsfield-mcp: media_import_url was refused: ${quote(describe(output?.error) || text.trim(), token) || "no reason given"}`);
+    }
+    const mediaId = uploadOf(output).mediaId;
+    if (!isMediaId(mediaId)) {
+      // The answer may repeat the image URL: its field names are said, not its values.
+      throw new Error(`higgsfield-mcp: unexpected media_import_url answer (no media id; it has: ${Object.keys(output ?? {}).join(", ").slice(0, 200) || "nothing"})`);
     }
     return mediaId;
   }
@@ -892,9 +965,9 @@ function toolOutput(result: Record<string, unknown>): ToolOutput {
   return { output, isError: result.isError === true, text: texts.join("\n") };
 }
 
-/** A sentence for a call whose outcome is unknown — only `generate_video` and its batch start something that is billed. */
+/** A sentence for a call whose outcome is unknown — only `generate_video`, its batch and `generate_image` start something that is billed. */
 function unknownOutcome(what: string): string {
-  return what === "tools/call generate_video" || what === "tools/call generate_video_batch"
+  return what === "tools/call generate_video" || what === "tools/call generate_video_batch" || what === "tools/call generate_image"
     ? " — it may or may not have been accepted, and it is not sent again: check the Higgsfield account before generating again"
     : "";
 }
@@ -934,6 +1007,25 @@ function isDownloadable(value: string, baseUrl: string): boolean {
     return true;
   }
   return url.protocol === "http:" && url.hostname === base.hostname;
+}
+
+/**
+ * Whether `value` is an image address that may be passed on — to `media_import_url`, and to the
+ * browser that shows it: a plain `https:` URL and nothing else. Held to more than a clip's URL
+ * (`isDownloadable`): no plain http even from the MCP host, no credentials in it, no white space
+ * or control character, and not longer than `MAX_IMAGE_URL_CHARS`.
+ */
+function isImageUrl(value: unknown): value is string {
+  if (typeof value !== "string" || value.length > MAX_IMAGE_URL_CHARS || /[\s\x00-\x1f\x7f]/.test(value)) {
+    return false;
+  }
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return false;
+  }
+  return url.protocol === "https:" && url.hostname !== "" && url.username === "" && url.password === "";
 }
 
 /** The absolute URL a `Location` header means, seen from `from`; `undefined` when there is none to follow. */

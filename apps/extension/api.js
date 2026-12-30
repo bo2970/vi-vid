@@ -651,8 +651,10 @@ const JSON_POST = { "Content-Type": "application/json", Accept: "application/jso
  * `POST {baseUrl}/split` with `{ text, llm: { baseUrl, model, apiKey? }, mature? }`: one call to
  * a text LLM. The panel's storyboard sends `storyboardLlm`'s object — this machine, `apiKey: ""`;
  * `buildLlm` makes the object for a cloud LLM with its key, which the panel does not offer.
- * Resolves to the scene plan, `{ style, scenes: [{ title, prompt }] }`: `style` is the overall
- * look and the recurring characters' descriptors — the character bible the panel shows.
+ * Resolves to the scene plan, `{ style, scenes: [{ title, prompt, characters? }], characters? }`:
+ * `style` is the overall look and the recurring characters' descriptors — the character bible the
+ * panel shows; `characters` (brief 025) lists them, `[{ name, description }]`, and a scene's
+ * `characters` names those seen in it. Both are there only when the LLM gave them.
  */
 export async function splitText(baseUrl, body, fetchImpl = fetch) {
   return postPlan(`${serverBase(baseUrl)}/split`, body, fetchImpl);
@@ -683,7 +685,8 @@ async function postPlan(url, body, fetchImpl) {
 
 /**
  * `POST {baseUrl}/batches` with `{ provider, apiKey?, model?, scenes: [{ prompt, durationSec?,
- * resolution? }] }` — no `apiKey` for a batch by login. Resolves to the new batch, `{ id, scenes: [{ id, status, error? }] }` —
+ * resolution?, characters? }] }` — no `apiKey` for a batch by login, and `characters` (the names
+ * of those in the scene that have an image: `sceneCast`) only for one. Resolves to the new batch, `{ id, scenes: [{ id, status, error? }] }` —
  * the scenes in the order they were sent.
  */
 export async function createBatch(baseUrl, body, fetchImpl = fetch) {
@@ -1158,7 +1161,7 @@ export function modelOptions(models, chosen) {
 }
 
 /**
- * The body of `POST /quote` for a plan: `{ scenes: [{ prompt, durationSec? }], account? }` —
+ * The body of `POST /quote` for a plan: `{ scenes: [{ prompt, durationSec?, characters? }], account? }` —
  * the scenes as `POST /batches` would get them (validated the same way), and no credential:
  * a quote is the login's. `fields` is `{ duration, accountModel, characterImage }`. A scene
  * that carries a `duration` of its own (brief 023: measured from its text) is quoted at that
@@ -1172,7 +1175,8 @@ export function buildQuoteBody(scenes, fields) {
   const body = {
     scenes: list.map((scene) => {
       const { prompt, durationSec } = buildRequest({ prompt: scene?.prompt, duration: scene?.duration ?? fields?.duration });
-      return durationSec === undefined ? { prompt } : { prompt, durationSec };
+      // Brief 025: the characters of the scene that have an image, by name — what the batch will send as well.
+      return { prompt, ...(durationSec === undefined ? {} : { durationSec }), ...sceneCast(scene) };
     }),
   };
   const account = accountChoice(fields);
@@ -1284,6 +1288,183 @@ export function describeCharacter(status) {
   }
   const size = status.bytes < 1e6 ? `${Math.max(1, Math.round(status.bytes / 1e3))} KB` : formatBytes(status.bytes);
   return `已上傳（${text(status.type) || "image"}，${size}）`;
+}
+
+// ---- 角色圖 (brief 025): one image per character of a storyboard, made by Higgsfield ----------------
+
+/** The most characters a plan lists: what the server takes in one request for their images. */
+export const MAX_CAST = 8;
+/** The server's limits on a character's name and description, repeated here so that nothing it would refuse is sent. */
+const MAX_CAST_NAME_CHARS = 80;
+const MAX_CAST_DESCRIPTION_CHARS = 1000;
+/** What the settings open with when 產生角色圖 is pressed without a login: the images are the account's to make. */
+export const CAST_NEEDS_LOGIN = "產生角色圖需要先登入 Higgsfield：角色圖是用登入的帳號產生的（會花那個帳號的 credits）。用 API 憑證生成時沒有角色圖。";
+/** What the block says when images the panel had made are no longer at the server. */
+export const CAST_GONE = "之前產生的角色圖已經不在 server 上（登出、重新登入或 server 重新啟動後就會清掉）。可以重新產生，或直接開始生成：各段只用文字描述角色。";
+
+/**
+ * The characters of a plan — `value` is the `characters` of what `POST /split` answered, or of
+ * a plan that was stored — as `[{ name, description }]`: entries with a name (at most 80
+ * characters) and a description (cut to 1000), each name once, at most `MAX_CAST`. Anything
+ * else is left out; no list at all is `[]` — a plan of before brief 025, or an LLM that gave none.
+ */
+export function planCharacters(value) {
+  const characters = [];
+  for (const entry of Array.isArray(value) ? value : []) {
+    const name = typeof entry?.name === "string" ? entry.name.replace(/\s+/g, " ").trim() : "";
+    const description = typeof entry?.description === "string" ? entry.description.trim() : "";
+    if (name === "" || name.length > MAX_CAST_NAME_CHARS || description === "" || characters.some((listed) => listed.name === name)) {
+      continue;
+    }
+    characters.push({ name, description: description.slice(0, MAX_CAST_DESCRIPTION_CHARS).trim() });
+    if (characters.length === MAX_CAST) {
+      break;
+    }
+  }
+  return characters;
+}
+
+/**
+ * The characters seen in one scene — `value` is the scene's `characters` — held to the names the
+ * plan lists (`characters`, from `planCharacters`), each once, in the scene's order. `[]` when
+ * the scene names none, or names only what the plan does not list.
+ */
+export function sceneCharacters(value, characters) {
+  const listed = (Array.isArray(characters) ? characters : []).map((character) => character?.name);
+  const seen = [];
+  for (const entry of Array.isArray(value) ? value : []) {
+    if (typeof entry === "string" && listed.includes(entry) && !seen.includes(entry)) {
+      seen.push(entry);
+    }
+  }
+  return seen;
+}
+
+/**
+ * Whether `value` is an image address the panel may show: a plain `https:` URL, with no
+ * credentials in it. The server only passes such a one on; the panel checks again before it
+ * becomes the `src` of a thumbnail.
+ */
+export function isImageUrl(value) {
+  if (typeof value !== "string" || value.length > 2048 || /[\s\x00-\x1f\x7f]/.test(value)) {
+    return false;
+  }
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    return false;
+  }
+  return url.protocol === "https:" && url.hostname !== "" && url.username === "" && url.password === "";
+}
+
+/**
+ * The plan's characters as the panel lists them: `[{ name, description, scenes, imageUrl }]`.
+ * `scenes` are the numbers (from 1) of the scenes that name the character; `imageUrl` is the
+ * image the server holds for it — `""` unless this plan had one made (`made`, the names) and the
+ * server still has it (`held`, a `Map` of name → address).
+ */
+export function castPlan(characters, scenes, made, held) {
+  const list = Array.isArray(scenes) ? scenes : [];
+  const ours = Array.isArray(made) ? made : [];
+  return planCharacters(characters).map(({ name, description }) => {
+    const imageUrl = ours.includes(name) && held instanceof Map ? held.get(name) : "";
+    return {
+      name,
+      description,
+      scenes: list.flatMap((scene, index) => (Array.isArray(scene?.characters) && scene.characters.includes(name) ? [index + 1] : [])),
+      imageUrl: isImageUrl(imageUrl) ? imageUrl : "",
+    };
+  });
+}
+
+/** Under a character's description: the scenes it is seen in — or that it is in none, and so gets no image. */
+export function describeCastScenes(entry) {
+  const scenes = Array.isArray(entry?.scenes) ? entry.scenes : [];
+  return scenes.length === 0 ? "沒有出現在任何一段：不會產生角色圖" : `出現在第 ${scenes.join("、")} 段`;
+}
+
+/**
+ * The 產生角色圖 button for a plan's characters (`entries`, from `castPlan`): its label and whom
+ * it would have images made for. Only a character seen in at least one scene gets an image —
+ * one that is in no scene would be paid for and used nowhere.
+ * - Some of them have no image yet: 「產生角色圖（N）」, for those N.
+ * - All of them have one: 「重新產生角色圖（N）」, for all N again.
+ * - None is seen in any scene: no button (`hidden`).
+ */
+export function castButton(entries) {
+  const needed = (Array.isArray(entries) ? entries : []).filter((entry) => entry.scenes.length > 0);
+  const missing = needed.filter((entry) => entry.imageUrl === "");
+  const wanted = (missing.length > 0 ? missing : needed).map(({ name, description }) => ({ name, description }));
+  return {
+    hidden: needed.length === 0,
+    label: missing.length > 0 || needed.length === 0 ? `產生角色圖（${missing.length}）` : `重新產生角色圖（${needed.length}）`,
+    wanted,
+  };
+}
+
+/**
+ * What a scene adds to its entry in `POST /batches` or `POST /quote` when it is generated by
+ * login: `{ characters: [name, …] }` for the characters of the scene that have an image
+ * (`scene.cast`, kept by the panel) — or `{}`, so a scene without one is exactly what it was
+ * before. Names only: the server holds the images, and takes nothing else for them.
+ */
+export function sceneCast(scene) {
+  const names = (Array.isArray(scene?.cast) ? scene.cast : []).filter((name) => typeof name === "string" && name !== "");
+  return names.length === 0 ? {} : { characters: names };
+}
+
+/**
+ * `POST {baseUrl}/characters/images` for one character, `{ name, description }`: the server has
+ * Higgsfield make its reference image with the login — this spends the account's credits — and
+ * keeps it under the name. Resolves to `{ name, imageUrl }`: the image's address, for a
+ * thumbnail; whatever else the server answers is not kept here. Rejects with the reason when no
+ * image came of it (with `.status`: 401 without a login, 404 from a server that has no such route).
+ */
+export async function makeCharacterImage(baseUrl, character, fetchImpl = fetch) {
+  const [asked] = planCharacters([character]);
+  if (!asked) {
+    throw new Error("這個角色沒有名字或描述");
+  }
+  const answer = await call(fetchImpl, `${serverBase(baseUrl)}/characters/images`, { method: "POST", headers: JSON_POST, body: JSON.stringify({ characters: [asked] }) });
+  const made = (Array.isArray(answer.characters) ? answer.characters : []).find((entry) => entry?.name === asked.name);
+  if (typeof made?.error === "string" && made.error !== "") {
+    throw new Error(made.error);
+  }
+  if (!isImageUrl(made?.imageUrl)) {
+    throw new Error("server did not return an image for this character");
+  }
+  return { name: asked.name, imageUrl: made.imageUrl };
+}
+
+/**
+ * `GET {baseUrl}/characters/images`. Resolves to the character images the server holds for the
+ * login, `[{ name, imageUrl }]` — held to entries with a name and an address that may be shown.
+ * Rejects (with `.status`: 401 without a login, 404 from a server that has no such route).
+ */
+export async function heldCharacterImages(baseUrl, fetchImpl = fetch) {
+  const answer = await call(fetchImpl, `${serverBase(baseUrl)}/characters/images`);
+  if (!Array.isArray(answer.characters)) {
+    throw new Error("server did not return the character images");
+  }
+  const held = [];
+  for (const entry of answer.characters) {
+    if (typeof entry?.name === "string" && entry.name !== "" && isImageUrl(entry.imageUrl) && !held.some((listed) => listed.name === entry.name)) {
+      held.push({ name: entry.name, imageUrl: entry.imageUrl });
+    }
+  }
+  return held;
+}
+
+/** The line under the button once 產生角色圖 has run: how many were made, and for whom none came of it — with the reason. */
+export function describeCastResult(made, failed) {
+  const failures = Array.isArray(failed) ? failed : [];
+  const done = made > 0 ? `已產生 ${made} 張角色圖：生成影片時，角色出現的段落會帶上他的圖。` : "";
+  if (failures.length === 0) {
+    return done;
+  }
+  const why = failures.map(({ name, error }) => `${name}：${error}`).join("\n");
+  return `${done}${done === "" ? "" : "\n"}${failures.length} 個角色沒有產生圖（可以再按一次，只會重做沒有圖的）：\n${why}`;
 }
 
 // ---- Small rules for the settings view ------------------------------------------------------

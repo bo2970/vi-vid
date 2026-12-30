@@ -4264,11 +4264,13 @@ const BACKGROUND_JS = readFileSync(new URL("../background.js", import.meta.url),
  * document. Brief 023 added one: `durationNote`. Brief 024 added seven — the character bible above the confirm
  * step (`styleBlock`, `planStyle`) and the block of the storyboard's LLM in the settings (`llmBlock`, `llmBaseUrl`,
  * `llmModel`, `llmNote`, `matureNote`) — and removed one, `lazyNote`: the note of the mechanical cut the owner rejected.
+ * Brief 025 added four, between the bible and the confirm step: the characters and their images (`castBlock`,
+ * `castList`, `makeCast`, `castStatus`).
  */
 const APP_IDS = [
   "openSettings", "mainView", "serverDown", "serverDownText", "serverDownSettings", "serverHost", "mainText", "grabFull", "grab", "textCount",
   "grabStatus", "quickSingle", "modeNote", "videoAdvanced", "notes", "estimate", "makeVideo", "singleArea", "status", "cost", "result",
-  "chapterArea", "styleBlock", "planStyle", "confirm", "planHeader", "creditsNote", "startBatch", "regenerateAll", "regenerateAllNote", "planDetails", "plan",
+  "chapterArea", "styleBlock", "planStyle", "castBlock", "castList", "makeCast", "castStatus", "confirm", "planHeader", "creditsNote", "startBatch", "regenerateAll", "regenerateAllNote", "planDetails", "plan",
   "chapterStatus", "chapterResult", "settingsView", "closeSettings", "settingsNotice", "serverUrl", "checkHealth", "healthResult",
   "higgsfieldAccount", "accountStatus", "accountLogin", "accountLogout", "accountNote", "higgsfieldTools", "higgsfieldModel",
   "higgsfieldModelNote", "characterFile", "characterRemove", "characterStatus", "useCharacter", "higgsfieldKeyField", "higgsfieldKey",
@@ -4277,8 +4279,8 @@ const APP_IDS = [
 ];
 
 test("brief 022, app.html is the side panel's document: the ids and storage keys of the full page, unchanged but for the one note brief 023 added and the storyboard of brief 024 (its bible, its LLM block, and the lazy note gone), and CSS that fits a panel about 400 px wide", () => {
-  assert.deepEqual([...APP_HTML.matchAll(/ id="([^"]+)"/g)].map(([, id]) => id), APP_IDS, "no id renamed or moved; none removed but lazyNote; none added but durationNote and the seven of brief 024");
-  assert.equal(APP_IDS.length, 66, "59 of brief 020, + durationNote, + 7 of brief 024, − lazyNote");
+  assert.deepEqual([...APP_HTML.matchAll(/ id="([^"]+)"/g)].map(([, id]) => id), APP_IDS, "no id renamed or moved; none removed but lazyNote; none added but durationNote, the seven of brief 024 and the four of brief 025");
+  assert.equal(APP_IDS.length, 70, "59 of brief 020, + durationNote, + 7 of brief 024, − lazyNote, + 4 of brief 025");
   assert.equal(new Set(APP_IDS).size, APP_IDS.length);
   // What is kept in chrome.storage.local goes by the same names: the fields, the plan, the last clip, the noted tab.
   // (Brief 024: `llmBaseUrl` and `llmModel` are stored again, under the names they had before brief 018 retired them.)
@@ -5459,6 +5461,514 @@ test("brief 024, popup: a failed re-plan leaves the plan that was on screen as i
   assert.deepEqual(old.requests.filter((request) => request.path.startsWith("/split")), [], "opening asks no LLM anything");
   for (const opened of [popup, old]) {
     assert.deepEqual(strayRequests(opened), []);
+  }
+});
+
+// ---- Brief 025: 角色圖 — one image per character of the storyboard, made by Higgsfield on request ------
+
+import {
+  CAST_GONE,
+  CAST_NEEDS_LOGIN,
+  MAX_CAST,
+  castButton,
+  castPlan,
+  describeCastResult,
+  describeCastScenes,
+  heldCharacterImages,
+  isImageUrl,
+  makeCharacterImage,
+  planCharacters,
+  sceneCast,
+  sceneCharacters,
+} from "../api.js";
+import { MAX_CHARACTER_DESCRIPTION_CHARS, MAX_CHARACTER_NAME_CHARS, MAX_PLAN_CHARACTERS } from "../../server/src/llm.ts";
+
+const LIN = { name: "LIN", description: "A lean man in his thirties, grey wool coat, short black hair." };
+const MEI = { name: "MEI", description: "A young woman with a red scarf and a long braid." };
+/** Listed by the LLM, seen in no scene: no image is made for him. */
+const FERRYMAN = { name: "The Ferryman", description: "An old man in a straw hat." };
+/** A storyboard as the server answers it once the LLM lists its characters: three scenes, the last with nobody in it. */
+const CAST_STORY = {
+  style: BIBLE,
+  characters: [LIN, MEI, FERRYMAN],
+  scenes: [
+    { title: "At the gate", prompt: `${CAST} they meet at the city gate in soft rain.`, characters: ["LIN", "MEI"] },
+    { title: "Alone", prompt: "LIN, a lean man in his thirties in a grey wool coat with short black hair, walks alone along the canal.", characters: ["LIN"] },
+    { title: "The empty road", prompt: "An empty road at dusk, lantern light fading into the rain." },
+  ],
+};
+const CAST_NOTE_WORDS = ["Higgsfield credits", "費用以 Higgsfield 帳單為準", "ViVid 不會替你加購", "需要先在設定登入 Higgsfield", "不產生也可以直接按「開始生成」", "登出或 server 重新啟動後要重新產生"];
+
+/**
+ * A ViVid server with a login, its tools (`toolServer`) and the character images of brief 025.
+ * `state.plan` is what `/split` answers; `state.images` what the server holds, name → address —
+ * a test empties it as a logout or a restart would; `state.fail[name]` makes that character's
+ * image fail with those words. An image is `https://images.test/<name>-<n>.png`.
+ */
+function castServer(account, state, generated = []) {
+  const tools = toolServer(account, { models: [], quote: 55, balance: 300 }, generated);
+  return (request) => {
+    const { method, path, body } = request;
+    if (method === "POST" && path === "/split") {
+      return [200, state.plan];
+    }
+    if (path === "/characters/images") {
+      if (!account.authenticated) {
+        return [401, { error: "請先登入 Higgsfield" }];
+      }
+      if (method === "GET") {
+        return [200, { characters: [...state.images].map(([name, imageUrl]) => ({ name, imageUrl })) }];
+      }
+      const results = body.characters.map(({ name }) => {
+        if (state.fail?.[name]) {
+          return { name, error: state.fail[name] };
+        }
+        state.made = (state.made ?? 0) + 1;
+        const imageUrl = `https://images.test/${encodeURIComponent(name)}-${state.made}.png`;
+        state.images.set(name, imageUrl);
+        // As the real route answers: the media id is in it. The panel has no use for it, and keeps none.
+        return { name, mediaId: `media-char-${state.made}`, imageUrl };
+      });
+      return results.some((result) => result.imageUrl) ? [200, { characters: results }] : [502, { error: results[0].error, characters: results }];
+    }
+    return tools(request);
+  };
+}
+
+/** The rows of 角色圖 as the page shows them: each character's name, description, where it is seen, and its thumbnail's address (`""` without one). */
+function castRows(popup) {
+  return popup.$("castList").children.map((row) => {
+    const image = row.children.find((child) => child.tagName === "IMG");
+    const [name, description, where] = row.children.at(-1).children.map((child) => child.textContent);
+    return { name, description, where, image: image?.src ?? "" };
+  });
+}
+
+/** The body of a quote or a batch scene for scene `n` (from 1) of `CAST_STORY`, naming `characters` when there are any. */
+const castScene = (n, characters, extra = {}) => {
+  const { prompt } = CAST_STORY.scenes[n - 1];
+  return { prompt, durationSec: secondsOf(prompt), ...extra, ...(characters ? { characters } : {}) };
+};
+
+test("brief 025, the rules: the plan's characters and each scene's names are held to what the server takes; a thumbnail's address is plain https; the button counts the characters that are seen and have no image", () => {
+  // The limits are the server's own.
+  assert.equal(MAX_CAST, MAX_PLAN_CHARACTERS);
+  assert.equal(MAX_CAST, 8);
+  // planCharacters: what `/split` answered (or what was stored), tidied; anything that is no list is none.
+  assert.deepEqual(planCharacters(CAST_STORY.characters), [LIN, MEI, FERRYMAN]);
+  for (const none of [undefined, null, "LIN", 7, {}, [], [null, "LIN", 7], [{ name: "LIN" }], [{ description: "a man" }], [{ name: " ", description: "x" }], [{ name: "LIN", description: " " }], [{ name: 7, description: 7 }]]) {
+    assert.deepEqual(planCharacters(none), [], JSON.stringify(none));
+  }
+  const tidy = planCharacters([
+    { name: " Lin \n Wei ", description: "  a lean man " },
+    { name: "Lin Wei", description: "listed twice" },
+    { name: "n".repeat(MAX_CHARACTER_NAME_CHARS + 1), description: "not a name" },
+    { name: "Long", description: "d".repeat(MAX_CHARACTER_DESCRIPTION_CHARS + 50), mediaId: "media-x", imageUrl: "https://evil.example/x.png" },
+  ]);
+  assert.deepEqual(tidy.map((character) => character.name), ["Lin Wei", "Long"]);
+  assert.equal(tidy[0].description, "a lean man");
+  assert.equal(tidy[1].description.length, MAX_CHARACTER_DESCRIPTION_CHARS);
+  assert.deepEqual(Object.keys(tidy[1]), ["name", "description"], "a name and a description, and nothing else that came along");
+  assert.equal(planCharacters(Array.from({ length: 12 }, (_, i) => ({ name: `P${i}`, description: "x" }))).length, 8);
+
+  // sceneCharacters: the scene's names that the plan lists, once each, in the scene's order.
+  assert.deepEqual(sceneCharacters(["MEI", "LIN", "MEI", "Nobody", 7, null], [LIN, MEI]), ["MEI", "LIN"]);
+  for (const none of [undefined, null, "LIN", {}, []]) {
+    assert.deepEqual(sceneCharacters(none, [LIN, MEI]), [], JSON.stringify(none));
+  }
+  assert.deepEqual(sceneCharacters(["LIN"], []), []);
+  assert.deepEqual(sceneCharacters(["LIN"], undefined), []);
+
+  // isImageUrl: plain https, nothing else.
+  for (const ok of ["https://images.test/lin.png", "https://cdn.example.test/a/b.png?sig=abc&x=1"]) {
+    assert.equal(isImageUrl(ok), true, ok);
+  }
+  for (const bad of ["http://images.test/lin.png", "http://127.0.0.1:8787/lin.png", "file:///etc/passwd", "data:image/png;base64,AAAA", "javascript:alert(1)", "chrome-extension://abc/x.png", "//images.test/lin.png", "images.test/lin.png", "https://user:pass@images.test/lin.png", "https://images.test/a b.png", "https://images.test/lin.png\n", "", " ", undefined, null, 7, ["https://images.test/lin.png"], `https://images.test/${"a".repeat(2100)}`]) {
+    assert.equal(isImageUrl(bad), false, JSON.stringify(bad));
+  }
+
+  // castPlan: who is listed, where each is seen, and the image — only one this plan had made, that the server still holds, at an address that may be shown.
+  const scenes = CAST_STORY.scenes;
+  assert.deepEqual(castPlan(CAST_STORY.characters, scenes, [], new Map()), [
+    { ...LIN, scenes: [1, 2], imageUrl: "" },
+    { ...MEI, scenes: [1], imageUrl: "" },
+    { ...FERRYMAN, scenes: [], imageUrl: "" },
+  ]);
+  const held = new Map([["LIN", "https://images.test/LIN-1.png"], ["MEI", "http://images.test/not-https.png"], ["The Ferryman", "https://images.test/of-another-plan.png"]]);
+  assert.deepEqual(castPlan(CAST_STORY.characters, scenes, ["LIN", "MEI"], held).map((entry) => entry.imageUrl), ["https://images.test/LIN-1.png", "", ""]);
+  assert.deepEqual(castPlan(CAST_STORY.characters, scenes, ["LIN"], undefined).map((entry) => entry.imageUrl), ["", "", ""]);
+  assert.deepEqual(castPlan(undefined, scenes, ["LIN"], held), []);
+  assert.equal(describeCastScenes({ scenes: [1, 2] }), "出現在第 1、2 段");
+  assert.equal(describeCastScenes({ scenes: [] }), "沒有出現在任何一段：不會產生角色圖");
+
+  // castButton: N is who is seen and has no image; with an image for each, all of them again; nobody seen, no button.
+  const entries = castPlan(CAST_STORY.characters, scenes, [], new Map());
+  assert.deepEqual(castButton(entries), { hidden: false, label: "產生角色圖（2）", wanted: [LIN, MEI] });
+  const oneMade = castPlan(CAST_STORY.characters, scenes, ["LIN"], held);
+  assert.deepEqual(castButton(oneMade), { hidden: false, label: "產生角色圖（1）", wanted: [MEI] });
+  const allMade = castPlan(CAST_STORY.characters, scenes, ["LIN", "MEI"], new Map([["LIN", "https://images.test/LIN-1.png"], ["MEI", "https://images.test/MEI-2.png"]]));
+  assert.deepEqual(castButton(allMade), { hidden: false, label: "重新產生角色圖（2）", wanted: [LIN, MEI] });
+  assert.deepEqual(castButton(castPlan([FERRYMAN], scenes, [], new Map())), { hidden: true, label: "產生角色圖（0）", wanted: [] });
+  assert.deepEqual(castButton([]), { hidden: true, label: "產生角色圖（0）", wanted: [] });
+  assert.deepEqual(castButton(undefined), { hidden: true, label: "產生角色圖（0）", wanted: [] });
+
+  // sceneCast: names, when there are any — otherwise nothing at all, so a scene without an image is exactly what it was.
+  assert.deepEqual(sceneCast({ cast: ["LIN", "MEI"] }), { characters: ["LIN", "MEI"] });
+  for (const none of [{}, { cast: [] }, { cast: undefined }, { cast: "LIN" }, { characters: ["LIN"] }, undefined, null]) {
+    assert.deepEqual(sceneCast(none), {}, JSON.stringify(none));
+  }
+  assert.deepEqual(sceneCast({ cast: ["LIN", "", 7, null] }), { characters: ["LIN"] });
+  // A quote carries them as the batch will; a plan without any is quoted exactly as before.
+  assert.deepEqual(buildQuoteBody([{ prompt: "a cat walks in", duration: 5, cast: ["LIN"] }, { prompt: "rain", duration: 7, cast: [] }, { prompt: "dusk", duration: 9 }], {}), {
+    scenes: [{ prompt: "a cat walks in", durationSec: 5, characters: ["LIN"] }, { prompt: "rain", durationSec: 7 }, { prompt: "dusk", durationSec: 9 }],
+  });
+
+  // What is said afterwards: how many, and for whom none came of it — nothing about a price.
+  assert.equal(describeCastResult(2, []), "已產生 2 張角色圖：生成影片時，角色出現的段落會帶上他的圖。");
+  assert.equal(describeCastResult(1, [{ name: "MEI", error: "moderation said no" }]), "已產生 1 張角色圖：生成影片時，角色出現的段落會帶上他的圖。\n1 個角色沒有產生圖（可以再按一次，只會重做沒有圖的）：\nMEI：moderation said no");
+  assert.equal(describeCastResult(0, [{ name: "LIN", error: "a" }, { name: "MEI", error: "b" }]), "2 個角色沒有產生圖（可以再按一次，只會重做沒有圖的）：\nLIN：a\nMEI：b");
+  assert.equal(describeCastResult(0, []), "");
+  for (const said of [CAST_GONE, CAST_NEEDS_LOGIN, describeCastResult(3, [{ name: "MEI", error: "x" }])]) {
+    assert.equal(/\$|USD|估計|預估/.test(said), false, said);
+  }
+});
+
+test("brief 025, the clients: makeCharacterImage posts one { name, description } and keeps the image's address and nothing else; heldCharacterImages lists what the server holds", async () => {
+  const made = fakeFetch([reply(200, { characters: [{ name: "LIN", mediaId: "media-char-1", imageUrl: "https://images.test/LIN-1.png" }] })]);
+  assert.deepEqual(await makeCharacterImage(`${BASE}/`, { ...LIN, mediaId: "media-of-mine", imageUrl: "https://evil.example/x.png", prompt: "anything" }, made), { name: "LIN", imageUrl: "https://images.test/LIN-1.png" });
+  assert.equal(made.calls.length, 1);
+  assert.equal(made.calls[0].url, `${BASE}/characters/images`);
+  assert.equal(made.calls[0].init.method, "POST");
+  // The name and the description: no id, no address, no prompt, no key — whatever the caller's object carried.
+  assert.deepEqual(JSON.parse(made.calls[0].init.body), { characters: [LIN] });
+  assert.deepEqual(Object.keys(made.calls[0].init.headers).sort(), ["Accept", "Content-Type"]);
+
+  // No image came of it: the reason is the error — and nothing is resolved in its place.
+  const refused = "higgsfield-mcp: generate_image was refused: not enough credits";
+  await assert.rejects(makeCharacterImage(BASE, LIN, fakeFetch([reply(200, { characters: [{ name: "LIN", error: refused }] })])), (err) => err.message === refused);
+  await assert.rejects(makeCharacterImage(BASE, LIN, fakeFetch([reply(502, { error: refused, characters: [{ name: "LIN", error: refused }] })])), (err) => err.message === refused && err.status === 502);
+  await assert.rejects(makeCharacterImage(BASE, LIN, fakeFetch([reply(401, { error: "請先登入 Higgsfield" })])), (err) => err.message === "請先登入 Higgsfield" && err.status === 401);
+  // An answer for another name, without an address, or with one that may not be shown, is no image.
+  for (const answer of [{}, { characters: [] }, { characters: "LIN" }, { characters: [{ name: "MEI", imageUrl: "https://images.test/MEI.png" }] }, { characters: [{ name: "LIN", mediaId: "media-char-1" }] }, { characters: [{ name: "LIN", imageUrl: "http://images.test/LIN.png" }] }, { characters: [{ name: "LIN", imageUrl: "javascript:alert(1)" }] }, { characters: [{ name: "LIN", imageUrl: "data:image/png;base64,AAAA" }] }]) {
+    await assert.rejects(makeCharacterImage(BASE, LIN, fakeFetch([reply(200, answer)])), /^Error: server did not return an image for this character$/, JSON.stringify(answer));
+  }
+  // What is no character is not sent at all.
+  const unsent = fakeFetch([reply(200, {})]);
+  for (const bad of [undefined, {}, { name: "LIN" }, { name: "", description: "x" }, "LIN"]) {
+    await assert.rejects(makeCharacterImage(BASE, bad, unsent), /^Error: 這個角色沒有名字或描述$/, JSON.stringify(bad));
+  }
+  assert.equal(unsent.calls.length, 0);
+
+  const held = fakeFetch([reply(200, { characters: [{ name: "LIN", imageUrl: "https://images.test/LIN-1.png", mediaId: "media-char-1" }, { name: "MEI", imageUrl: "http://images.test/MEI.png" }, { name: "LIN", imageUrl: "https://images.test/LIN-again.png" }, { name: "", imageUrl: "https://images.test/x.png" }, { imageUrl: "https://images.test/y.png" }, null, "LIN"] })]);
+  assert.deepEqual(await heldCharacterImages(BASE, held), [{ name: "LIN", imageUrl: "https://images.test/LIN-1.png" }]);
+  assert.equal(held.calls[0].url, `${BASE}/characters/images`);
+  assert.equal(held.calls[0].init, undefined, "a plain GET");
+  await assert.rejects(heldCharacterImages(BASE, fakeFetch([reply(200, {})])), /server did not return the character images/);
+  await assert.rejects(heldCharacterImages(BASE, fakeFetch([reply(401, { error: "請先登入 Higgsfield" })])), (err) => err.status === 401);
+  await assert.rejects(heldCharacterImages(BASE, fakeFetch([reply(404, { error: "not found" })])), (err) => err.status === 404);
+});
+
+test("brief 025, the markup and the wiring: 角色圖（可選） stands between the character bible and the confirm step with one button and a note about credits — no field, no key; popup.js names no route, keeps no image and sends only names", () => {
+  const block = APP_HTML.match(/<div id="castBlock" hidden>([\s\S]*?)\n      <\/div>/);
+  assert.ok(block, "one block of the chapter area, hidden as the page opens");
+  assert.match(block[1], /<div class="label">角色圖（可選）<\/div>\s*<div id="castList"><\/div>\s*<button id="makeCast" type="button">產生角色圖<\/button>\s*<div id="castStatus" class="note"><\/div>\s*<div class="note">([^<]+)<\/div>$/);
+  // The note says what a click costs and that nothing is bought — and that generation does not depend on it.
+  for (const words of CAST_NOTE_WORDS) {
+    assert.ok(block[1].includes(words), words);
+  }
+  assert.equal(/\$|USD|估計|預估/.test(block[1]), false, "no price is named: the bill is Higgsfield's");
+  // One button, and nothing to type: no field of any kind, no key, no new setting.
+  assert.equal(block[1].split("<button").length - 1, 1);
+  assert.equal(/<input|<textarea|<select/.test(block[1]), false);
+  assert.equal(/key|憑證|apiKey/i.test(block[1]), false);
+  assert.deepEqual(SETTINGS_FIELDS, ["serverUrl", "higgsfieldKey", "duration", "resolution", "higgsfieldModel", "useCharacter", "llmBaseUrl", "llmModel"], "no settings field was added");
+  // After the bible, before 開始生成 — in the main view.
+  const order = ['<div id="styleBlock" hidden>', '<div id="castBlock" hidden>', '<div id="confirm" hidden>', 'id="startBatch"', '<div id="settingsView" hidden>'].map((mark) => APP_HTML.indexOf(mark));
+  assert.ok(order.every((at) => at !== -1), order.join(","));
+  assert.deepEqual(order, [...order].sort((a, b) => a - b));
+
+  // The wiring: one click handler, one chapter operation — so it never runs beside a generation.
+  assert.equal(POPUP_JS.split('$("makeCast").addEventListener("click", () => chapterOp(makeCast));').length - 1, 1);
+  assert.equal(POPUP_JS.split("makeCharacterImage(").length - 1, 1, "asked in one place");
+  assert.equal(POPUP_JS.split("heldCharacterImages(").length - 1, 1);
+  // The page spells no route, and nothing of how the server attaches an image.
+  assert.equal(/\/characters|\/images/.test(POPUP_JS), false);
+  assert.equal(/providerOptions|medias|media_id|mediaId/.test(POPUP_JS), false);
+  assert.equal(/providerOptions|medias|media_id/.test(API_JS_SOURCE + APP_HTML), false);
+  assert.equal(/mediaId/.test(APP_HTML), false);
+  // A thumbnail is an element with a checked address — never markup; and it tells the image's site nothing of this page.
+  assert.match(POPUP_JS, /const image = document\.createElement\("img"\);\n      image\.src = entry\.imageUrl;/);
+  assert.match(POPUP_JS, /image\.referrerPolicy = "no-referrer";/);
+  assert.equal(POPUP_JS.split(".src = ").length - 1, 3, "the two players and the thumbnail");
+  // What is stored with the plan: the characters, each scene's names, and for whom an image was made — names. No address.
+  assert.match(POPUP_JS, /\.\.\.\(chapter\.characters\.length === 0 \? \{\} : \{ characters: chapter\.characters \}\),\n    \.\.\.\(chapter\.cast\.length === 0 \? \{\} : \{ cast: chapter\.cast \}\),/);
+  const save = POPUP_JS.slice(POPUP_JS.indexOf("function saveChapter() {")).split("\n}\n")[0];
+  assert.equal(/images|imageUrl/.test(save), false, "the images are the server's to remember");
+  // A batch names a scene's characters only when it goes out with the login.
+  assert.match(POPUP_JS, /\.\.\.\(auth\.login \? sceneCast\(chapter\.scenes\[index\]\) : \{\}\),/);
+  assert.equal(POPUP_JS.split("sceneCast(").length - 1, 1, "the quote's is api.js's own");
+});
+
+test("brief 025, popup: the LLM's characters are listed; 產生角色圖（N） has Higgsfield make one image each — thumbnails appear, the quote and the batch then name each scene's characters; a failed one keeps none; a new plan starts without any", async (t) => {
+  const kept = keptConsole();
+  const account = { authenticated: true };
+  const state = { plan: CAST_STORY, images: new Map(), fail: {} };
+  const generated = [];
+  const popup = await openPopup("cast", {}, castServer(account, state, generated), { ...handTimers().globals, ...kept.globals });
+  t.after(popup.close);
+  const { $ } = popup;
+  const sentSince = (from) => popup.requests.slice(from).map((request) => ({ ...request }));
+  assert.equal($("castBlock").hidden, true, "no plan, no characters");
+  assert.equal($("makeCast").hidden, true);
+
+  $("mainText").value = chapterOf(3);
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  // The plan: nothing more is asked of the server than before — the characters came with it.
+  assert.deepEqual(popup.requests.slice(1).map(line), ["POST /split", "GET /auth/status", "POST /quote", "GET /credits"]);
+  assert.deepEqual(popup.requests.find((request) => request.path === "/quote").body, { scenes: [castScene(1), castScene(2), castScene(3)] });
+  // The block: every character with its description and where it is seen; no image yet; the button counts those that would get one.
+  assert.equal($("castBlock").hidden, false);
+  assert.deepEqual(castRows(popup), [
+    { ...LIN, where: "出現在第 1、2 段", image: "" },
+    { ...MEI, where: "出現在第 1 段", image: "" },
+    { ...FERRYMAN, where: "沒有出現在任何一段：不會產生角色圖", image: "" },
+  ]);
+  assert.equal($("makeCast").hidden, false);
+  assert.equal($("makeCast").disabled, false);
+  assert.equal($("makeCast").textContent, "產生角色圖（2）");
+  assert.equal($("castStatus").textContent, "");
+  assert.equal($("styleBlock").hidden, false, "the bible of brief 024 is still there, above it");
+  assert.equal($("chapterStatus").textContent, PLAN_READY);
+  assert.equal($("startBatch").disabled, false, "generation never waits for the images");
+  // Kept with the plan: the list and each scene's names. No image was made: nothing says one was.
+  assert.deepEqual(popup.storage.chapterDraft, {
+    scenes: [
+      { title: "At the gate", prompt: CAST_STORY.scenes[0].prompt, id: "", characters: ["LIN", "MEI"] },
+      { title: "Alone", prompt: CAST_STORY.scenes[1].prompt, id: "", characters: ["LIN"] },
+      { title: "The empty road", prompt: CAST_STORY.scenes[2].prompt, id: "" },
+    ],
+    style: BIBLE,
+    characters: [LIN, MEI, FERRYMAN],
+    batchId: "",
+    base: "",
+  });
+
+  // 產生角色圖（2）, and MEI's is refused: one request per character — a name and a description — and only LIN gets a thumbnail.
+  state.fail.MEI = "higgsfield-mcp: generate_image was refused: this prompt was rejected by moderation";
+  let from = popup.requests.length;
+  await $("makeCast").fire("click");
+  await popup.settle();
+  assert.deepEqual(sentSince(from).slice(0, 3), [
+    { method: "GET", path: "/auth/status", body: undefined },
+    { method: "POST", path: "/characters/images", body: { characters: [LIN] } },
+    { method: "POST", path: "/characters/images", body: { characters: [MEI] } },
+  ]);
+  assert.deepEqual(castRows(popup).map((row) => row.image), ["https://images.test/LIN-1.png", "", ""]);
+  assert.equal($("castStatus").textContent, `已產生 1 張角色圖：生成影片時，角色出現的段落會帶上他的圖。\n1 個角色沒有產生圖（可以再按一次，只會重做沒有圖的）：\nMEI：${state.fail.MEI}`);
+  assert.equal($("makeCast").textContent, "產生角色圖（1）");
+  assert.equal($("makeCast").disabled, false);
+  assert.deepEqual(popup.storage.chapterDraft.cast, ["LIN"]);
+  // The quote is asked again, for what will now be sent: LIN's name where he is seen, and no name for MEI.
+  assert.deepEqual(sentSince(from).slice(3).map(line), ["GET /auth/status", "POST /quote", "GET /credits"]);
+  assert.deepEqual(popup.requests.findLast((request) => request.path === "/quote").body, { scenes: [castScene(1, ["LIN"]), castScene(2, ["LIN"]), castScene(3)] });
+
+  // Pressed again: only the one without an image is made.
+  delete state.fail.MEI;
+  from = popup.requests.length;
+  await $("makeCast").fire("click");
+  await popup.settle();
+  assert.deepEqual(sentSince(from).filter((request) => request.path === "/characters/images"), [{ method: "POST", path: "/characters/images", body: { characters: [MEI] } }]);
+  assert.deepEqual(castRows(popup).map((row) => row.image), ["https://images.test/LIN-1.png", "https://images.test/MEI-2.png", ""]);
+  assert.equal($("castStatus").textContent, "已產生 1 張角色圖：生成影片時，角色出現的段落會帶上他的圖。");
+  assert.equal($("makeCast").textContent, "重新產生角色圖（2）", "each has one: the button would make them all again");
+  assert.deepEqual(popup.storage.chapterDraft.cast, ["LIN", "MEI"]);
+  assert.deepEqual(popup.requests.findLast((request) => request.path === "/quote").body, { scenes: [castScene(1, ["LIN", "MEI"]), castScene(2, ["LIN"]), castScene(3)] });
+  assert.deepEqual(generated, [], "making images generated no video");
+
+  // 開始生成: the server is asked what it still holds, then one batch — each scene with the names of its characters, and nothing else for them.
+  from = popup.requests.length;
+  await $("startBatch").fire("click");
+  await popup.settle();
+  assert.deepEqual(sentSince(from).slice(0, 3).map(line), ["GET /auth/status", "GET /characters/images", "POST /batches"]);
+  assert.deepEqual(generated, [{ provider: "higgsfield", model: WAN, scenes: [castScene(1, ["LIN", "MEI"], { resolution: "480p" }), castScene(2, ["LIN"], { resolution: "480p" }), castScene(3, undefined, { resolution: "480p" })] }]);
+  assert.equal(Object.hasOwn(generated[0].scenes[2], "characters"), false, "a scene with nobody in it is what it always was");
+  assert.equal($("castBlock").hidden, false, "the characters stay on screen beside the batch");
+
+  // The wire, the page, storage and the log: names went out — never a media id, never an address; no key anywhere.
+  for (const request of popup.requests) {
+    const sent = JSON.stringify(request.body ?? {});
+    assert.equal(/media-char|mediaId|imageUrl|images\.test|https?:\/\/(?!127\.0\.0\.1)/.test(sent), false, line(request));
+    assert.equal(/authorization|bearer|token/i.test(sent), false, line(request));
+  }
+  assert.equal(/media-char|mediaId/.test(JSON.stringify(popup.storage)), false, "no media id is kept in the browser");
+  assert.equal(/images\.test|imageUrl/.test(JSON.stringify(popup.storage)), false, "nor an image's address: the server is asked");
+  assert.equal(/media-char/.test(pageText(popup) + JSON.stringify(castRows(popup)) + $("castStatus").textContent), false);
+  assert.deepEqual(kept.logged, [], "nothing is logged at all");
+  assert.deepEqual(strayRequests(popup), []);
+
+  // 重新產生分鏡: a new plan has no images, whatever its characters are called — the server may still hold the old ones.
+  from = popup.requests.length;
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  assert.equal(state.images.size, 2, "the server still holds both");
+  assert.deepEqual(castRows(popup).map((row) => row.image), ["", "", ""]);
+  assert.equal($("makeCast").textContent, "產生角色圖（2）");
+  assert.equal($("castStatus").textContent, "");
+  assert.equal(Object.hasOwn(popup.storage.chapterDraft, "cast"), false);
+  assert.equal(sentSince(from).some((request) => request.path === "/characters/images"), false);
+  assert.deepEqual(popup.requests.findLast((request) => request.path === "/quote").body, { scenes: [castScene(1), castScene(2), castScene(3)] });
+});
+
+test("brief 025, popup: a plan generates without any image — by login or by credential, with characters listed or not — and 產生角色圖 without a login opens the settings instead of spending anything", async (t) => {
+  // By login, the characters listed, the button never pressed: the batch is exactly what it was before brief 025.
+  const account = { authenticated: true };
+  const state = { plan: CAST_STORY, images: new Map(), fail: {} };
+  const generated = [];
+  const popup = await openPopup("cast-none", {}, castServer(account, state, generated), handTimers().globals);
+  t.after(popup.close);
+  const { $ } = popup;
+  $("mainText").value = chapterOf(3);
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  assert.equal($("makeCast").textContent, "產生角色圖（2）");
+  await $("startBatch").fire("click");
+  await popup.settle();
+  assert.deepEqual(generated, [{ provider: "higgsfield", model: WAN, scenes: [castScene(1, undefined, { resolution: "480p" }), castScene(2, undefined, { resolution: "480p" }), castScene(3, undefined, { resolution: "480p" })] }]);
+  assert.equal(popup.requests.some((request) => request.path === "/characters/images"), false, "no image was asked for, and none was asked about");
+  assert.deepEqual(castRows(popup).map((row) => row.image), ["", "", ""]);
+  assert.deepEqual(strayRequests(popup), []);
+
+  // An LLM that lists no characters (or a plan of before): no block at all, and the same batch as ever.
+  const plain = await openPopup("cast-plain", {}, toolServer({ authenticated: true }, { models: [], quote: 5, balance: 9 }, generated), handTimers().globals);
+  t.after(plain.close);
+  plain.$("mainText").value = chapterOf(3);
+  await plain.$("makeVideo").fire("click");
+  await plain.settle();
+  assert.equal(plain.$("castBlock").hidden, true);
+  assert.equal(plain.$("makeCast").hidden, true);
+  assert.equal(plain.$("castList").children.length, 0);
+  assert.deepEqual(Object.keys(plain.storage.chapterDraft).sort(), ["base", "batchId", "scenes", "style"]);
+  assert.deepEqual(plain.storage.chapterDraft.scenes.map((scene) => Object.keys(scene)), [["title", "prompt", "id"], ["title", "prompt", "id"], ["title", "prompt", "id"]]);
+  await plain.$("startBatch").fire("click");
+  await plain.settle();
+  assert.deepEqual(generated[1].scenes.map((scene) => Object.keys(scene)), [["prompt", "durationSec", "resolution"], ["prompt", "durationSec", "resolution"], ["prompt", "durationSec", "resolution"]]);
+  assert.equal(plain.requests.some((request) => request.path === "/characters/images"), false);
+
+  // Not logged in, a credential saved: the characters are listed, and pressing the button opens the settings on the login — nothing is made.
+  const keyedAccount = { authenticated: false };
+  const keyedState = { plan: CAST_STORY, images: new Map(), fail: {} };
+  const keyedGenerated = [];
+  const keyed = await openPopup("cast-keyed", { higgsfieldKey: HF_CREDENTIAL }, castServer(keyedAccount, keyedState, keyedGenerated), handTimers().globals);
+  t.after(keyed.close);
+  keyed.$("mainText").value = chapterOf(3);
+  await keyed.$("makeVideo").fire("click");
+  await keyed.settle();
+  assert.equal(keyed.$("castBlock").hidden, false);
+  assert.equal(keyed.$("makeCast").textContent, "產生角色圖（2）");
+  const from = keyed.requests.length;
+  await keyed.$("makeCast").fire("click");
+  await keyed.settle();
+  assert.equal(keyed.$("settingsView").hidden, false);
+  assert.equal(keyed.$("settingsNotice").hidden, false);
+  assert.equal(keyed.$("settingsNotice").textContent, CAST_NEEDS_LOGIN);
+  assert.equal(keyed.requests.slice(from).some((request) => request.method === "POST"), false, "nothing was posted: no image, no spend");
+  assert.equal(keyedState.images.size, 0);
+  await keyed.$("closeSettings").fire("click");
+  await keyed.settle();
+  assert.equal(keyed.$("makeCast").disabled, false, "the button is free again");
+  // And the plan still generates with the credential: prompts only — a credential has no character images.
+  await keyed.$("startBatch").fire("click");
+  await keyed.settle();
+  assert.deepEqual(keyedGenerated, [{ provider: "higgsfield", apiKey: HF_CREDENTIAL, model: WAN, scenes: [castScene(1, undefined, { resolution: "480p" }), castScene(2, undefined, { resolution: "480p" }), castScene(3, undefined, { resolution: "480p" })] }]);
+  assert.equal(keyed.requests.some((request) => request.path === "/characters/images"), false);
+  assert.deepEqual(strayRequests(keyed), []);
+});
+
+test("brief 025, popup: reopened, the thumbnails come back from the server — and when it no longer holds them (a logout, a restart) the panel says so, sends no name, and still generates", async (t) => {
+  const account = { authenticated: true };
+  const state = { plan: CAST_STORY, images: new Map(), fail: {} };
+  const generated = [];
+  const first = await openPopup("cast-first", {}, castServer(account, state, generated), handTimers().globals);
+  t.after(first.close);
+  first.$("mainText").value = chapterOf(3);
+  await first.$("makeVideo").fire("click");
+  await first.settle();
+  await first.$("makeCast").fire("click");
+  await first.settle();
+  assert.deepEqual(first.storage.chapterDraft.cast, ["LIN", "MEI"]);
+  first.close();
+
+  // The next open: the plan is back, the server is asked which images it holds, and the thumbnails are there — then the quote counts them.
+  const again = await openPopup("cast-again", first.storage, castServer(account, state, generated), handTimers().globals);
+  t.after(again.close);
+  assert.deepEqual(again.requests.filter((request) => request.path === "/characters/images"), [{ method: "GET", path: "/characters/images", body: undefined }]);
+  assert.deepEqual(castRows(again).map((row) => row.image), ["https://images.test/LIN-1.png", "https://images.test/MEI-2.png", ""]);
+  assert.equal(again.$("makeCast").textContent, "重新產生角色圖（2）");
+  assert.equal(again.$("castStatus").textContent, "");
+  assert.deepEqual(again.requests.findLast((request) => request.path === "/quote").body, { scenes: [castScene(1, ["LIN", "MEI"]), castScene(2, ["LIN"]), castScene(3)] });
+  // An image the server holds under a name this plan never had one made for is not this plan's: it is not shown, and not sent.
+  state.images.set("The Ferryman", "https://images.test/of-another-plan.png");
+  await again.$("openSettings").fire("click");
+  await again.$("closeSettings").fire("click");
+  await again.settle();
+  assert.deepEqual(castRows(again).map((row) => row.image), ["https://images.test/LIN-1.png", "https://images.test/MEI-2.png", ""]);
+  again.close();
+
+  // The server lost one (it was restarted, and only MEI was made again by another panel): the panel follows the server.
+  state.images.delete("LIN");
+  const partly = await openPopup("cast-partly", again.storage, castServer(account, state, generated), handTimers().globals);
+  t.after(partly.close);
+  assert.deepEqual(castRows(partly).map((row) => row.image), ["", "https://images.test/MEI-2.png", ""]);
+  assert.equal(partly.$("castStatus").textContent, CAST_GONE);
+  assert.equal(partly.$("makeCast").textContent, "產生角色圖（1）");
+  assert.deepEqual(partly.storage.chapterDraft.cast, ["MEI"]);
+  // Generated as it is: MEI's name where she is seen, LIN by his words alone.
+  await partly.$("startBatch").fire("click");
+  await partly.settle();
+  assert.deepEqual(generated.at(-1).scenes, [castScene(1, ["MEI"], { resolution: "480p" }), castScene(2, undefined, { resolution: "480p" }), castScene(3, undefined, { resolution: "480p" })]);
+  partly.close();
+
+  // Logged out and in again while the panel was closed: the server holds nothing. Said, nothing named, and the plan still generates.
+  state.images.clear();
+  const gone = await openPopup("cast-gone", again.storage, castServer(account, state, generated), handTimers().globals);
+  t.after(gone.close);
+  assert.deepEqual(castRows(gone).map((row) => row.image), ["", "", ""]);
+  assert.equal(gone.$("castStatus").textContent, CAST_GONE);
+  assert.equal(gone.$("makeCast").textContent, "產生角色圖（2）");
+  assert.equal(Object.hasOwn(gone.storage.chapterDraft, "cast"), false);
+  const before = generated.length;
+  await gone.$("startBatch").fire("click");
+  await gone.settle();
+  assert.equal(generated.length, before + 1);
+  assert.deepEqual(generated.at(-1).scenes, [castScene(1, undefined, { resolution: "480p" }), castScene(2, undefined, { resolution: "480p" }), castScene(3, undefined, { resolution: "480p" })]);
+  assert.equal(gone.requests.filter((request) => request.path === "/characters/images").length, 1, "asked once, on opening: with nothing left to ask about, 開始生成 asks nothing more");
+  gone.close();
+
+  // The images vanish between the open and the click (a logout in another window): 開始生成 asks first, and names nobody.
+  state.images = new Map([["LIN", "https://images.test/LIN-9.png"], ["MEI", "https://images.test/MEI-9.png"]]);
+  const late = await openPopup("cast-late", again.storage, castServer(account, state, generated), handTimers().globals);
+  t.after(late.close);
+  assert.deepEqual(castRows(late).map((row) => row.image), ["https://images.test/LIN-9.png", "https://images.test/MEI-9.png", ""]);
+  state.images.clear();
+  await late.$("startBatch").fire("click");
+  await late.settle();
+  assert.deepEqual(generated.at(-1).scenes, [castScene(1, undefined, { resolution: "480p" }), castScene(2, undefined, { resolution: "480p" }), castScene(3, undefined, { resolution: "480p" })]);
+  assert.equal(late.$("castStatus").textContent, CAST_GONE);
+  late.close();
+
+  // A server that cannot be asked about the images (an older one: 404) shows none and names nobody — but forgets nothing: it gave no answer.
+  const old = await openPopup("cast-old-server", again.storage, toolServer(account, { models: [], quote: 5, balance: 9 }, generated), handTimers().globals);
+  t.after(old.close);
+  assert.deepEqual(castRows(old).map((row) => row.image), ["", "", ""]);
+  assert.deepEqual(old.storage.chapterDraft.cast, ["LIN", "MEI"]);
+  assert.equal(old.$("castStatus").textContent, "");
+  await old.$("startBatch").fire("click");
+  await old.settle();
+  assert.deepEqual(generated.at(-1).scenes, [castScene(1, undefined, { resolution: "480p" }), castScene(2, undefined, { resolution: "480p" }), castScene(3, undefined, { resolution: "480p" })]);
+  for (const opened of [first, again, partly, gone, late, old]) {
+    assert.deepEqual(strayRequests(opened), []);
+    assert.equal(/images\.test|media-char/.test(JSON.stringify(opened.storage)), false);
   }
 });
 

@@ -1256,6 +1256,150 @@ test("uploadImage: media_upload, a PUT of the bytes to the URL it gives — with
   assert.equal(fake.calls("generate_video").length + fake.calls("generate_video_batch").length, 0, "uploading generates nothing");
 });
 
+// ---- Brief 025: a character's image — generate_image, then media_import_url ---------------------------
+
+import { HIGGSFIELD_MCP_MAX_IMAGE_PROMPT_CHARS } from "../src/higgsfield-mcp.ts";
+
+/** An answer of `generate_image` as the owner's live tool list describes it: `results[].results[].rawUrl`. */
+const imageAnswer = (rawUrl: unknown, extra: Record<string, unknown> = {}): ToolResult =>
+  structured({ results: [{ id: "img-1", status: "completed", results: [{ rawUrl, type: "image" }] }], cost: 2, request_id: "req-img-1", ...extra });
+
+test("generateImage: one generate_image call with model auto and the prompt — and its answer's results[0].results[0].rawUrl, an https URL, is what comes back", async (t) => {
+  let answer: ToolAnswer = imageAnswer("https://cdn.example.test/images/lin.png?sig=abc");
+  const fake = await withTools(t, { generate_image: () => answer });
+  const p = provider(fake);
+
+  assert.equal(await p.generateImage("Character reference sheet: a lean man in a grey wool coat"), "https://cdn.example.test/images/lin.png?sig=abc");
+  // The arguments are the live schema's, to the letter: `{ params: { model: "auto", prompt } }` — the model is not the caller's to name.
+  assert.deepEqual(fake.calls("generate_image"), [{ params: { model: "auto", prompt: "Character reference sheet: a lean man in a grey wool coat" } }]);
+  assert.equal(HIGGSFIELD_MCP_MODEL, "auto");
+  assert.equal(p.generateImage.length, 1, "a prompt, and nothing else");
+  // Only that place is read: the first image of the first result. Other URLs in the answer are not taken in its stead.
+  answer = structured({ results: [{ id: "img-2", results: [{ rawUrl: "https://cdn.example.test/a.png" }, { rawUrl: "https://cdn.example.test/b.png" }] }, { id: "img-3", results: [{ rawUrl: "https://cdn.example.test/c.png" }] }] });
+  assert.equal(await p.generateImage("x"), "https://cdn.example.test/a.png");
+
+  // No URL at that place: a throw that says so — never another field's URL, never an invented one.
+  for (const output of [
+    {},
+    { results: [] },
+    { results: [{ id: "img-4", status: "queued", results: [] }] },
+    { results: [{ id: "img-5", url: "https://cdn.example.test/elsewhere.png", results: [{ url: "https://cdn.example.test/other-field.png" }] }] },
+    { results: [{ results: [{ rawUrl: "" }] }] },
+    { results: [{ results: [{ rawUrl: 7 }] }] },
+    { results: [{ results: [{ rawUrl: ["https://cdn.example.test/a.png"] }] }] },
+    { rawUrl: "https://cdn.example.test/top-level.png" },
+    { results: { 0: { results: [{ rawUrl: "https://cdn.example.test/not-a-list.png" }] } } },
+    { note: TOKEN },
+  ]) {
+    answer = structured(output);
+    await assert.rejects(
+      p.generateImage("x"),
+      (err: Error) => /^higgsfield-mcp: unexpected generate_image answer \(no results\[0\]\.results\[0\]\.rawUrl\): .* — an image may or may not have been made: check the Higgsfield account before generating it again\.$/.test(err.message) && !err.message.includes("SECRET"),
+      JSON.stringify(output),
+    );
+  }
+
+  // A URL that is not a plain https one is not passed on: not http (not even the MCP host's own), no other scheme, no credentials, nothing odd.
+  const odd = [
+    "http://cdn.example.test/lin.png",
+    `${fake.url.replace("/mcp", "")}/images/lin.png`,
+    "file:///etc/passwd",
+    "data:image/png;base64,iVBORw0KGgo=",
+    "javascript:alert(1)",
+    "ftp://cdn.example.test/lin.png",
+    "//cdn.example.test/lin.png",
+    "cdn.example.test/lin.png",
+    "https://user:pass@cdn.example.test/lin.png",
+    "https://token@cdn.example.test/lin.png",
+    "https://cdn.example.test/lin.png\nhttps://evil.example.test/x.png",
+    "https://cdn.example.test/a b.png",
+    " https://cdn.example.test/lin.png",
+    "https://",
+    `https://cdn.example.test/${"a".repeat(2100)}.png`,
+  ];
+  for (const url of odd) {
+    answer = imageAnswer(url);
+    await assert.rejects(p.generateImage("x"), (err: Error) => err.message === "higgsfield-mcp: generate_image gave an image URL that may not be used (https only, no credentials)", JSON.stringify(url));
+  }
+
+  // A refusal says the tool's reason, without the token; an `error` in place of a result is a failure too.
+  answer = { isError: true, content: [{ type: "text", text: `not enough credits (${TOKEN})` }] };
+  await assert.rejects(p.generateImage("x"), (err: Error) => err.message === "higgsfield-mcp: generate_image was refused: not enough credits ([redacted])");
+  answer = structured({ error: { message: "prompt rejected by moderation" } });
+  await assert.rejects(p.generateImage("x"), (err: Error) => err.message === "higgsfield-mcp: generate_image failed: prompt rejected by moderation");
+
+  // What cannot be a prompt is refused before anything is sent.
+  const asked = fake.requests.length;
+  for (const prompt of ["", "   ", undefined, 7, ["a"]]) {
+    await assert.rejects(p.generateImage(prompt as unknown as string), /^Error: higgsfield-mcp: the image prompt must be a non-empty string$/, JSON.stringify(prompt));
+  }
+  await assert.rejects(p.generateImage("a".repeat(HIGGSFIELD_MCP_MAX_IMAGE_PROMPT_CHARS + 1)), /^Error: higgsfield-mcp: the image prompt is longer than 4000 characters$/);
+  assert.equal(fake.requests.length, asked);
+  // One call per image, every time: nothing above was sent twice, and no video was generated.
+  assert.equal(fake.calls("generate_image").length, 2 + 10 + odd.length + 2);
+  assert.equal(fake.calls("generate_video").length + fake.calls("generate_video_batch").length + fake.calls("media_import_url").length, 0);
+});
+
+test("generateImage: a call that gets no answer is not sent again — it spends credits, and may have been accepted", async (t) => {
+  let hits = 0;
+  const fake = await fakeMcp(t, {
+    intercept: (seen, _res, req) => {
+      if (seen.body?.method === "tools/call" && seen.body.params.name === "generate_image") {
+        hits += 1;
+        req.socket.destroy(); // the connection drops with the call on its way
+        return true;
+      }
+      return false;
+    },
+  });
+  await assert.rejects(provider(fake).generateImage("x"), /^Error: higgsfield-mcp: tools\/call generate_image got no answer \(.+\) — it may or may not have been accepted, and it is not sent again: check the Higgsfield account before generating again$/);
+  assert.equal(hits, 1);
+});
+
+test("importImage: media_import_url with { url, type: \"image\", filename } — the media id it answers with comes back, and one is never made up", async (t) => {
+  let answer: ToolAnswer = structured({ media_id: "media-lin-1", status: "ready" });
+  const fake = await withTools(t, { media_import_url: () => answer });
+  const p = provider(fake);
+  const url = "https://cdn.example.test/images/lin.png?sig=abc";
+
+  assert.equal(await p.importImage(url, "character-1.png"), "media-lin-1");
+  assert.deepEqual(fake.calls("media_import_url"), [{ url, type: "image", filename: "character-1.png" }]);
+  // Without a file name, or with one that is not a plain one, a plain default goes.
+  assert.equal(await p.importImage(url), "media-lin-1");
+  assert.equal(await p.importImage(url, "../../etc/passwd"), "media-lin-1");
+  assert.deepEqual(fake.calls("media_import_url").slice(1).map((args) => args.filename), ["reference.png", "reference.png"]);
+  // The id by another of the names the upload answers use.
+  answer = structured({ media: { id: "media-lin-2" } });
+  assert.equal(await p.importImage(url), "media-lin-2");
+
+  // The adapter fetches nothing itself: Higgsfield is handed the address. (A fetch of it would have been caught by the guard of this file.)
+  assert.deepEqual(LEFT_THE_MACHINE, []);
+  assert.deepEqual(fake.rpc("tools/call").map((request) => request.body.params.name), ["media_import_url", "media_import_url", "media_import_url", "media_import_url"]);
+
+  // No id in the answer — or a "media id" that is a URL: a throw that names the fields it had, not their values. No id is invented.
+  for (const [output, fields] of [
+    [{}, "nothing"],
+    [{ status: "ready" }, "status"],
+    [{ media_id: "" }, "media_id"],
+    [{ media_id: 12 }, "media_id"],
+    [{ media_id: "https://cdn.example.test/lin.png" }, "media_id"],
+    [{ url, note: TOKEN }, "url, note"],
+  ] as [Record<string, unknown>, string][]) {
+    answer = structured(output);
+    await assert.rejects(p.importImage(url), (err: Error) => err.message === `higgsfield-mcp: unexpected media_import_url answer (no media id; it has: ${fields})`, JSON.stringify(output));
+  }
+  answer = { isError: true, content: [{ type: "text", text: `url not reachable (${TOKEN})` }] };
+  await assert.rejects(p.importImage(url), (err: Error) => err.message === "higgsfield-mcp: media_import_url was refused: url not reachable ([redacted])");
+
+  // A URL that is not a plain https one is not handed over at all.
+  const asked = fake.requests.length;
+  for (const bad of ["http://cdn.example.test/lin.png", "file:///etc/passwd", "data:image/png;base64,AAAA", "https://user:pass@cdn.example.test/lin.png", "not a url", "", undefined, 7]) {
+    await assert.rejects(p.importImage(bad as unknown as string), /^Error: higgsfield-mcp: the image URL may not be imported \(https only, no credentials\)$/, JSON.stringify(bad));
+  }
+  assert.equal(fake.requests.length, asked);
+  assert.equal(fake.calls("generate_image").length + fake.calls("generate_video").length, 0, "importing generates nothing");
+});
+
 test("these tests never left this machine", () => {
   assert.deepEqual(LEFT_THE_MACHINE, []);
 });

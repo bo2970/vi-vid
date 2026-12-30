@@ -60,6 +60,16 @@
   #styleBlock .label { margin-top: 0; font-weight: 600; }
   #planStyle { margin-top: 2px; white-space: pre-wrap; overflow-wrap: anywhere; }
   #characterFile { width: auto; flex: 1; }
+  /* The characters of a storyboard and their reference images (brief 025): made on request, shown small. */
+  #castBlock { margin-top: 10px; padding: 8px; border-radius: 6px; background: #eef5ee; }
+  #castBlock .label { margin-top: 0; font-weight: 600; }
+  .cast { display: flex; gap: 8px; align-items: flex-start; margin-top: 6px; }
+  .cast > div { flex: 1; min-width: 0; }
+  .cast img { flex: none; height: 72px; max-width: 96px; border-radius: 4px; object-fit: cover; }
+  .cast-name { font-weight: 600; }
+  .cast .note { margin-top: 0; }
+  #makeCast { margin-top: 8px; }
+  #castStatus { white-space: pre-wrap; overflow-wrap: anywhere; }
   /* The side panel (brief 022): about 400 px wide, as tall as the window. One column, nothing
      wider than the panel, a text area with room to read in, and buttons that wrap, not run off. */
   @media (max-width: 480px) {
@@ -124,6 +134,13 @@
         <div class="label">角色設定（每鏡會重複這些描述）</div>
         <div id="planStyle"></div>
         <div class="note">LLM 從全文整理出來的整體畫風和每個角色的外觀。生成前請先看過；要改某一段的描述，展開下面的「分鏡」直接改那一段的 prompt。</div>
+      </div>
+      <div id="castBlock" hidden>
+        <div class="label">角色圖（可選）</div>
+        <div id="castList"></div>
+        <button id="makeCast" type="button">產生角色圖</button>
+        <div id="castStatus" class="note"></div>
+        <div class="note">按下後，Higgsfield 會替每個角色產生一張參考圖：這會花登入帳號的 Higgsfield credits（張數就是按鈕上的數字；費用以 Higgsfield 帳單為準，ViVid 不會替你加購）。需要先在設定登入 Higgsfield。產生後，生成影片時角色出現的段落會帶上他的圖，讓各段的臉保持一致；沒有出現在任何一段的角色不會產生圖。不產生也可以直接按「開始生成」：各段仍然只靠 prompt 裡的文字描述角色。圖只由 server 記在記憶體裡，登出或 server 重新啟動後要重新產生；縮圖直接從 Higgsfield 給的圖片網址載入。</div>
       </div>
       <div id="confirm" hidden>
         <div id="planHeader"></div>

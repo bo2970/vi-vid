@@ -490,3 +490,142 @@ test("POST /split: an LLM that never answers → 502 after the timeout, and the 
   assert.match(res.json.error, /^LLM request timed out after \d+ s$/);
   assert.equal(aborted, true);
 });
+
+// ---- Brief 025: the plan's characters as a list, and the names of those seen in each scene ------------
+
+import { MAX_CHARACTER_DESCRIPTION_CHARS, MAX_CHARACTER_NAME_CHARS, MAX_PLAN_CHARACTERS } from "../src/llm.ts";
+
+const CAST_PLAN = {
+  style: "Ink-wash look. LIN: a lean man, grey wool coat. MEI: a young woman, red scarf.",
+  characters: [
+    { name: "LIN", description: "A lean man in his thirties, grey wool coat, short black hair." },
+    { name: "MEI", description: "A young woman with a red scarf and a long braid." },
+  ],
+  scenes: [
+    { title: "Into the rain", prompt: "A lean man in a grey wool coat walks into heavy rain at dusk.", characters: ["LIN"] },
+    { title: "Under the bridge", prompt: "A young woman with a red scarf waits under a stone bridge as the lean man arrives.", characters: ["MEI", "LIN"] },
+    { title: "The empty road", prompt: "Rain falls on an empty road, lantern light fading.", characters: [] },
+  ],
+};
+
+test("brief 025, parseScenePlan: the characters and each scene's names are kept — and a reply without them parses exactly as it did", () => {
+  // As asked for: the list as written, each scene with the names it gave (its own order); a scene that names nobody has no field.
+  assert.deepEqual(parseScenePlan(JSON.stringify(CAST_PLAN)), {
+    style: CAST_PLAN.style,
+    scenes: [
+      { title: "Into the rain", prompt: CAST_PLAN.scenes[0].prompt, characters: ["LIN"] },
+      { title: "Under the bridge", prompt: CAST_PLAN.scenes[1].prompt, characters: ["MEI", "LIN"] },
+      { title: "The empty road", prompt: CAST_PLAN.scenes[2].prompt },
+    ],
+    characters: CAST_PLAN.characters,
+  });
+
+  // An old reply — no `characters` anywhere — is the plan it always was: the same keys, nothing added, not even empty lists.
+  const old = parseScenePlan(JSON.stringify(PLAN));
+  assert.deepEqual(old, PLAN);
+  assert.deepEqual(Object.keys(old), ["style", "scenes"]);
+  assert.deepEqual(old.scenes.map((scene) => Object.keys(scene)), [["title", "prompt"], ["title", "prompt"]]);
+  // Scene names without a list to stand on are not kept: there is no look to go with them.
+  const unlisted = parseScenePlan(JSON.stringify({ ...PLAN, scenes: PLAN.scenes.map((scene) => ({ ...scene, characters: ["Mara"] })) }));
+  assert.deepEqual(unlisted, PLAN);
+
+  // A character list that is not one, or holds nothing usable, is no list — and still a plan.
+  for (const characters of [null, "LIN", 7, {}, [], [null, 7, "LIN", ["LIN"]], [{ name: "LIN" }], [{ description: "a man" }], [{ name: "  ", description: "a man" }], [{ name: 7, description: "x" }], [{ name: "LIN", description: "   " }], [{ name: "LIN", description: ["a man"] }]]) {
+    assert.deepEqual(parseScenePlan(JSON.stringify({ ...CAST_PLAN, characters })), { style: CAST_PLAN.style, scenes: CAST_PLAN.scenes.map(({ title, prompt }) => ({ title, prompt })) }, JSON.stringify(characters));
+  }
+
+  // Names are tidied and listed once; a scene's names are matched to the list whatever their case, a name the plan does not list is dropped.
+  const messy = parseScenePlan(
+    JSON.stringify({
+      style: "",
+      characters: [
+        { name: "  Lin \n Wei ", description: "  a lean man  " },
+        { name: "lin wei", description: "the same man, listed twice" },
+        { name: "MEI", description: "a young woman" },
+        { name: "x".repeat(MAX_CHARACTER_NAME_CHARS + 1), description: "a name that is not one" },
+        { name: "y".repeat(MAX_CHARACTER_NAME_CHARS), description: "d".repeat(MAX_CHARACTER_DESCRIPTION_CHARS + 500) },
+      ],
+      scenes: [
+        { prompt: "one", characters: ["LIN WEI", "mei", "Lin Wei", "A stranger", 7, null, { name: "MEI" }] },
+        { prompt: "two", characters: "MEI" },
+        { prompt: "three", characters: ["nobody listed"] },
+      ],
+    }),
+  );
+  assert.deepEqual(messy.characters?.map((character) => character.name), ["Lin Wei", "MEI", "y".repeat(MAX_CHARACTER_NAME_CHARS)]);
+  assert.equal(messy.characters?.[0].description, "a lean man");
+  assert.equal(messy.characters?.[2].description.length, MAX_CHARACTER_DESCRIPTION_CHARS);
+  assert.deepEqual(messy.scenes.map((scene) => scene.characters), [["Lin Wei", "MEI"], undefined, undefined]);
+
+  // Never more than the route that makes their images takes.
+  assert.equal(MAX_PLAN_CHARACTERS, 8);
+  assert.equal(MAX_CHARACTER_DESCRIPTION_CHARS, 1000);
+  const crowd = parseScenePlan(JSON.stringify({ characters: Array.from({ length: 12 }, (_, i) => ({ name: `Person ${i + 1}`, description: "someone" })), scenes: [{ prompt: "a crowd", characters: ["Person 1", "Person 8", "Person 9"] }] }));
+  assert.deepEqual(crowd.characters?.map((character) => character.name), ["Person 1", "Person 2", "Person 3", "Person 4", "Person 5", "Person 6", "Person 7", "Person 8"]);
+  assert.deepEqual(crowd.scenes[0].characters, ["Person 1", "Person 8"]);
+});
+
+test("brief 025, parseScenePlan: a scene that says nothing about who is in it gets the listed characters its prompt names — as a word of their own, and only then", () => {
+  const plan = parseScenePlan(
+    JSON.stringify({
+      characters: [
+        { name: "Li", description: "a tall woman in a blue coat" },
+        { name: "Old Chen", description: "an old man with a cane" },
+        { name: "美", description: "a girl with a red scarf" },
+      ],
+      scenes: [
+        { prompt: "LI, a tall woman in a blue coat, walks through the market." },
+        { prompt: "Lighting flickers over the old Chenoweth bridge." },
+        { prompt: "old chen leans on his cane while Li's shadow crosses the wall." },
+        { prompt: "美走進雨裡, a girl with a red scarf." },
+        { prompt: "Li waits alone.", characters: [] },
+        { prompt: "Li waits with someone.", characters: ["Old Chen"] },
+      ],
+    }),
+  );
+  assert.deepEqual(plan.scenes.map((scene) => scene.characters), [
+    ["Li"],
+    undefined, // "Lighting" is not Li, "Chenoweth" is not Old Chen
+    ["Li", "Old Chen"],
+    ["美"],
+    undefined, // the scene said nobody: its word, not the prompt's
+    ["Old Chen"], // the scene said who: its word, not the prompt's
+  ]);
+});
+
+test("brief 025, the system prompt asks for the characters as a list and for each scene's names — and keeps every line it was held to", () => {
+  for (const prompt of [splitSystemPrompt("adapt"), splitSystemPrompt("off")]) {
+    assert.match(prompt, /- Also list the recurring characters \(at most 8\) in "characters": a short unique name and a one-sentence\n  look for each\. Give every scene a "characters" array too: the names, exactly as listed, of those seen in it\.\n/);
+    assert.ok(prompt.includes('"characters": [{"name": "...", "description": "..."}, ...],\n "scenes": [{"title": "...", "prompt": "..."}, ...]}'));
+    // The rule of brief 024 stands: the look is described once and repeated in every scene's prompt.
+    assert.match(prompt, /- Keep recurring characters consistent: describe each one's key look once in "style", and\n  repeat those key descriptors in every scene prompt where they appear\.\n/);
+    assert.match(prompt, /^You are a storyboard artist who turns prose into short cinematic video scenes\.\n/);
+    assert.match(prompt, /- 3 to 12 scenes, following the requested count\.\n/);
+    assert.ok(prompt.endsWith(' "scenes": [{"title": "...", "prompt": "..."}, ...]}'));
+  }
+  assert.equal(SPLIT_SYSTEM_PROMPT.split("\n").length, 17);
+});
+
+test("brief 025, POST /split answers with the characters when the LLM listed them — and with exactly { style, scenes } when it did not", async (t) => {
+  let reply: unknown = CAST_PLAN;
+  const llm = fakeFetch(() => completion(JSON.stringify(reply)));
+  const { post } = await startServer(t, llm.fetch);
+
+  const withCast = await post("/split", { text: TEXT, llm: LLM });
+  assert.equal(withCast.status, 200);
+  assert.deepEqual(withCast.json, {
+    style: CAST_PLAN.style,
+    scenes: [
+      { title: "Into the rain", prompt: CAST_PLAN.scenes[0].prompt, characters: ["LIN"] },
+      { title: "Under the bridge", prompt: CAST_PLAN.scenes[1].prompt, characters: ["MEI", "LIN"] },
+      { title: "The empty road", prompt: CAST_PLAN.scenes[2].prompt },
+    ],
+    characters: CAST_PLAN.characters,
+  });
+
+  reply = PLAN;
+  const old = await post("/split", { text: TEXT, llm: LLM });
+  assert.equal(old.status, 200);
+  assert.deepEqual(old.json, PLAN);
+  assert.deepEqual(Object.keys(old.json), ["style", "scenes"]);
+});

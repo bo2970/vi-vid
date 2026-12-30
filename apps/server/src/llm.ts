@@ -40,15 +40,35 @@ export function isLoopbackUrl(value: string): boolean {
   return host === "localhost" || host === "[::1]" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
 }
 
+/** One recurring character of a plan (brief 025): a name the scenes refer to it by, and its look in a sentence. */
+export interface PlanCharacter {
+  name: string;
+  description: string;
+}
+
+/** The most characters a plan lists: what one `POST /characters/images` takes. */
+export const MAX_PLAN_CHARACTERS = 8;
+/** The longest name a character may have; a longer "name" is not one, and the entry is left out. */
+export const MAX_CHARACTER_NAME_CHARS = 80;
+/** The longest description of a character; a longer one is cut to this. */
+export const MAX_CHARACTER_DESCRIPTION_CHARS = 1000;
+
 export interface Scene {
   title: string;
   prompt: string;
+  /**
+   * The plan's characters seen in this scene, by `PlanCharacter.name` — never a name the plan
+   * does not list. Not there when there are none (or the plan lists no characters at all).
+   */
+  characters?: string[];
 }
 
 export interface ScenePlan {
   /** Overall look + recurring character descriptors; `""` when the model gave none. */
   style: string;
   scenes: Scene[];
+  /** The recurring characters, at most `MAX_PLAN_CHARACTERS`. Not there when the model listed none. */
+  characters?: PlanCharacter[];
 }
 
 /**
@@ -73,20 +93,26 @@ export const MATURE_RULE = `- Mature content: if the text describes sex, nudity,
   write sexual acts, arousal, or nudity into a scene; keep every scene filmable.
 `;
 
-/** The system prompt for a mode. The two modes differ by `MATURE_RULE` and nothing else. */
+/**
+ * The system prompt for a mode. The two modes differ by `MATURE_RULE` and nothing else.
+ *
+ * Brief 025: the plan is also asked for its recurring characters as a list, and for the names
+ * of those seen in each scene — said in a rule, because the JSON example's last line is held to
+ * what it was (`llm.test.ts`). `parseScenePlan` takes a reply with or without either.
+ */
 export function splitSystemPrompt(mature: MatureMode = "adapt"): string {
   return `You are a storyboard artist who turns prose into short cinematic video scenes.
-Read the text and produce a scene plan for a short video adaptation.
-Rules:
+Read the text and produce a scene plan for a short video adaptation. Rules:
 - 3 to 12 scenes, following the requested count.
-- Each scene: a short title (3-6 words) and ONE vivid English visual prompt, 1-2 sentences,
-  describing people, action, setting, light and mood. Camera language welcome. No dialogue
-  lines, no on-screen text.
+- Each scene: a short title (3-6 words) and ONE vivid English visual prompt, 1-2 sentences, describing
+  people, action, setting, light and mood. Camera language welcome. No dialogue lines, no on-screen text.
 - Keep recurring characters consistent: describe each one's key look once in "style", and
   repeat those key descriptors in every scene prompt where they appear.
+- Also list the recurring characters (at most ${MAX_PLAN_CHARACTERS}) in "characters": a short unique name and a one-sentence
+  look for each. Give every scene a "characters" array too: the names, exactly as listed, of those seen in it.
 - Skip passages with nothing visual (inner monologue, exposition); merge small beats.
 ${mature === "off" ? "" : MATURE_RULE}Return ONLY a JSON object, no code fences, no commentary:
-{"style": "<one paragraph: overall look + recurring character descriptors>",
+{"style": "<one paragraph: overall look + recurring character descriptors>", "characters": [{"name": "...", "description": "..."}, ...],
  "scenes": [{"title": "...", "prompt": "..."}, ...]}`;
 }
 
@@ -305,6 +331,7 @@ export function parseScenePlan(reply: string): ScenePlan {
     if (!plan || !Array.isArray(plan.scenes)) {
       continue;
     }
+    const characters = planCharacters(plan.characters);
     const scenes: Scene[] = [];
     for (const entry of plan.scenes) {
       const scene = asRecord(entry);
@@ -312,13 +339,81 @@ export function parseScenePlan(reply: string): ScenePlan {
         continue;
       }
       const title = typeof scene.title === "string" ? scene.title.trim() : "";
-      scenes.push({ title: title === "" ? `Scene ${scenes.length + 1}` : title, prompt: scene.prompt.trim() });
+      const prompt = scene.prompt.trim();
+      const seen = sceneCharacters(scene.characters, prompt, characters);
+      scenes.push({ title: title === "" ? `Scene ${scenes.length + 1}` : title, prompt, ...(seen.length > 0 ? { characters: seen } : {}) });
     }
     if (scenes.length > 0) {
-      return { style: typeof plan.style === "string" ? plan.style.trim() : "", scenes };
+      return { style: typeof plan.style === "string" ? plan.style.trim() : "", scenes, ...(characters.length > 0 ? { characters } : {}) };
     }
   }
   throw new Error("LLM reply has no usable scene plan");
+}
+
+/**
+ * The `characters` of a plan as the model wrote them, held to what can be used: entries with a
+ * name (white space collapsed, at most `MAX_CHARACTER_NAME_CHARS`) and a description (cut to
+ * `MAX_CHARACTER_DESCRIPTION_CHARS`), a name once (whatever its case), and at most
+ * `MAX_PLAN_CHARACTERS` of them. Anything else — no list, an entry that is not an object, a
+ * field that is not text — is left out, never an error: the plan is still a plan.
+ */
+function planCharacters(value: unknown): PlanCharacter[] {
+  const characters: PlanCharacter[] = [];
+  for (const entry of Array.isArray(value) ? value : []) {
+    const character = asRecord(entry);
+    const name = typeof character?.name === "string" ? character.name.replace(/\s+/g, " ").trim() : "";
+    const description = typeof character?.description === "string" ? character.description.trim() : "";
+    if (name === "" || name.length > MAX_CHARACTER_NAME_CHARS || description === "") {
+      continue;
+    }
+    if (characters.some((listed) => listed.name.toLowerCase() === name.toLowerCase())) {
+      continue;
+    }
+    characters.push({ name, description: description.slice(0, MAX_CHARACTER_DESCRIPTION_CHARS).trim() });
+    if (characters.length === MAX_PLAN_CHARACTERS) {
+      break;
+    }
+  }
+  return characters;
+}
+
+/**
+ * Which of the plan's `characters` are in a scene, by their listed names and in the scene's order.
+ * - The scene says so itself (`"characters": [...]`): its names, each matched to a listed
+ *   character whatever its case. A name the plan does not list is dropped — there is no look to
+ *   go with it — and an empty list means nobody.
+ * - The scene says nothing (an older reply, a model that skipped the field): the listed
+ *   characters whose name stands in the scene's prompt as a word of its own.
+ */
+function sceneCharacters(value: unknown, prompt: string, characters: PlanCharacter[]): string[] {
+  if (characters.length === 0) {
+    return [];
+  }
+  if (!Array.isArray(value)) {
+    return characters.filter((character) => mentions(prompt, character.name)).map((character) => character.name);
+  }
+  const seen: string[] = [];
+  for (const entry of value) {
+    const asked = typeof entry === "string" ? entry.replace(/\s+/g, " ").trim().toLowerCase() : "";
+    const listed = characters.find((character) => character.name.toLowerCase() === asked);
+    if (listed && !seen.includes(listed.name)) {
+      seen.push(listed.name);
+    }
+  }
+  return seen;
+}
+
+/**
+ * Whether `name` stands in `text`, whatever its case. A name in ASCII has to be a word of its
+ * own ("Li" is not in "Lighting"); any other script has no such word breaks to go by, and is
+ * looked for as it is.
+ */
+function mentions(text: string, name: string): boolean {
+  if (!/^[\x20-\x7e]+$/.test(name)) {
+    return text.toLowerCase().includes(name.toLowerCase());
+  }
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`, "iu").test(text);
 }
 
 /**
