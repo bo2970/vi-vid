@@ -10,6 +10,7 @@ import {
   LAZY_CHARS_PER_SCENE,
   LAZY_CHARS_PER_SCENE_RANGE,
   LAZY_MAX_SCENES,
+  LAZY_PROMPT_OVERHEAD,
   LAZY_SHOT_SUFFIX,
   chunkText,
   cleanText,
@@ -37,7 +38,9 @@ function squeezed(text: string): string {
 test("the defaults: 24 scenes at most, about 240 characters of text per 5-second clip", () => {
   assert.equal(LAZY_MAX_SCENES, 24);
   assert.equal(LAZY_CHARS_PER_SCENE, 240);
-  assert.deepEqual(LAZY_CHARS_PER_SCENE_RANGE, { min: 40, max: 2000 });
+  // Brief 022: the ceiling is the longest prompt in Higgsfield's published model docs, so a value read
+  // from a model's own metadata is accepted. The default did not move.
+  assert.deepEqual(LAZY_CHARS_PER_SCENE_RANGE, { min: 40, max: 52000 });
 });
 
 test("chunkText: paragraphs are packed whole while they fit, and a chunk ends at the paragraph break", () => {
@@ -95,9 +98,10 @@ test("chunkText: a tiny chunk is merged into what follows instead of becoming a 
   assert.deepEqual(chunkText(`第一章\n\n${long}`, 240), [`第一章\n${parts[0]}${parts[1]}${parts[2]}`, parts[3]]);
   // …and one before a paragraph that fits is simply packed with it.
   assert.deepEqual(chunkText(`第一章\n\n${parts[0]}`, 240), [`第一章\n${parts[0]}`]);
-  // A paragraph that is not tiny (a sixth of the limit or more) keeps its paragraph break.
+  // Brief 022: a paragraph that is not tiny no longer keeps its paragraph break either — the chunk is filled
+  // (50 + 1 + 70 + 70 = 191; the third sentence would make it 261) before the next one opens.
   const opening = sentence("序", 50);
-  assert.deepEqual(chunkText(`${opening}\n\n${long}`, 240), [opening, parts[0] + parts[1] + parts[2], parts[3]]);
+  assert.deepEqual(chunkText(`${opening}\n\n${long}`, 240), [`${opening}\n${parts[0]}${parts[1]}`, parts[2] + parts[3]]);
 
   // The one exception: the very next sentence does not fit beside it — and a sentence is not cut for it.
   const whole = sentence("長", 239);
@@ -124,6 +128,82 @@ test("chunkText: no chunk is over the limit, and nothing of the text is lost or 
     }
     assert.equal(squeezed(chunks.join("")), squeezed(cleanText(chapter)), `limit ${limit}`);
   }
+});
+
+// ---- Brief 022: scenes are filled to the cap ---------------------------------------------------------
+
+test("brief 022, chunkText fills a chunk before the next one opens: a paragraph break does not close one that has room for the next sentence", () => {
+  const lead = sentence("甲", 130);
+  const [s1, s2, s3] = [sentence("乙", 100), sentence("丙", 100), sentence("丁", 60)];
+  // Before: [130], [100 + 100], [60] — the second paragraph did not fit whole, so the first chunk closed at
+  // 130 of 240 and the paragraph's last sentence was left a scene of its own. Now the first chunk takes the
+  // sentence it has room for (130 + 1 + 100 = 231) and the short tail joins the sentence before it.
+  assert.deepEqual(chunkText(`${lead}\n\n${s1}${s2}${s3}`, 240), [`${lead}\n${s1}`, s2 + s3]);
+  // A short paragraph between two long ones is no scene of its own when it fits the one before it.
+  const [before, between, after] = [sentence("前", 150), sentence("中", 60), sentence("後", 200)];
+  assert.deepEqual(chunkText(`${before}\n\n${between}${after}`, 240), [`${before}\n${between}`, after]);
+  // A closing line joins the last scene when it fits — and stays one of its own only when it does not:
+  // the limit is a hard one, and a sentence is not cut to make room.
+  assert.deepEqual(chunkText(`${sentence("文", 200)}\n\n（本章完）`, 240), [`${sentence("文", 200)}\n（本章完）`]);
+  assert.deepEqual(chunkText(`${sentence("文", 238)}\n\n（本章完）`, 240), [sentence("文", 238), "（本章完）"]);
+  // Every chunk but the last is full: the sentence after it would not have fitted.
+  const story = Array.from({ length: 40 }, (_, i) => sentence("句", 20 + (i * 7) % 60)).join("");
+  for (const limit of [120, 240, 613, 1000]) {
+    const chunks = chunkText(story, limit);
+    let at = 0;
+    for (const [index, chunk] of chunks.entries()) {
+      at += chunk.length;
+      if (index < chunks.length - 1) {
+        const next = story.slice(at).match(/^[^。]*。/)?.[0] ?? "";
+        assert.ok(chunk.length + next.length > limit, `limit ${limit}, chunk ${index}: ${chunk.length} + ${next.length} would have fitted`);
+      }
+    }
+    assert.equal(chunks.join(""), story, `limit ${limit}`);
+  }
+});
+
+test("brief 022, a larger cap makes fewer, fuller scenes of the same text — and a short text is not padded out", () => {
+  // A chapter of 60 paragraphs, three sentences each: about 12 000 characters.
+  const chapter = Array.from({ length: 60 }, (_, i) => `第${i + 1}段。` + sentence("敘", 90) + sentence("述", 100)).join("\n\n");
+  const narrow = chunkText(chapter, 240);
+  const wide = chunkText(chapter, 2000);
+  const widest = chunkText(chapter, 10_000 - LAZY_PROMPT_OVERHEAD);
+  assert.ok(narrow.length > 40, String(narrow.length));
+  assert.ok(wide.length < narrow.length / 5, `${wide.length} of ${narrow.length}`);
+  assert.equal(widest.length, 2);
+  // Fuller: every scene but the last holds at least nine tenths of what it may (a sentence here is 100 characters at most).
+  for (const chunk of wide.slice(0, -1)) {
+    assert.ok(chunk.length > 1800 && chunk.length <= 2000, String(chunk.length));
+  }
+  assert.ok(widest[0].length > 9700 && widest[0].length <= 10_000 - LAZY_PROMPT_OVERHEAD, String(widest[0].length));
+  // Nothing is lost on the way, whatever the cap.
+  for (const chunks of [narrow, wide, widest]) {
+    assert.equal(squeezed(chunks.join("")), squeezed(chapter));
+  }
+  // The count follows the text: with the default cap this chapter is cut off at 24 scenes, with a wide one it
+  // is a plan of 6 — and a text that fits one scene is one scene, never padded to a count.
+  assert.equal(lazySplit(chapter).scenes.length, 24);
+  assert.equal(lazySplit(chapter, { charsPerScene: 2000 }).scenes.length, wide.length);
+  assert.equal(wide.length, 6);
+  assert.equal(lazySplit("夜色很深。\n\n他推開門，走進了雨裡。", { charsPerScene: 2000, maxScenes: 21 }).scenes.length, 1);
+  assert.equal(lazySplit(chapter, { charsPerScene: 52000 }).scenes.length, 1);
+});
+
+test("brief 022, the prompt stays within the limit it was sized for: the chunk, a blank line and the shot description", () => {
+  assert.equal(LAZY_PROMPT_OVERHEAD, "\n\n".length + LAZY_SHOT_SUFFIX.length);
+  const text = sentence("長", 50).repeat(600); // 30 000 characters
+  for (const promptMax of [800, 2000, 10_000, 25_000]) {
+    const plan = lazySplit(text, { charsPerScene: promptMax - LAZY_PROMPT_OVERHEAD });
+    for (const scene of plan.scenes) {
+      assert.ok(scene.prompt.length <= promptMax, `${scene.prompt.length} > ${promptMax}`);
+      assert.ok(scene.prompt.endsWith(`\n\n${LAZY_SHOT_SUFFIX}`));
+    }
+    // …and close to it: a full scene is within one sentence of the limit.
+    assert.ok(plan.scenes[0].prompt.length > promptMax - 50, `${plan.scenes[0].prompt.length} of ${promptMax}`);
+  }
+  // Sized by the shot description alone, a full prompt would be two characters over.
+  const over = lazySplit("字".repeat(5000), { charsPerScene: 2000 - LAZY_SHOT_SUFFIX.length });
+  assert.equal(over.scenes[0].prompt.length, 2002);
 });
 
 test("lazySplit: at most 24 scenes whatever is asked for; the text after the last one is left out", () => {
@@ -285,8 +365,9 @@ test("POST /split-lazy → 200 with a scene plan: no key in the request, and not
   assert.equal(res.status, 200);
   assert.deepEqual(res.json, lazySplit(CHAPTER));
   assert.equal(res.json.scenes.length, 24);
-  // The short opening paragraph and the first 幕 fit one scene together (16 + 1 + 194 characters).
-  assert.equal(res.json.scenes[0].prompt, `夜色很深。他推開門，走進了雨裡。\n第1幕。${sentence("景", 190)}\n\n${LAZY_SHOT_SUFFIX}`);
+  // The short opening paragraph and the first 幕 fit one scene together (16 + 1 + 194 characters) — and, since
+  // brief 022 fills a scene before the next opens, so does the next paragraph's first sentence (1 + 4 more).
+  assert.equal(res.json.scenes[0].prompt, `夜色很深。他推開門，走進了雨裡。\n第1幕。${sentence("景", 190)}\n第2幕。\n\n${LAZY_SHOT_SUFFIX}`);
 
   assert.equal(llmCalls, 0);
   assert.equal(unloads, 0);
@@ -359,7 +440,7 @@ test("POST /split-lazy validates its input → 400: empty or blank text, text wi
     [{ text: CHAPTER, maxScenes: null }, /maxScenes/],
     [{ text: CHAPTER, charsPerScene: 0 }, /charsPerScene/],
     [{ text: CHAPTER, charsPerScene: 39 }, /charsPerScene/],
-    [{ text: CHAPTER, charsPerScene: 2001 }, /charsPerScene/],
+    [{ text: CHAPTER, charsPerScene: 52001 }, /charsPerScene/],
     [{ text: CHAPTER, charsPerScene: 240.5 }, /charsPerScene/],
     [{ text: CHAPTER, charsPerScene: "240" }, /charsPerScene/],
   ];
@@ -374,6 +455,9 @@ test("POST /split-lazy validates its input → 400: empty or blank text, text wi
   assert.equal((await post("/split-lazy", { text: "x".repeat(100_000) })).status, 200);
   assert.equal((await post("/split-lazy", { text: CHAPTER, charsPerScene: 40 })).status, 200);
   assert.equal((await post("/split-lazy", { text: CHAPTER, charsPerScene: 2000 })).status, 200);
+  // Brief 022: 2000 is no longer the ceiling — what a model's metadata gives is taken, up to 52 000.
+  assert.equal((await post("/split-lazy", { text: CHAPTER, charsPerScene: 2001 })).status, 200);
+  assert.equal((await post("/split-lazy", { text: CHAPTER, charsPerScene: 52000 })).status, 200);
 });
 
 test("POST /split-lazy reads no key: one that is sent along is not used, not answered and not logged", async (t) => {

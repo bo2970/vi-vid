@@ -110,6 +110,8 @@ interface Quirks {
   /** Awaited before the PUT is answered. */
   duringPut?: () => Promise<void>;
   balance: number;
+  /** What `models_explore` lists instead of `MODELS`: entries as Higgsfield gives them, `parameters` and all. */
+  models?: Record<string, unknown>[];
 }
 
 /**
@@ -202,7 +204,7 @@ async function fakeHiggsfield(t: TestContext) {
       return answer({ jobs, summary: "", all_terminal: terminal, timed_out: !terminal, aborted: false, poll_after_seconds: 5 });
     }
     if (name === "models_explore") {
-      return answer({ models: MODELS.map((model) => ({ ...model, type: "video" })) });
+      return answer({ models: (quirks.models ?? MODELS).map((model) => ({ ...model, type: "video" })) });
     }
     if (name === "estimate_video_cost") {
       // Two credits a second, whatever the words.
@@ -452,6 +454,43 @@ test("GET /mcp/models lists the account's video models — read once per login, 
   assert.match(closed.json.error, /models_explore was refused: the catalogue is closed/);
   assertNoSecret(h, "the model list");
   assertNoSecret(stale, "a model list that could not be read");
+});
+
+test("brief 022, GET /mcp/models carries each model's promptMax — read from the `parameters` of the one list, and not there for a model that reports none", async (t) => {
+  const fake = await fakeHiggsfield(t);
+  fake.quirks.models = [
+    { id: "cinema-studio-4.0", purpose: "film look", parameters: [{ name: "duration", type: "integer", min: 3, max: 15 }, { name: "prompt", type: "string", required: true, max: 10000 }] },
+    { id: "short-prompt", purpose: "quick drafts", parameters: [{ name: "prompt", type: "string", max: 800 }] },
+    { id: "wan-3.0", purpose: "text to video", parameters: [{ name: "prompt", type: "string" }] },
+    { id: "kling-3.0", purpose: "cinematic motion, people" },
+  ];
+  const h = await start(t, fake);
+  await login(h);
+
+  const list = await h.call("GET", "/mcp/models");
+  assert.equal(list.status, 200, list.text);
+  assert.deepEqual(list.json, {
+    default: "auto",
+    models: [
+      { id: "cinema-studio-4.0", purpose: "film look", promptMax: 10000 },
+      { id: "short-prompt", purpose: "quick drafts", promptMax: 800 },
+      // Unchanged for a model that reports no limit: `{ id, purpose }`, as before this brief.
+      { id: "wan-3.0", purpose: "text to video" },
+      { id: "kling-3.0", purpose: "cinematic motion, people" },
+    ],
+  });
+  // Nothing of `parameters` but that one number leaves the server.
+  assert.equal(/parameters|duration|required/.test(list.text), false);
+  // No extra MCP call for it, and the cache is what it was: one `models_explore` for the list, however often it is asked.
+  assert.deepEqual((await h.call("GET", "/mcp/models")).json, list.json);
+  assert.deepEqual(fake.calls("models_explore"), [{ action: "list", type: "video" }]);
+  assert.deepEqual(fake.tools(), ["models_explore"]);
+  // The whitelist of ids is the same list: a model with a limit is chosen like any other.
+  const made = await h.call("POST", "/generate", { provider: "higgsfield", request: { model: HIGGSFIELD_MODEL, prompt: "a cat" }, account: { model: "short-prompt" } });
+  assert.equal(made.status, 201, made.text);
+  assert.equal(fake.calls("generate_video").at(-1).params.model, "short-prompt");
+  assert.equal(fake.calls("models_explore").length, 1);
+  assertNoSecret(h, "the model list with prompt limits");
 });
 
 test("a generation by login takes the model the owner chose — only an id of the account's own list, and nothing else of the caller's", async (t) => {

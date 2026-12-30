@@ -1164,7 +1164,11 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     sendJson(res, 200, { ok: true, cancelled, download: loader?.snapshot() ?? null });
   }
 
-  /** `GET /mcp/models`: the video models the account can generate with, as `{ id, purpose }` — and the default, `auto`. */
+  /**
+   * `GET /mcp/models`: the video models the account can generate with, as `{ id, purpose }` —
+   * plus `promptMax`, the longest prompt the model takes, for a model that reports one — and the
+   * default, `auto`.
+   */
   async function accountModelList(tools: HiggsfieldMcpProvider, res: http.ServerResponse): Promise<void> {
     try {
       sendJson(res, 200, { default: HIGGSFIELD_MCP_MODEL, models: await modelList(tools) });

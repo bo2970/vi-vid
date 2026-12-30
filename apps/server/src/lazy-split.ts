@@ -1,7 +1,9 @@
 /**
  * Lazy mode (brief 016): a scene plan made from the text alone — no LLM, no key, no call to
- * anywhere. The text is cut into chunks of about one 5-second clip each, and every chunk
- * becomes a scene prompt as it stands, followed by a fixed description of the shot.
+ * anywhere. The text is cut into chunks, and every chunk becomes a scene prompt as it stands,
+ * followed by a fixed description of the shot. A chunk holds as much text as the caller allows
+ * (`charsPerScene`) — since brief 022 each one is filled to that before the next opens, so how
+ * many scenes a text makes follows from its length, not from a count.
  *
  * Nothing is rewritten and nothing is translated: what the text says, the prompt says. That
  * includes explicit passages — a video provider's own moderation may refuse such a clip.
@@ -14,15 +16,27 @@ import type { Scene, ScenePlan } from "./llm.ts";
 export const LAZY_MAX_SCENES = 24;
 /** Characters of text per scene when the caller picks none: about what a 5-second clip can show of Chinese prose. */
 export const LAZY_CHARS_PER_SCENE = 240;
-/** What `charsPerScene` may be set to. */
-export const LAZY_CHARS_PER_SCENE_RANGE = { min: 40, max: 2000 };
+/**
+ * What `charsPerScene` may be set to. The ceiling is the longest prompt any model in Higgsfield's
+ * published model documentation takes (52 000 characters): a caller that read a model's own
+ * prompt limit (brief 022) may ask for scenes that fill it, and nothing larger means anything.
+ */
+export const LAZY_CHARS_PER_SCENE_RANGE = { min: 40, max: 52000 };
 
 /** Appended to every chunk: the shot, the camera, the light — and no text in the frame. */
 export const LAZY_SHOT_SUFFIX =
   "Cinematic 5-second shot of this moment: one continuous take, slow steady camera move, natural motivated lighting, " +
   "shallow depth of field. No subtitles, no captions, no on-screen text.";
+/** What stands between a chunk and the shot description. */
+const SHOT_GLUE = "\n\n";
+/**
+ * How much longer a scene's prompt is than its chunk of text: the blank line and the shot
+ * description. A caller that must keep the whole prompt within a limit asks for
+ * `limit - LAZY_PROMPT_OVERHEAD` characters per scene.
+ */
+export const LAZY_PROMPT_OVERHEAD = SHOT_GLUE.length + LAZY_SHOT_SUFFIX.length;
 
-/** A chunk shorter than `charsPerScene / TINY_DIVISOR` is not a scene of its own if the text after it can join it. */
+/** A chunk shorter than `charsPerScene / TINY_DIVISOR` is not closed before a sentence that has to be cut: it takes the start of it. */
 const TINY_DIVISOR = 6;
 /** Characters of a chunk that make its title. */
 const TITLE_CHARS = 16;
@@ -44,7 +58,7 @@ export function lazySplit(text: string, options: LazySplitOptions = {}): ScenePl
   const maxScenes = Math.min(LAZY_MAX_SCENES, Math.max(1, wholeNumber(options.maxScenes, LAZY_MAX_SCENES)));
   const charsPerScene = Math.min(max, Math.max(min, wholeNumber(options.charsPerScene, LAZY_CHARS_PER_SCENE)));
   const chunks = chunkText(text, charsPerScene, maxScenes);
-  const scenes: Scene[] = chunks.map((chunk) => ({ title: chunkTitle(chunk), prompt: `${chunk}\n\n${LAZY_SHOT_SUFFIX}` }));
+  const scenes: Scene[] = chunks.map((chunk) => ({ title: chunkTitle(chunk), prompt: `${chunk}${SHOT_GLUE}${LAZY_SHOT_SUFFIX}` }));
   return { style: "", scenes };
 }
 
@@ -58,15 +72,20 @@ function wholeNumber(value: unknown, fallback: number): number {
  * length in this server), at most `maxChunks` of them — what is left of the text after the
  * last one is not returned.
  *
- * Where a chunk ends, in order of preference:
- * 1. at a paragraph break (a blank line) — paragraphs are packed whole while they fit;
- * 2. at a sentence boundary — after `。！？!?`, a full stop that ends a sentence, or a line break;
- * 3. inside a sentence only when that sentence alone is longer than the limit: then after a
- *    comma or a space in the second half of the room there is, else at the limit itself.
+ * A chunk is filled before the next one opens (brief 022): it takes whole paragraphs while they
+ * fit, then the sentences of the paragraph that does not, one by one, and closes only when the
+ * very next sentence would not fit beside what it holds — or when the text ends. So a short
+ * text is one chunk, a chunk is short only when the sentence after it is long, and a short run
+ * of sentences is never left as a scene of its own when it fits the scene before it.
  *
- * A chunk that would be tiny (under a sixth of the limit) is not closed at a paragraph break:
- * it takes sentences of the next paragraph until it is full. It stays a chunk of its own only
- * when the very next sentence does not fit beside it, or when the text ends there.
+ * Where a chunk ends:
+ * 1. at a sentence boundary — after `。！？!?`, a full stop that ends a sentence, or a line
+ *    break. A paragraph break (a blank line) is such a boundary and no more than that: it does
+ *    not close a chunk that still has room for the next sentence;
+ * 2. inside a sentence only when that sentence alone is longer than the limit: then after a
+ *    comma or a space in the second half of the room there is, else at the limit itself. A
+ *    chunk that is tiny (under a sixth of the limit) when such a sentence comes takes the start
+ *    of it; any other is closed first, at its own sentence boundary.
  */
 export function chunkText(text: string, charsPerScene: number = LAZY_CHARS_PER_SCENE, maxChunks: number = Number.POSITIVE_INFINITY): string[] {
   const limit = Math.max(2, wholeNumber(charsPerScene, LAZY_CHARS_PER_SCENE));
@@ -95,9 +114,7 @@ export function chunkText(text: string, charsPerScene: number = LAZY_CHARS_PER_S
       add("\n", whole);
       continue;
     }
-    if (current.length >= tiny) {
-      close(); // at the paragraph break
-    }
+    // The paragraph does not fit whole: the chunk takes as many of its sentences as it has room for.
     for (const [index, sentence] of paragraph.entries()) {
       if (full()) {
         break;
