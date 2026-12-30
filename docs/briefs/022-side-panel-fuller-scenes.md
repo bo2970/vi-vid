@@ -5,9 +5,11 @@
 - 「我說的分頁是 group 那種（像是 claude in chrome 插件的效果）」 → clarified in this session:
   **Chrome side panel**, pinned to the current page. The v14 full tab was a misread — replace it.
 - 「一定是切20段嗎？應該是看內容判斷要幾段吧？盡量每段都塞滿上限連貫性比較好？」
-  → the segment count already follows the text (20 is a cap, not a target); the owner chose no
-  option when asked, so apply his words: **each scene fills its cap before the next begins**.
-  Target 10 s / 480 chars per scene (double the current 5 s / 240) so continuity improves.
+  → the segment count already follows the text (20 is a cap, not a target). Mid-run correction
+  from the owner: **not about seconds** — 「輸入上限2000字，那就盡量每段靠近這個上限」.
+  So the cap is the per-generation **input character count**, and each scene is packed as close
+  to 2000 chars as the text and sentence boundaries allow. `LAZY_CHARS_PER_SCENE_RANGE.max` is
+  already 2000 — use 2000 as the default. Do **not** change the clip duration default (5 s).
   The 20-scene batch cap stays (one `POST /batches`); text past it still warns and is not silently
   kept. No automatic multi-batch in this brief.
 
@@ -33,22 +35,23 @@
 
 ## Frozen decisions — storyboard
 
-- `LAZY_CHARS_PER_SCENE` 240 → 480 in `apps/server/src/lazy-split.ts`; update its comment and the
-  `LAZY_CHARS_PER_SCENE_RANGE` docs. The default clip length in `apps/extension/app.html` (#duration)
-  5 → 10. No charge or live call is made by the coding agent.
-- Change `chunkText` so a scene is **filled to the cap before a new one opens**: merge adjacent
-  sentence/paragraph pieces while the combined length stays <= cap; do not leave a short tail
-  scene when it can join the previous one. Keep sentence-boundary breaks and the existing
-  cinematic suffix. Short text still yields few scenes; no padding to 20.
+- `LAZY_CHARS_PER_SCENE` 240 → **2000** in `apps/server/src/lazy-split.ts` (matching the existing
+  `LAZY_CHARS_PER_SCENE_RANGE.max`), and update its comment to say this is the generation input
+  character cap, not a seconds target. **Leave #duration at 5 s** — the owner said this is not
+  about seconds. No charge or live call is made by the coding agent.
+- Change `chunkText` so a scene is **filled to the 2000-char cap before a new one opens**: merge
+  adjacent sentence/paragraph pieces while the combined length stays <= cap; do not leave a short
+  tail scene when it can join the previous one. Keep sentence-boundary breaks and the existing
+  cinematic suffix. Short text still yields one/few scenes; no padding to 20.
 - Keep 20 scenes maximum, the `maxScenes: LAZY_PLAN_SCENES + 1` truncation flag and the existing
-  warning text (now in units of 480 chars). Update server tests for the new default and the
-  fuller-packing behaviour; update extension tests for the new duration default.
+  warning text (now in units of 2000 chars). Update server tests for the new default and the
+  cap-packing behaviour. No duration/extension-input change.
 - No change to Higgsfield tool calls, `/batches`, credits or the bulk-retry button.
 
 ## Contract
 
 - **goal**: the working UI sits in the Chrome side panel next to the page being read; scenes are
-  content-sized and packed to their cap, with a 10-second default clip.
+  content-sized and packed to the 2000-char input cap, with the clip duration unchanged.
 - **inputs**: repo `~/vivid` `main` (v15 at `084f357`, 454 tests green), this brief.
 - **output**: local commits on `main`, no push; orchestrator verifies/pushes/rebuilds the kit.
 - **constraints**: work on `main`, no branch/history rewrite/**no push**; commits authored
@@ -60,8 +63,9 @@
      permissions and a service worker; `setPanelBehavior` called with `openPanelOnActionClick:true`;
      panel CSS has a narrow-width rule; grab path queries the active tab and requests host
      permission before scripting, with the no-scriptable-tab message; the old source-tab fallback
-     still works; app.html ids/storage keys unchanged; a 2-paragraph text makes fewer/ fuller
-     scenes at 480 chars than at 240; tiny tail scenes merge; 20-scene truncation still reports.
+     still works; app.html ids/storage keys unchanged; with 2000 chars per scene a long text
+     makes fewer, fuller scenes than with 240; tiny tail scenes merge into the previous one;
+     duration stays 5 s; 20-scene truncation still reports.
   3. Browser/orchestrator: with a real Chrome for Testing profile, the toolbar icon opens the
      side panel beside a page; settings view opens from ⚙; no horizontal scroll at panel width;
      grab from the panel works against a local stub page; a plan shows the new scene sizes.
