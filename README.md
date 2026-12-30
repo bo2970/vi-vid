@@ -233,10 +233,36 @@ steps that share one text, with everything else behind the gear:
    submits the batch to Higgsfield, and when every scene has finished the clips that succeeded
    are stitched and the video appears with "下載影片" (`vivid-batch-{id}.mp4`). Each finished
    scene has "片段" (its own clip) and "重生" (generate it again from its prompt, then
-   re-stitch).
+   re-stitch). When scenes have failed, **全部重生（N）** appears under that button: one click
+   sends every failed scene again — see "全部重生" below.
    **快速單支** switches to one clip made straight from the first 2000 characters, without a
    scene plan — the cheapest way to try it. "進階 → 補充說明" appends characteristics to that
    single clip's prompt; the chapter's scene plan does not use it.
+
+**全部重生 (brief 021).** After a run where several scenes were refused (`nsfw`,
+`ip_detected`, a failed generation) there is one button instead of one "重生" per card.
+
+- It shows only while a batch exists and at least one scene has **finished as failed** and is
+  known to the server by an id; the label says how many: `全部重生（3）`. It is disabled while
+  the batch is busy, and gone when nothing is failed.
+- One click sends each failed scene again, in the order of the plan, **with what its textarea
+  says at that moment** (`POST /batches/{id}/scenes/{sceneId}`, the same request "重生" sends).
+  The status line counts `重生 2/5…`; then the batch is watched once and re-stitched. Clips
+  that succeeded are not sent, not re-billed and keep their place; the batch id stays the same.
+  ("重新生成全部" is the other thing: a **new** batch of every scene.)
+- **Edit first.** A prompt refused for `ip_detected` (a protected character or work was
+  recognised) will usually be refused again if it is sent unchanged — open "分鏡（可編輯）",
+  rewrite those scenes, then press 全部重生. ViVid does not rewrite a prompt for you (there is
+  no LLM in this build); the note under the button says the same.
+- A scene that could not be sent — its prompt is empty, or the server refused the request
+  (e.g. `HTTP 429` when the account's queue is full) — stays failed, says
+  `重生沒有送出：…` under its own prompt, and does not stop the others. The status line ends
+  with `N 段重生沒有送出` and the scene list opens. Those scenes are still counted by the
+  button: press it again. That note lasts until the next operation on the batch.
+- A failed scene the server never gave an id (`server did not return this scene`) cannot be
+  sent again one by one; it is not counted. "重新生成全部" redoes it with everything else.
+- Every retry is a new generation at Higgsfield and is billed as one if it succeeds; a
+  rejected one is not charged (per Higgsfield's docs, as for any scene).
 
 **Higgsfield only (brief 018).** The popup has one path. There is no provider select, no model
 field, no pika/fal key, no local-model or text-LLM setting and no "全本機模式" button; every
@@ -419,7 +445,8 @@ fails or is rejected by moderation (`nsfw`) is not charged.
 **What you may see**
 
 - `rejected by Higgsfield's content moderation (nsfw) — not billed` — the prompt or the result
-  was refused. Edit that scene's prompt and press "重生".
+  was refused. Edit that scene's prompt and press "重生" — or, with several of them, edit
+  each and press "全部重生（N）".
 - `HTTP 401: …` — the credential is wrong or revoked. `HTTP 403: …` — per the docs, not enough
   balance. `HTTP 429: …` — the account's queue is full; try again later.
 - `… got no answer … retry with that same key` — the submit never got an HTTP answer. The
