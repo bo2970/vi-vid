@@ -3,6 +3,73 @@
 Product and design calls for ViVid, newest first. The owner makes these calls; agents record
 them here so briefs can cite them.
 
+## 2026-12-30 — Higgsfield draws each character once; every scene carries the images of the characters in it (brief 025)
+
+Owner decision, verbatim: 「分鏡和角色設定等等的也不是說不花 higgsfield 的錢，如果有這個功能且效果更好那
+當然是可以」 and 「先分析腳本，找出人物，用 higgsfield 先產圖（banana 之類的）再帶入」. Phase 2 of brief
+024. Frozen in the brief:
+
+- **The LLM lists the characters.** The `/split` plan also carries
+  `characters: [{name, description}]` and each scene `characters: ["name", …]`. Every scene
+  prompt still repeats the look descriptors. Both fields are optional: an old reply parses as
+  it did.
+- **`POST /characters/images` `{characters: [{name, description}]}`, by login only.** Per
+  character (at most 8, description ≤ 1000 characters, strings only): MCP `generate_image`
+  with `model: "auto"` and a clean-reference-sheet prompt; `results[0].results[0].rawUrl`,
+  https and URL-safe only; `media_import_url`; `name → media id` kept **in server memory
+  only**, cleared with the login. Answer `{characters: [{name, mediaId, imageUrl}]}`. A
+  failure of one character never invents a media id. No new dependency.
+- **Attached per scene.** A scene's `characters: ["name", …]` is looked up in that map and
+  becomes `providerOptions.medias` (`{value: mediaId, role: "image"}`). An unknown name is a
+  clear `400`. A media id or URL from the client is never accepted. The global `account.image`
+  stays. `/generate` takes the same names. No arbitrary `providerOptions` passthrough for
+  logins (the brief 019 fix stays).
+- **UI.** The plan shows the LLM's characters with their descriptions and 「產生角色圖（N）」;
+  thumbnails after success; generation works with no images; a note that this spends
+  Higgsfield credits. No auto-purchase, no key field, no new settings field.
+- **No live MCP/API call, no key, no spend by the coding agent.**
+
+Calls the coding agent made where the brief was silent (for the owner to confirm or overturn —
+details in the brief 025 run report):
+
+- **`GET /characters/images` → `{characters: [{name, imageUrl}]}` was added.** The brief names
+  only the POST. Without it the panel would have to remember what the server holds — and the
+  server forgets on logout and restart, so a remembered name would turn "開始生成" into a `400`.
+  The panel asks on opening and before every batch. It answers no media id.
+- **The panel never keeps a media id or an image address.** The POST answers `mediaId` as
+  frozen; the panel's client drops it. The draft stores only the names of characters that have
+  an image. (Brief 020's rule "a media id never comes to the browser" and this brief's frozen
+  answer shape disagree; this is the narrowest reading of both — see the report.)
+- **One character per request from the panel.** The route takes up to 8; the panel sends them
+  one at a time so each thumbnail shows as it arrives, a failure is one character's, and no
+  request waits for eight images.
+- **Only characters that are in at least one scene get an image**, and `N` counts those
+  without one. A character in no scene would be paid for and attached nowhere. When all have
+  one the button reads 「重新產生角色圖（N）」 and makes all again.
+- **A scene with no `characters` array gets the listed characters its prompt names** (a whole
+  word for Latin names, a substring otherwise). A scene that gives the array is taken at its
+  word, names not in the list dropped. Small local models often skip the per-scene field.
+- **The plan's lists are cleaned, not refused**: at most 8 characters, names over 80
+  characters skipped, descriptions cut at 1000, duplicates (case-insensitive) dropped. A bad
+  `characters` field never fails a plan that has usable scenes.
+- **The server holds the images of at most 32 characters per login**, oldest out first — a
+  bound on memory; several plans in one session each keep theirs until then.
+- **A scene that brings an image of its own is a `400` on every provider** (`medias`, `media`,
+  `mediaId`, `media_id`, `mediaIds`, `imageUrl`, `image_url`, `image`, `providerOptions`),
+  rather than a field silently ignored. `characters` on a batch by key is a `400` too;
+  `/generate` by key still ignores unknown request fields as it always did.
+- **A changed login keeps nothing** (`409`): images made while someone logged out and in again
+  belong to the first account and are not stored for the second.
+- **No image quote.** `estimate_image_cost` exists but its arguments were not in the brief's
+  live facts; guessing them is what the brief forbids. The UI says credits are spent and shows
+  no number for images. The video quote is asked per clip length **and number of reference
+  images**, in case references change the price.
+- **Thumbnails load straight from Higgsfield's address**, with `referrerpolicy="no-referrer"`,
+  not through the ViVid server — no image proxy was added.
+- **The system prompt's JSON example shows the top-level `characters` list but not the
+  per-scene array** — that is asked for in a rule line. The existing test holds the prompt to
+  17 lines and to its last line, and was left as it is.
+
 ## 2026-12-30 — The storyboard is written by a local LLM, with a character bible; the mechanical cut leaves the UI (brief 024)
 
 Owner decisions, verbatim: 「不要再機械式的分鏡了…各個分段兜在一起的時候人物都會變化」, and for

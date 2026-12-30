@@ -71,7 +71,9 @@ The local generation API. Zero dependencies; TypeScript runs directly on Node.
   account's own list (`GET /mcp/models`) — any other is a `400` — and `image: true` adds the
   character reference image the server holds (`POST /character`). Only for a caller on this
   machine — the extension, the server's own page, or a program — and only `prompt`,
-  `durationSec` and `aspectRatio` are taken from the request. An `apiKey` that is sent always
+  `durationSec`, `aspectRatio` and `characters` are taken from the request (`characters`,
+  brief 025: names of characters the login holds an image of — see `POST /characters/images`
+  below; an unknown name is a `400`). An `apiKey` that is sent always
   wins. Without a login it is the `400` it always was (`apiKey must be a non-empty string`). `higgsfield-mcp` is not a provider a request can
   name, and `/health` does not list it. See "Generating with the login" below.
 - `provider: "comfy"` is local generation: `apiKey` is not needed (one that is sent is neither
@@ -90,7 +92,12 @@ The local generation API. Zero dependencies; TypeScript runs directly on Node.
 
 The full-chapter pipeline — split the text into scenes, generate one clip per scene, stitch:
 
-- `POST /split` `{text, llm, targetScenes?, mature?}` → `{style, scenes: [{title, prompt}]}`. One
+- `POST /split` `{text, llm, targetScenes?, mature?}` →
+  `{style, scenes: [{title, prompt, characters?}], characters?}`. Since brief 025 the LLM is
+  also asked for the recurring characters — `characters: [{name, description}]`, at most 8 —
+  and for the names of those seen in each scene; both fields are there only when the LLM
+  listed characters, so a reply without them is answered as `{style, scenes: [{title, prompt}]}`
+  exactly as before. One
   call to the caller's own text LLM (any OpenAI-compatible chat API); `text` is 1–100 000
   characters, and without `targetScenes` the server asks for one scene per ~1200 characters
   (3 to 12). An LLM error, timeout (120 s; 10 min for an LLM on this machine; `LLM_TIMEOUT_SEC`
@@ -114,8 +121,11 @@ The full-chapter pipeline — split the text into scenes, generate one clip per 
   any positive integer, but a plan never has more than **24** scenes; text after the last
   scene is in no scene. `style` is always `""`. `400` for empty or blank text, text that is
   nothing but markup, or numbers out of range. See "Scene plans" below.
-- `POST /batches` `{provider, apiKey, scenes: [{prompt, durationSec?, resolution?}], model?}` →
-  `201 {id, scenes: [{id, status, error?}]}`. 1–20 scenes, submitted in order; a scene whose
+- `POST /batches` `{provider, apiKey, scenes: [{prompt, durationSec?, resolution?, characters?}], model?}` →
+  `201 {id, scenes: [{id, status, error?}]}`. `characters` (brief 025) is taken only when the
+  batch goes out with the Higgsfield login: the names of characters whose image the server
+  holds; each scene then carries those images. An unknown name is a `400`, and so is a scene
+  that brings an image of its own (`medias`, `mediaId`, `imageUrl`, `providerOptions`, …). 1–20 scenes, submitted in order; a scene whose
   submit fails is `failed` and the rest carry on. `model` defaults to the provider's first
   model (pika: `pika/pika-h3-flex/text-to-video`, fal: `fal-ai/kling-video/v3/pro/text-to-video`,
   comfy: `wan2.2-ti2v-5b`, higgsfield: `alibaba/wan-3.0/text-to-video`). With `comfy` the scenes are generated strictly one after another,
@@ -192,6 +202,13 @@ on this machine; `403` to anyone else, `401 {"error": "請先登入 Higgsfield"}
 - `POST /character` — the body is the image itself, `Content-Type: image/*`, at most 10 MB
   (`415` / `413` otherwise) → `201 {present: true, type, bytes}`. `GET /character` → the same
   view (`{present: false}` when there is none); `DELETE /character` forgets it.
+- `POST /characters/images` `{characters: [{name, description}]}` (brief 025 — see "Character
+  images from Higgsfield" below) → `{characters: [{name, mediaId, imageUrl} | {name, error}]}`:
+  Higgsfield makes one image per character (`generate_image`, **which spends credits**) and
+  takes it into the account's media (`media_import_url`); the server keeps `name → media id`
+  in memory for this login. 1–8 characters, `name` ≤ 80 and `description` ≤ 1000 characters,
+  no other field (`400`). `502` when not one image came of it. `GET /characters/images` →
+  `{characters: [{name, imageUrl}]}`: what is held now. Submits nothing.
 
 Local models and memory (brief 014 — see "Zero keys" below):
 
@@ -249,7 +266,10 @@ everything else behind the gear — see "The side panel, and scenes sized by the
    reads `產生分鏡中…`. Then **角色設定（每鏡會重複這些描述）** shows what the LLM settled on —
    the overall look and each recurring character — above
    `N 段・費用以 Higgsfield 帳單為準` and "開始生成". Read it first. Nothing is spent on video
-   before that button. "分鏡（可編輯）" below it opens the plan: edit any prompt, "刪除" a scene. "開始生成"
+   before that button. Between the two, **角色圖（可選）** lists the characters with
+   **產生角色圖（N）**: one click has Higgsfield draw a reference image of each (this spends
+   Higgsfield credits) and every scene then carries the images of the characters in it
+   (brief 025, see "Character images from Higgsfield" below). "分鏡（可編輯）" below it opens the plan: edit any prompt, "刪除" a scene. "開始生成"
    submits the batch to Higgsfield, and when every scene has finished the clips that succeeded
    are stitched and the video appears with "下載影片" (`vivid-batch-{id}.mp4`). Each finished
    scene has "片段" (its own clip) and "重生" (generate it again from its prompt, then
@@ -908,7 +928,7 @@ see that character bible before anything is generated.**
 > particular is a guess at something small; nobody checked that it is on your machine.
 
 This is phase 1 of two. It spends nothing: no image is generated and no Higgsfield credit is
-used to make the plan. Character reference images are brief 025.
+used to make the plan. Character reference images are brief 025 (the next section).
 
 **Setting it up**
 
@@ -930,7 +950,8 @@ means that machine.
   `{ text, llm: { baseUrl, model, apiKey: "" }, mature: "adapt" }`. No `Authorization` header
   reaches the LLM (the server sends none for an empty key on a loopback address). No
   `/split-lazy`, no `/mcp/models`, no `charsPerScene`.
-- The server's system prompt (`apps/server/src/llm.ts`, unchanged) asks for JSON
+- The server's system prompt (`apps/server/src/llm.ts`; brief 025 added the `characters`
+  lists to it) asks for JSON
   `{ style, scenes: [{ title, prompt }] }`: `style` is the overall look and the recurring
   characters; every prompt is self-contained and **repeats the descriptors of each character
   in it**; 3 to 12 scenes (about one per 1 200 characters).
@@ -977,6 +998,108 @@ is not billed, and can be rewritten and retried.
   model with a small context window may read only part of the text and say nothing about it.
 - **Consistency is as good as the model.** ViVid shows the bible and the prompts; it does not
   check that each prompt really repeats the descriptions.
+
+## Character images from Higgsfield, attached per scene (brief 025)
+
+**After the storyboard, one click — 產生角色圖（N） — has Higgsfield draw a reference image of
+each character the LLM listed. Every scene then goes to the video model with the images of
+the characters that are in it, so a face has something to stay the same as, not only words.**
+
+> **Never run against Higgsfield, and not in a real Chrome.** The tests use a stand-in MCP
+> server and a stand-in DOM; no image was generated, no credit was spent, no browser was
+> opened. **Whether `generate_image` answers the way the brief records, what an image costs,
+> how good it is, and whether the video model really keeps the face are not known** — see the
+> run report (`docs/briefs/025-character-images-report.md`), "Unverifiable here". Try it with
+> one or two characters first.
+
+This is phase 2 of brief 024. It is optional: a plan generates exactly as before when no image
+is made.
+
+**What you do**
+
+1. Log in to Higgsfield (⚙ → 「用 Higgsfield 帳號登入」). Character images are made with the
+   login's credits; there is no key path for them.
+2. "製作影片". Under the character bible, **角色圖（可選）** lists each character the LLM named,
+   its one-sentence look, and the scenes it is in (`出現在第 1、3 段`).
+3. **產生角色圖（N）** — `N` is the number of characters that are in at least one scene and have
+   no image yet. One image is made per character, one after the other; the status line counts
+   (`產生角色圖 2/3：…`). A thumbnail appears beside each one that worked. One that failed
+   says why and has no image; the button then reads 產生角色圖（1） for what is left. Once all
+   have one it reads **重新產生角色圖（N）** — pressing it makes, and pays for, all of them again.
+4. Look at the thumbnails. A wrong one: press "製作影片" again for a new plan, or edit the
+   text; the descriptions are the LLM's and are not editable here.
+5. "開始生成". Each scene is sent with the names of its characters that have an image.
+
+Without a login the button opens the settings with 「產生角色圖需要先登入 Higgsfield…」 and
+sends nothing.
+
+**What it costs.** Each image is one `generate_image` call on your Higgsfield account, in
+credits. ViVid shows **no price for it**: it asks Higgsfield for no image quote
+(`estimate_image_cost` is not called — follow-up) and invents none. The credits line is read
+again after the images are made, so the balance shown is the one after. 費用以 Higgsfield
+帳單為準. ViVid never buys credits. The video quote (`POST /quote`) is asked with each scene's
+images, in case references change a clip's price.
+
+**What the server does** (`POST /characters/images`, one character per request from the panel)
+
+- `generate_image` with `{params: {model: "auto", prompt}}`, where the prompt is a fixed
+  "clean character reference sheet" wording (full body, front view, a close-up of the face,
+  plain background, no text, no other people) followed by the character's description. The
+  name is not in the prompt. The call is sent once and never repeated — a connection that
+  drops may still have been charged.
+- Only `results[0].results[0].rawUrl` of the answer is read, and only as a plain `https://`
+  address: no other scheme, no credentials in it, no whitespace or control characters, at most
+  2 048 characters. Anything else is that character's failure.
+- `media_import_url` with `{url, type: "image", filename: "character-N.png"}` → a media id.
+  The server keeps **`name → media id`** (and the image's address, for the thumbnail) **in
+  memory only**: not on disk, not in a log. Logging out, logging in again, a login that ends,
+  or a server restart forgets all of them. At most 32 characters are held; the oldest goes
+  first.
+- A character that fails is answered as `{name, error}`. No id is ever made up; the others
+  still go.
+
+**How an image reaches a clip**
+
+- The panel sends each scene's `characters: ["name", …]` on `/quote` and `/batches` — names
+  only, and only those the server said it holds.
+- The server looks each name up in what this login holds and puts
+  `params.medias: [{"value": "<media id>", "role": "image"}, …]` on **that scene's**
+  `generate_video` call — after the one image of the settings (`account.image`, brief 020),
+  when that is on. Each id once.
+- **A name the server does not hold is a `400`** that says so (`未知的角色 "…"`) — not a clip
+  without its character. **A media id or an address from the caller is never used**: a scene
+  has no field for one (`medias`, `mediaId`, `imageUrl`, `providerOptions`, … are refused),
+  and one written as a name is just an unknown name.
+- By key (`provider: "higgsfield"` with a credential) there are no character images: a scene
+  that names characters is a `400`. The panel sends none on that path.
+- "重生" of a scene after the login changed drops the images, as it already did for the
+  settings' image (brief 020): they belonged to the other login.
+
+**What the panel keeps.** The names of the characters that have an image, with the draft —
+never a media id (the panel drops the one the server answers with) and never an image
+address. On reopening, and before every "開始生成", it asks the server what it still holds
+(`GET /characters/images`). If the answer is "nothing" — a logout, a restart — the thumbnails
+go, the status says 「之前產生的角色圖已經不在 server 上…」, the scenes are sent without names, and generation
+still works; press 產生角色圖 again if you want them back.
+
+**The thumbnails** are loaded by the panel straight from the address Higgsfield gave
+(`<img referrerpolicy="no-referrer">`), not through the ViVid server. If that address stops
+working the thumbnail breaks; the media id the server holds is not affected.
+
+**Limits of this version** — all in the report's follow-ups:
+
+- **Whether Higgsfield answers `generate_image` at once is not known.** If it answers with a
+  job to wait for instead of the image, every character fails with
+  `unexpected generate_image answer … an image may or may not have been made: check the
+  Higgsfield account before generating it again` — and may have been charged. Nothing is
+  guessed around that.
+- **Not every video model takes reference images**, or several of them. With `auto` that is
+  Higgsfield's choice; a refusal fails that scene with Higgsfield's reason.
+- **A character in no scene gets no image** (it would be paid for and used nowhere).
+- **Which scenes a character is in is the LLM's word.** When it lists characters but gives a
+  scene no `characters` array, a character is taken to be in the scenes whose prompt names it.
+  Editing a prompt afterwards does not change who is attached to that scene.
+- **The images are gone when the server restarts**, and are then made (and paid for) again.
 
 ## Zero keys: everything on one DGX Spark
 
