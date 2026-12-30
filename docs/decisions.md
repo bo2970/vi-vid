@@ -3,6 +3,83 @@
 Product and design calls for ViVid, newest first. The owner makes these calls; agents record
 them here so briefs can cite them.
 
+## 2026-12-30 — The whole text goes to Higgsfield Studio, and that is the only thing on screen (brief 027)
+
+Owner decision, verbatim: 「複雜的UI也都去掉吧…什麼本機LLM的…用不到的都砍」. ViVid's own storyboards
+(mechanical split, local LLM, browser WebGPU model) read a long text in pieces and lose its
+characters and world; Higgsfield's Studio takes a script of up to 500 000 characters and breaks
+it down itself. Frozen in the brief:
+
+- **Studio is the only product UI path.** `app.html` has ① 抓出文本 and ② 製作影片 with one
+  button, 「交給 Higgsfield Studio（全文）」, a status line, the characters and episodes Higgsfield
+  returns, 「在 Studio 開啟」 and an explicit 「套用分鏡」. Removed from the panel: the engine
+  selector and the whole WebGPU path, local-LLM fields and notes, the model list, credits and
+  quotes, the global character-reference upload, 快速單支, the editable plan, duration and
+  resolution, 重生 / 全部重生, batch progress and the stitched player with its download.
+  Settings keep the Server URL, the health check and the Higgsfield login / logout.
+- **The plumbing stays in code.** Routes, adapter methods and their tests for the removed
+  paths are not deleted; they are only unreachable from the panel. "An additional mode in
+  code, the only one on screen."
+- **`POST /studio/start` `{text, name?}`** → `{projectId, workspaceId, studioUrl,
+  breakdownId}`: the account's *selected* workspace, a server-generated idempotency key kept
+  only until the call returns, `create_project` (`surface: "cinematic_studio"`), the full
+  text written with `update_project_script` `write` — no chunking, no prompt suffix, no
+  character guesses — then `start_breakdown`. Empty and oversized text refused.
+- **`GET /studio/status?project=<id>`** → `{status, characters: [{name, description?}],
+  episodes: [{key, ordinal, title}], breakdownId}`.
+- **`POST /studio/apply` `{projectId, breakdownId, confirm: true}`**: `apply_preview` is
+  fetched first; applying needs `confirm: true`. No auto-apply, no auto-purchase.
+- **Account-only, same guard as the other account tools.** No client-supplied workspace or
+  project id reaches Higgsfield. No text on disk; project ids in memory with the login,
+  cleared on logout and relogin.
+- **The copy says plainly** that generation and download happen in Higgsfield's Studio.
+- **Not in this milestone:** driving Studio's scene generation through `use_higgsfield`.
+  `/batches`, credits, the WebGPU code, bulk retry and the character-image route are unchanged.
+- **No live MCP call, no key, no spend, no new dependency by the coding agent.**
+
+Calls the coding agent made where the brief was silent (for the owner to confirm or overturn —
+details in the brief 027 run report):
+
+- **On opening, the Studio panel deletes the stored Higgsfield API credential
+  (`higgsfieldKey`) and the keys earlier versions retired (pika / fal, a cloud LLM).** The
+  panel has no field left to show or clear a key, and the Studio path never uses one; a
+  plaintext secret would otherwise sit in `chrome.storage.local` out of reach. **This is the
+  one thing the panel removes that the owner would have to type again** if the key path ever
+  returns to the screen. Settings that are no secret are left, unread.
+- **The old panel is kept, dormant, in `popup.js`.** `app.html` carries
+  `<body data-page="studio">` and `popup.js` starts `startStudio()` for it; the v19.4 panel's
+  code (`startApp()` and everything under it) is unchanged and its tests run against a
+  byte-identical copy of the v19.4 `app.html` embedded in the test file (sha256-pinned). No
+  page of the extension loads it.
+- **Applying takes two presses.** 「套用分鏡」 calls `/studio/apply` without `confirm` and shows
+  the preview; 「確認套用」 sends `confirm: true`. The brief asks for an explicit button and for
+  the preview first; one button could not show the preview before the approval it is for.
+- **`/studio/apply` without `confirm: true` answers `200 {applied: false, preview}`** rather
+  than a `400` — it is how the panel reads the preview. `confirm` that is not a boolean is a
+  `400`.
+- **Only the breakdown the server itself saw `ready` can be applied** (`409` otherwise), and
+  the server always fetches the preview again before applying.
+- **A workspace is used only when exactly one is selected.** None, or several, is an error:
+  the server never picks one for the owner.
+- **`create_project` is sent a second time — same key — only when the first got no answer**
+  (timeout, unreadable answer, HTTP 5xx). An answer that says no is never retried, and no
+  other Studio call is retried at all.
+- **A start that fails after the project exists leaves the project at Higgsfield** and says
+  so, with its `studioUrl`; the server keeps no half-made project and deletes nothing there.
+- **Limits and names.** Text over 500 000 characters is a `413`; the request body may be 4 MiB
+  for this route only (a 500 000-character CJK text is ~1.5 MB); unknown body fields are a
+  `400`; `name` ≤ 120 characters. The panel names the project after the text's first line
+  (≤ 60 characters); with no name the server uses `ViVid YYYY-MM-DD HH:MM`.
+- **`status` is `pending` when Higgsfield reports no status**; any other word is passed on as
+  it came. The panel treats everything but `ready` and `failed` as still working.
+- **The server holds at most 20 Studio projects per login**, oldest out first.
+- **The panel follows one project**, for 15 minutes at 3-second steps, and remembers it (id,
+  server, link — nothing of the text) across closing the panel.
+- **「抓取頁面文字」 (first 2000 characters) stays** on card ①: the brief lists what to remove
+  and it is not on the list.
+- **`packages/providers/src/index.ts` was not touched** (not in the brief's file list): the
+  server imports the new names from `higgsfield-mcp.ts` directly.
+
 ## 2026-12-30 — Higgsfield draws each character once; every scene carries the images of the characters in it (brief 025)
 
 Owner decision, verbatim: 「分鏡和角色設定等等的也不是說不花 higgsfield 的錢，如果有這個功能且效果更好那

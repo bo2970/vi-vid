@@ -209,6 +209,18 @@ on this machine; `403` to anyone else, `401 {"error": "請先登入 Higgsfield"}
   in memory for this login. 1–8 characters, `name` ≤ 80 and `description` ≤ 1000 characters,
   no other field (`400`). `502` when not one image came of it. `GET /characters/images` →
   `{characters: [{name, imageUrl}]}`: what is held now. Submits nothing.
+- `POST /studio/start` `{text, name?}` (brief 027 — see "The whole text to Higgsfield Studio"
+  below) → `201 {projectId, workspaceId, studioUrl, breakdownId}`: a new Studio project in the
+  workspace the account has selected, the whole text written to it as its script, and
+  Higgsfield's own breakdown started. `text` at most 500 000 characters (`413` over it, `400`
+  when empty), `name` at most 120, no other field. `GET /studio/status?project=<id>` →
+  `{status, characters: [{name, description?}], episodes: [{key, ordinal, title}],
+  breakdownId, error?}` — `status` is Higgsfield's word (`ready`, `failed`, …) or `pending`
+  while it reports none. `POST /studio/apply` `{projectId, breakdownId, confirm?}` → always
+  reads Higgsfield's `apply_preview` first; `200 {applied: false, preview}` without
+  `confirm: true`, `200 {applied: true, preview, studioUrl}` with it. The project must be one
+  this server made under this login (`404` otherwise) and the breakdown the one
+  `/studio/status` reported `ready` (`409` otherwise). No text is written to disk.
 
 Local models and memory (brief 014 — see "Zero keys" below):
 
@@ -239,6 +251,19 @@ Stitching needs **ffmpeg** on the `PATH` (e.g. `brew install ffmpeg`); without i
 ffmpeg skip themselves when it is missing.
 
 ## `apps/extension`
+
+> **Since brief 027 (2026-12-30) the panel has one path: the whole text goes to Higgsfield
+> Studio.** The owner's call: 「複雜的UI也都去掉吧…什麼本機LLM的…用不到的都砍」. `app.html` is now
+> two cards — ① 抓出文本 (unchanged) and ② 製作影片 with one button, 「交給 Higgsfield Studio
+> （全文）」 — and the settings are the Server URL, 檢查連線 and the Higgsfield login. Gone from
+> the screen: the storyboard-engine selector and the whole WebGPU path, the local-LLM fields,
+> the model list, credits and quotes, the character-image upload and 產生角色圖, 快速單支, the
+> editable plan, duration and resolution, 重生 / 全部重生, the batch progress and the
+> stitched video with its download. **What is described from step 2 on in this section, and
+> in the sections of briefs 018–026 below, is still in the code** — the routes, the adapters,
+> `offscreen.js`, the functions in `popup.js` and all their tests — **but no page of the
+> extension reaches it.** See "The whole text to Higgsfield Studio (brief 027)" for what the
+> panel does now.
 
 A Chrome MV3 extension (plain `.js`, no build step). Since brief 022 the toolbar icon opens
 ViVid in **Chrome's side panel** (`app.html`), beside the page you are reading — click the
@@ -1100,6 +1125,89 @@ working the thumbnail breaks; the media id the server holds is not affected.
   scene no `characters` array, a character is taken to be in the scenes whose prompt names it.
   Editing a prompt afterwards does not change who is attached to that scene.
 - **The images are gone when the server restarts**, and are then made (and paid for) again.
+
+## The whole text to Higgsfield Studio (brief 027)
+
+**One button — 「交給 Higgsfield Studio（全文）」 — hands the whole text, unchanged, to
+Higgsfield's Cinematic Studio. Higgsfield reads all of it and works out the characters and
+the episodes; ViVid shows them and a link. The videos are generated and downloaded in
+Higgsfield's Studio, not in ViVid.**
+
+> **Never run against Higgsfield, and not in a real Chrome.** The tests use a stand-in MCP
+> server and a stand-in DOM: no project was created, no breakdown was run, no credit was
+> spent, no browser was opened. The tool names and arguments are the ones the brief records
+> from a live `tools/list`; **what the tools answer — which field of a workspace is its id,
+> what `start_breakdown` returns, which words `status` takes besides `ready` and `failed`,
+> what an `apply_preview` looks like, what a breakdown or an apply costs — is not known.**
+> The code reads those answers leniently and says so when it cannot. See the run report
+> (`docs/briefs/027-higgsfield-studio-report.md`), "Unverifiable here".
+
+Why: ViVid's own storyboards read the text in pieces — a mechanical split, a small local
+LLM, a smaller browser model — and none keeps a long story's characters and world together.
+Higgsfield's Studio takes a script of up to 500 000 characters and does the breakdown itself.
+
+**What you do**
+
+1. ⚙ → 「用 Higgsfield 登入」. The Studio path goes by the login only; there is no key path.
+2. ① 抓取全章, or paste the text.
+3. ② **交給 Higgsfield Studio（全文）**. The status line reads `交給 Higgsfield Studio 中…` and then
+   `Higgsfield 正在讀全文、整理角色和分集…` with the seconds waited. **Every press creates a new Studio project** in the account's
+   selected workspace, named after the first line of the text.
+4. When the breakdown is ready the panel lists **角色** (name and description) and **分集**
+   (number and title) as Higgsfield wrote them — nothing of ViVid's is mixed in — and shows
+   **套用分鏡** beside **在 Studio 開啟** (the link is there from the moment the project
+   exists). A failed breakdown shows Higgsfield's reason and only the link.
+5. **套用分鏡** reads what applying would create and shows it; nothing is applied yet.
+   **確認套用** applies it. ViVid never applies on its own and never buys credits.
+6. **在 Studio 開啟** opens the project in a tab. Generate there, download there.
+
+The panel may be closed while Higgsfield works: the project is remembered (its id, the
+server it was made on, the link — not the text's breakdown) and followed again on opening.
+It asks every 3 seconds for up to 15 minutes; after that it says so and the link still works.
+
+**What the server does**
+
+- `POST /studio/start`: `list_workspaces` → the one with `is_selected` (none, or more than
+  one, is an error — the server never picks) → `create_project` `{name, workspace_id,
+  idempotency_key, surface: "cinematic_studio"}` → `update_project_script` `{type: "write",
+  content}` with the text exactly as it came — no chunking, no prompt suffix, no character
+  guesses — → `update_project_script` `{type: "start_breakdown"}`.
+- **The idempotency key** is a fresh UUID per request, held only until `create_project`
+  returns. When that call gets no answer (a timeout, an unreadable answer, a 5xx) it is sent
+  once more with the same key, so a lost answer does not make a second project. Nothing else
+  is retried.
+- **A step that fails after the project exists** answers `502` naming the step, says the
+  project was created and left as it is, and carries its `studioUrl`. The server does not
+  keep such a project and never deletes one at Higgsfield.
+- `GET /studio/status`: `get_project_script` `{view: "breakdown"}`. `POST /studio/apply`:
+  `get_project_script` `{view: "apply_preview", breakdown_id}`, then — with `confirm: true`
+  only — `update_project_script` `{type: "apply", breakdown_id}`.
+- **No workspace id or project id from the client reaches Higgsfield.** `projectId` is a key
+  into what this server made under this login (at most 20, oldest out first); the workspace
+  is the server's. Logout, a new login and a restart clear it — the projects themselves stay
+  at Higgsfield. A `studioUrl` that is not plain `https` is dropped.
+- All three are account-only: `403` from anything but the extension or loopback, `401`
+  without a login, `501` on a server without the login configured. No text, project id or
+  key is logged or written to disk.
+
+**The panel's storage.** It keeps the Server URL, the text in the box and the one Studio
+project it is following. On opening it **deletes** what earlier versions kept and it cannot
+show any more: the retired keys of pika, fal and a cloud LLM, and the Higgsfield API
+credential (`higgsfieldKey`) — a key in plain text that no field could clear. Other old
+settings (engine, LLM address, plan drafts) are left, unread.
+
+**Limits**
+
+- **Generation is not driven from ViVid.** Applying the breakdown is as far as the panel
+  goes; the scenes are generated by hand in Studio. Driving Studio's generation through
+  `use_higgsfield` is the next milestone, not this one.
+- **No credits or cost in the panel** — Higgsfield's Studio and bill show them.
+- **One project is followed at a time**; pressing the button again starts a new one and the
+  earlier one is only in Higgsfield.
+- **After a server restart or a new login** the panel says the server no longer knows the
+  project; 在 Studio 開啟 still opens it, 套用分鏡 needs a new hand-over (or do it in Studio).
+- **The preview is shown as Higgsfield returns it**, as an outline of at most 40 lines — its
+  shape is not known, so it is not interpreted.
 
 ## Zero keys: everything on one DGX Spark
 
