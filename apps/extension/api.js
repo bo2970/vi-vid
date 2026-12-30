@@ -6,9 +6,11 @@
  * (`buildGenerateBody`, or `buildLoginGenerateBody` when the server holds a Higgsfield login —
  * brief 019). Since brief 020 the same wiring runs in a full page (`app.html`) with the popup as
  * its launcher, and the login has tools of its own: a model to choose, a quote in credits, a
- * character reference image. Since brief 024 the scene plan is a storyboard written by a text
- * LLM on this machine (`storyboardLlm` + `splitText`, `POST /split`): no key, and a character
- * bible to review. The rules and route clients of what the panel does not offer — pika, fal,
+ * character reference image. Since brief 024 the scene plan is a storyboard with a character
+ * bible to review; since brief 026 it is written by a small model the extension runs in the
+ * browser itself (WebGPU: `createStoryboardHost` in the offscreen document, `webgpuStoryboard`
+ * in the panel — no install, no key, no server LLM), and a text LLM on this machine
+ * (`storyboardLlm` + `splitText`, `POST /split`) is the advanced choice. The rules and route clients of what the panel does not offer — pika, fal,
  * local generation (ComfyUI), a cloud text LLM with its key, the mechanical cut (`/split-lazy`),
  * models by Hugging Face link — are kept in this file, like their adapters and server routes,
  * but `popup.js` imports none of them (a test holds it to that).
@@ -283,6 +285,572 @@ export function storyboardReview(style) {
     : "請先看過上面的「角色設定」：每一段的 prompt 都會重複這些描述。";
 }
 
+// ---- 分鏡引擎 (brief 026): the browser's own model by default; the LLM on this machine is the advanced choice ----
+
+/** 瀏覽器 WebGPU: a small model run by the extension itself (`createStoryboardHost`). No install, no key, no server LLM. */
+export const SPLIT_ENGINE_WEBGPU = "webgpu";
+/** 本機 LLM（進階）: the storyboard of brief 024 — `POST /split` with the two fields of the settings. */
+export const SPLIT_ENGINE_LOCAL = "local";
+/** The values of `#splitEngine`; the first one is what a fresh install starts with. */
+export const SPLIT_ENGINES = [SPLIT_ENGINE_WEBGPU, SPLIT_ENGINE_LOCAL];
+/** Where the choice is, as the panel names the place. */
+export const SPLIT_ENGINE_SETTINGS = "「設定」裡的「分鏡引擎」";
+
+/** The engine a value of `#splitEngine` (or of storage) means: the local LLM only when it says exactly that, the browser otherwise. */
+export function splitEngineFor(value) {
+  return value === SPLIT_ENGINE_LOCAL ? SPLIT_ENGINE_LOCAL : SPLIT_ENGINE_WEBGPU;
+}
+
+/**
+ * The model the browser runs, by its id in the vendored WebLLM (`vendor/web-llm`, whose
+ * `prebuiltAppConfig` lists it — a test checks): Qwen2.5 1.5B Instruct, 4-bit weights, f16.
+ * About 1 GB to download on first use and about 1.6 GB of GPU memory at the default context.
+ * It needs WebGPU's `shader-f16`. NOT RUN by the coding agent: no download, no generation.
+ */
+export const WEBGPU_MODEL = "Qwen2.5-1.5B-Instruct-q4f16_1-MLC";
+/**
+ * The context windows (tokens) the model is loaded with, smallest first: the one a text needs is
+ * the first it fits in (`storyboardBudget`). WebLLM's default for this model is 4096 — a chapter
+ * does not fit in that — and the model itself reads at most 32768. A larger window costs GPU
+ * memory (about 28 KB a token for this model: ~0.9 GB at 32768), so none is taken before a
+ * text asks for it.
+ */
+export const WEBGPU_CONTEXT_WINDOWS = [4096, 8192, 16384, 32768];
+/** The same temperature the server asks an LLM for a scene plan with. */
+export const WEBGPU_TEMPERATURE = 0.4;
+/** Characters written between two "still writing" notes to the panel. */
+const WRITE_PROGRESS_CHARS = 80;
+/** How much of an engine's own message is passed on. */
+const MAX_ENGINE_MESSAGE = 300;
+
+const MIN_SCENES = 3;
+const MAX_SCENES = 12;
+const CHARS_PER_SCENE = 1200;
+
+/** The scene count asked for: one per ~1200 characters, between 3 and 12 — the server's rule (`defaultSceneCount`; a test keeps the two in step). */
+export function storyboardSceneCount(textLength) {
+  return Math.min(MAX_SCENES, Math.max(MIN_SCENES, Math.round(textLength / CHARS_PER_SCENE)));
+}
+
+/**
+ * The system prompt of the browser's storyboard: the server's own (`splitSystemPrompt("adapt")`
+ * in `apps/server/src/llm.ts`), rule for rule and word for word — the character bible in
+ * `style`, its descriptors repeated in every scene, the listed characters, the 18+ rule, a JSON
+ * object and nothing else. One line differs, the last: the example scene shows its
+ * `"characters"` array, because a small model copies the example sooner than it follows a rule.
+ * A test holds every other line to the server's.
+ */
+export function webgpuSystemPrompt() {
+  return `You are a storyboard artist who turns prose into short cinematic video scenes.
+Read the text and produce a scene plan for a short video adaptation. Rules:
+- 3 to 12 scenes, following the requested count.
+- Each scene: a short title (3-6 words) and ONE vivid English visual prompt, 1-2 sentences, describing
+  people, action, setting, light and mood. Camera language welcome. No dialogue lines, no on-screen text.
+- Keep recurring characters consistent: describe each one's key look once in "style", and
+  repeat those key descriptors in every scene prompt where they appear.
+- Also list the recurring characters (at most ${MAX_CAST}) in "characters": a short unique name and a one-sentence
+  look for each. Give every scene a "characters" array too: the names, exactly as listed, of those seen in it.
+- Skip passages with nothing visual (inner monologue, exposition); merge small beats.
+- Mature content: if the text describes sex, nudity, or graphic violence, do NOT depict it.
+  Replace such passages with a tasteful implied moment (a door closing, lights going out, a
+  fade to the next morning) or skip them; merge the result with neighbouring beats. Never
+  write sexual acts, arousal, or nudity into a scene; keep every scene filmable.
+Return ONLY a JSON object, no code fences, no commentary:
+{"style": "<one paragraph: overall look + recurring character descriptors>", "characters": [{"name": "...", "description": "..."}, ...],
+ "scenes": [{"title": "...", "prompt": "...", "characters": ["<name>", ...]}, ...]}`;
+}
+
+/** The user message: the text, then the requested scene count — as the server writes it (`splitUserMessage`). */
+export function webgpuUserMessage(mainText) {
+  const source = text(mainText);
+  return `${source}\n\nProduce about ${storyboardSceneCount(source.length)} scenes.`;
+}
+
+/**
+ * Tokens a text is counted as, without the model's tokenizer (it lives in the engine, and the
+ * window is chosen before the engine is loaded): one for every character outside ASCII (a CJK
+ * character is about one token for Qwen), one for every three ASCII characters. Meant to err on
+ * the high side; when it still falls short the engine says so and the next window is tried.
+ */
+export function estimateTokens(value) {
+  let wide = 0;
+  let narrow = 0;
+  for (const character of text(value)) {
+    if (character.codePointAt(0) > 0x7f) {
+      wide += 1;
+    } else {
+      narrow += 1;
+    }
+  }
+  return wide + Math.ceil(narrow / 3);
+}
+
+/**
+ * What one storyboard of `mainText` asks of the model: the two messages, the room kept for the
+ * answer (`replyTokens`, also the `max_tokens` of the request: a style paragraph, the character
+ * list, and about 200 tokens a scene), the tokens all of it is counted as (`tokens`), and the
+ * context window that holds them — `window`, the first of `WEBGPU_CONTEXT_WINDOWS` that is large
+ * enough, or `undefined` when even the largest is not: the text is too long for this model.
+ */
+export function storyboardBudget(mainText) {
+  const system = webgpuSystemPrompt();
+  const user = webgpuUserMessage(mainText);
+  const replyTokens = 700 + 200 * storyboardSceneCount(text(mainText).length);
+  const tokens = estimateTokens(system) + estimateTokens(user) + replyTokens + 64;
+  return { system, user, replyTokens, tokens, window: WEBGPU_CONTEXT_WINDOWS.find((size) => size >= tokens) };
+}
+
+/**
+ * Pull the scene plan out of the model's reply — the server's `parseScenePlan`, ported (a test
+ * feeds both the same replies): tolerant of code fences, prose around the JSON, scenes without a
+ * title, characters that are not usable. `{ style, scenes: [{ title, prompt, characters? }],
+ * characters? }`, the shape `POST /split` answers. Throws when no plan can be found.
+ */
+export function parseStoryboard(reply) {
+  for (const block of jsonBlocks(text(reply))) {
+    let plan;
+    try {
+      plan = JSON.parse(block);
+    } catch {
+      continue;
+    }
+    if (!isRecord(plan) || !Array.isArray(plan.scenes)) {
+      continue;
+    }
+    const characters = listedCharacters(plan.characters);
+    const scenes = [];
+    for (const scene of plan.scenes) {
+      if (!isRecord(scene) || typeof scene.prompt !== "string" || scene.prompt.trim() === "") {
+        continue;
+      }
+      const title = typeof scene.title === "string" ? scene.title.trim() : "";
+      const prompt = scene.prompt.trim();
+      const seen = seenCharacters(scene.characters, prompt, characters);
+      scenes.push({ title: title === "" ? `Scene ${scenes.length + 1}` : title, prompt, ...(seen.length > 0 ? { characters: seen } : {}) });
+    }
+    if (scenes.length > 0) {
+      return { style: typeof plan.style === "string" ? plan.style.trim() : "", scenes, ...(characters.length > 0 ? { characters } : {}) };
+    }
+  }
+  throw new Error("模型的回覆裡沒有可用的分鏡");
+}
+
+/** The `characters` of a reply, held to what can be used: a name and a look each, a name once (whatever its case), at most `MAX_CAST`. */
+function listedCharacters(value) {
+  const characters = [];
+  for (const entry of Array.isArray(value) ? value : []) {
+    const name = isRecord(entry) && typeof entry.name === "string" ? entry.name.replace(/\s+/g, " ").trim() : "";
+    const description = isRecord(entry) && typeof entry.description === "string" ? entry.description.trim() : "";
+    if (name === "" || name.length > MAX_CAST_NAME_CHARS || description === "") {
+      continue;
+    }
+    if (characters.some((listed) => listed.name.toLowerCase() === name.toLowerCase())) {
+      continue;
+    }
+    characters.push({ name, description: description.slice(0, MAX_CAST_DESCRIPTION_CHARS).trim() });
+    if (characters.length === MAX_CAST) {
+      break;
+    }
+  }
+  return characters;
+}
+
+/**
+ * Which of the listed characters are in a scene: the names the scene gives (matched whatever
+ * their case; one the plan does not list is dropped) — or, when it gives no list, those whose
+ * name stands in its prompt.
+ */
+function seenCharacters(value, prompt, characters) {
+  if (characters.length === 0) {
+    return [];
+  }
+  if (!Array.isArray(value)) {
+    return characters.filter((character) => mentionsName(prompt, character.name)).map((character) => character.name);
+  }
+  const seen = [];
+  for (const entry of value) {
+    const asked = typeof entry === "string" ? entry.replace(/\s+/g, " ").trim().toLowerCase() : "";
+    const listed = characters.find((character) => character.name.toLowerCase() === asked);
+    if (listed && !seen.includes(listed.name)) {
+      seen.push(listed.name);
+    }
+  }
+  return seen;
+}
+
+/** Whether `name` stands in `source`, whatever its case: an ASCII name as a word of its own, any other script as it is. */
+function mentionsName(source, name) {
+  if (!/^[\x20-\x7e]+$/.test(name)) {
+    return source.toLowerCase().includes(name.toLowerCase());
+  }
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`, "iu").test(source);
+}
+
+/** Every top-level `{...}` block of `source`, in order. Braces inside JSON strings do not count. */
+function* jsonBlocks(source) {
+  let from = 0;
+  for (;;) {
+    const start = source.indexOf("{", from);
+    if (start === -1) {
+      return;
+    }
+    let depth = 0;
+    let inString = false;
+    let end = -1;
+    for (let i = start; i < source.length; i += 1) {
+      const ch = source[i];
+      if (inString) {
+        if (ch === "\\") {
+          i += 1;
+        } else if (ch === '"') {
+          inString = false;
+        }
+      } else if (ch === '"') {
+        inString = true;
+      } else if (ch === "{") {
+        depth += 1;
+      } else if (ch === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          end = i;
+          break;
+        }
+      }
+    }
+    if (end === -1) {
+      from = start + 1; // unbalanced from here (a stray brace in prose): try the next opening brace
+    } else {
+      yield source.slice(start, end + 1);
+      from = end + 1;
+    }
+  }
+}
+
+function isRecord(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+// The messages between the panel and the document the engine runs in, over `chrome.runtime.sendMessage`.
+/** `target` of a request to the engine's document; it answers nothing else. */
+export const STORYBOARD_HOST = "vivid-storyboard-host";
+/** `target` of what that document tells the panel while it works. */
+export const STORYBOARD_PANEL = "vivid-storyboard-panel";
+/** `{ target: STORYBOARD_HOST, type: STORYBOARD_REQUEST, id, text }` → `{ ok: true, plan }` or `{ ok: false, code, error }`. */
+export const STORYBOARD_REQUEST = "storyboard";
+/** `{ target: STORYBOARD_PANEL, type: STORYBOARD_PROGRESS, id, phase, … }` — see `describeStoryboardProgress`. */
+export const STORYBOARD_PROGRESS = "storyboard-progress";
+
+/** The extension page the engine runs in: an offscreen document, so the model stays loaded while the panel is closed. */
+export const OFFSCREEN_PAGE = "offscreen.html";
+/**
+ * Why Chrome is asked for that document. `chrome.offscreen`'s reasons (checked against
+ * developer.chrome.com on 2026-12-30) name no reason for WebGPU or for running a model; this is
+ * the one projects that compute off the page use, and — like every reason but AUDIO_PLAYBACK —
+ * it sets no lifetime limit on the document.
+ */
+export const OFFSCREEN_REASON = "WORKERS";
+export const OFFSCREEN_JUSTIFICATION = "Runs the storyboard model (WebLLM on WebGPU and WebAssembly) off the side panel, so it stays loaded while the panel is closed.";
+
+/** An `Error` of the browser engine: `webgpu` is `true`, `code` says which kind — what `webgpuProblem` goes by. */
+function engineFailure(code, message) {
+  const failure = new Error(message);
+  failure.webgpu = true;
+  failure.code = code;
+  return failure;
+}
+
+/** What went wrong, in the engine's own words, cut short. */
+function engineReason(err) {
+  const why = err instanceof Error && err.message !== "" ? err.message : typeof err === "string" && err !== "" ? err : "no reason given";
+  return why.length > MAX_ENGINE_MESSAGE ? `${why.slice(0, MAX_ENGINE_MESSAGE)}…` : why;
+}
+
+/** WebLLM's own errors that mean "this browser or this GPU cannot run it", by name. */
+const UNSUPPORTED_ERRORS = ["WebGPUNotAvailableError", "WebGPUNotFoundError", "ShaderF16SupportError", "FeatureSupportError"];
+
+/**
+ * The engine's side of the storyboard, as the offscreen document runs it (`offscreen.js`). Pure:
+ * everything of the browser is handed in, so a test runs it with a fake engine.
+ * - `gpu()` → `navigator.gpu` (or `undefined`);
+ * - `loadFactory()` → resolves to WebLLM's `CreateMLCEngine` (the vendored bundle is only read
+ *   when a storyboard is first asked for);
+ * - `send(message)` → `chrome.runtime.sendMessage`, for the progress notes to the panel.
+ *
+ * `onMessage` is the listener for `chrome.runtime.onMessage`: it takes a `STORYBOARD_REQUEST`
+ * addressed to `STORYBOARD_HOST`, keeps the channel open and answers `{ ok: true, plan }` or
+ * `{ ok: false, code, error }` — it never throws, and never answers a message that is not its
+ * own. `run` is the same without the channel.
+ *
+ * One storyboard at a time; the engine stays loaded between them, and is loaded again only when
+ * a text needs a larger context window than the one it has. The model is said to be ready
+ * (`phase: "ready"`) only after `CreateMLCEngine` has resolved.
+ */
+export function createStoryboardHost({ gpu, loadFactory, send }) {
+  /** The engine in memory and the context window it was loaded with. */
+  let loaded;
+  let busy = false;
+
+  const tell = (id, event) => {
+    try {
+      // Nobody listening (the panel was closed) is not an error: the work goes on.
+      Promise.resolve(send({ target: STORYBOARD_PANEL, type: STORYBOARD_PROGRESS, id, ...event })).catch(() => {});
+    } catch {
+      // The same, for a `send` that throws at once.
+    }
+  };
+
+  /** Stop before anything is downloaded when this browser cannot run the model at all. */
+  async function checkGpu() {
+    const api = gpu();
+    if (!api || typeof api.requestAdapter !== "function") {
+      throw engineFailure("webgpu-unsupported", "這個瀏覽器沒有 WebGPU（navigator.gpu 不存在）");
+    }
+    let adapter;
+    try {
+      adapter = await api.requestAdapter();
+    } catch (err) {
+      throw engineFailure("webgpu-unsupported", `WebGPU 找不到可用的顯示卡（${engineReason(err)}）`);
+    }
+    if (!adapter) {
+      throw engineFailure("webgpu-unsupported", "WebGPU 找不到可用的顯示卡（requestAdapter 沒有回傳任何 adapter）");
+    }
+    if (typeof adapter.features?.has === "function" && !adapter.features.has("shader-f16")) {
+      throw engineFailure("webgpu-unsupported", "這台電腦的 WebGPU 不支援 shader-f16，這個模型需要它");
+    }
+  }
+
+  /** The engine, loaded with a context window of at least `window` tokens. */
+  async function engineWith(window, id) {
+    if (loaded && loaded.window >= window) {
+      return loaded.engine;
+    }
+    if (loaded) {
+      const old = loaded;
+      loaded = undefined;
+      try {
+        await old.engine.unload();
+      } catch {
+        // It is being replaced either way.
+      }
+    }
+    tell(id, { phase: "load", progress: 0, text: "" });
+    try {
+      const create = await loadFactory();
+      const engine = await create(
+        WEBGPU_MODEL,
+        {
+          initProgressCallback: (report) => {
+            const progress = typeof report?.progress === "number" && report.progress >= 0 ? Math.min(1, report.progress) : 0;
+            tell(id, { phase: "load", progress, text: text(report?.text).slice(0, MAX_ENGINE_MESSAGE) });
+          },
+        },
+        { context_window_size: window },
+      );
+      loaded = { engine, window };
+    } catch (err) {
+      throw engineFailure(UNSUPPORTED_ERRORS.includes(err?.name) ? "webgpu-unsupported" : "load-failed", engineReason(err));
+    }
+    tell(id, { phase: "ready" });
+    return loaded.engine;
+  }
+
+  /** One chat completion, streamed so the panel can be told it is alive. Resolves to the reply and why it ended. */
+  async function write(engine, id, budget) {
+    const stream = await engine.chat.completions.create({
+      messages: [
+        { role: "system", content: budget.system },
+        { role: "user", content: budget.user },
+      ],
+      temperature: WEBGPU_TEMPERATURE,
+      max_tokens: budget.replyTokens,
+      // The engine holds the answer to JSON as it is written: what a small model gets wrong most often.
+      response_format: { type: "json_object" },
+      stream: true,
+    });
+    let content = "";
+    let finish = "";
+    let told = 0;
+    for await (const chunk of stream) {
+      const choice = chunk?.choices?.[0];
+      if (typeof choice?.delta?.content === "string") {
+        content += choice.delta.content;
+      }
+      if (typeof choice?.finish_reason === "string") {
+        finish = choice.finish_reason;
+      }
+      if (content.length - told >= WRITE_PROGRESS_CHARS) {
+        told = content.length;
+        tell(id, { phase: "write", chars: told });
+      }
+    }
+    return { content, finish };
+  }
+
+  async function storyboard(id, mainText) {
+    await checkGpu();
+    const budget = storyboardBudget(mainText);
+    const tooLong = () =>
+      engineFailure("too-long", `文字太長：這段文字大約要 ${budget.tokens} tokens，瀏覽器裡的模型一次最多讀 ${WEBGPU_CONTEXT_WINDOWS.at(-1)} tokens`);
+    let size = budget.window;
+    if (size === undefined) {
+      throw tooLong();
+    }
+    let reply;
+    for (;;) {
+      const engine = await engineWith(size, id);
+      tell(id, { phase: "read" });
+      try {
+        reply = await write(engine, id, budget);
+        break;
+      } catch (err) {
+        if (err?.name !== "ContextWindowSizeExceededError") {
+          throw engineFailure("generation-failed", engineReason(err));
+        }
+        // The count was too low for this text: the next window up, if there is one.
+        const held = loaded?.window ?? size;
+        size = WEBGPU_CONTEXT_WINDOWS.find((larger) => larger > held);
+        if (size === undefined) {
+          throw tooLong();
+        }
+      }
+    }
+    try {
+      return parseStoryboard(reply.content);
+    } catch (err) {
+      throw engineFailure("no-plan", reply.finish === "length" ? "模型的回覆寫到長度上限就停了，分鏡不完整" : engineReason(err));
+    }
+  }
+
+  async function run(message) {
+    const id = typeof message?.id === "string" ? message.id : "";
+    if (message?.type !== STORYBOARD_REQUEST || typeof message.text !== "string" || message.text.trim() === "") {
+      return { ok: false, code: "bad-request", error: "分鏡引擎收到的不是一份文字" };
+    }
+    if (busy) {
+      return { ok: false, code: "busy", error: "上一份分鏡還在產生中" };
+    }
+    busy = true;
+    try {
+      return { ok: true, plan: await storyboard(id, message.text) };
+    } catch (err) {
+      return { ok: false, code: typeof err?.code === "string" ? err.code : "generation-failed", error: engineReason(err) };
+    } finally {
+      busy = false;
+    }
+  }
+
+  return {
+    run,
+    onMessage(message, _sender, sendResponse) {
+      if (message?.target !== STORYBOARD_HOST) {
+        return false; // not for this document: the channel is left alone
+      }
+      run(message).then(sendResponse);
+      return true; // the answer comes later
+    },
+  };
+}
+
+/**
+ * The panel's side: ask the engine's document for the storyboard of `mainText`. `ensureHost()`
+ * makes sure that document is open, `send(message)` is `chrome.runtime.sendMessage`, and `id`
+ * marks this request's progress notes. Resolves to the plan, `{ style, scenes, characters? }` —
+ * what `splitText` resolves to. Rejects with an `Error` whose `webgpu` is `true` and whose
+ * `code` says what failed (`webgpuProblem` turns it into what the panel shows).
+ */
+export async function webgpuStoryboard(mainText, { ensureHost, send, id }) {
+  let answer;
+  try {
+    await ensureHost();
+    answer = await send({ target: STORYBOARD_HOST, type: STORYBOARD_REQUEST, id, text: text(mainText) });
+  } catch (err) {
+    throw err?.webgpu === true ? err : engineFailure("host", `分鏡引擎沒有啟動（${engineReason(err)}）`);
+  }
+  if (answer?.ok === true && Array.isArray(answer.plan?.scenes)) {
+    return answer.plan;
+  }
+  if (answer?.ok === false && typeof answer.error === "string") {
+    throw engineFailure(typeof answer.code === "string" ? answer.code : "generation-failed", answer.error);
+  }
+  throw engineFailure("host", "分鏡引擎沒有回應");
+}
+
+/** An `Error` for the panel's own half of the engine (`ensureHost`): this Chrome cannot open the engine's document. */
+export function webgpuHostProblem(message) {
+  return engineFailure("host", message);
+}
+
+/**
+ * What the panel says when the browser engine gave no storyboard: the reason as it is, what to
+ * do about it, and where the other engine is. `err` is what `webgpuStoryboard` threw. Whatever
+ * the reason, nothing was cut mechanically in its place: there is no fallback.
+ */
+export function webgpuProblem(err) {
+  const why = err instanceof Error && err.message !== "" ? err.message : String(err);
+  const other = `到${SPLIT_ENGINE_SETTINGS}改選「本機 LLM（進階）」`;
+  let where;
+  switch (err?.code) {
+    case "webgpu-unsupported":
+      where = `這台電腦的瀏覽器不能用 WebGPU 產生分鏡：請${other}。`;
+      break;
+    case "load-failed":
+    case "host":
+      where = `瀏覽器裡的模型沒有載入成功：第一次使用要下載約 1 GB，請確認網路和磁碟空間後再按一次「製作影片」；也可以${other}。`;
+      break;
+    case "too-long":
+      where = `請縮短文字後再按一次「製作影片」；較長的文字可以${other}。`;
+      break;
+    default:
+      where = `可以再按一次「製作影片」重試；也可以${other}。`;
+  }
+  return `沒有產生分鏡：${why}\n${where}ViVid 不會改用機械切段。`;
+}
+
+/** What stands under 製作影片 (整章) before there is a plan, for the chosen engine. */
+export function storyboardNote(engine) {
+  return splitEngineFor(engine) === SPLIT_ENGINE_LOCAL ? STORYBOARD_NOTE : WEBGPU_NOTE;
+}
+
+/** The status line as a storyboard is asked for, for the chosen engine. */
+export function storyboardWaiting(engine) {
+  return splitEngineFor(engine) === SPLIT_ENGINE_LOCAL ? STORYBOARD_WAITING : WEBGPU_WAITING;
+}
+
+export const WEBGPU_NOTE =
+  "產生分鏡會由瀏覽器裡的小模型讀全文（WebGPU：免安裝、不需要 key，也不花錢）；第一次使用要下載約 1 GB 的模型，之後存在瀏覽器裡。影片要等你按下「開始生成」才開始計費。";
+export const WEBGPU_WAITING = "產生分鏡中…（正在準備瀏覽器裡的模型；第一次使用要下載約 1 GB，下載完之前模型還不能用）";
+
+/**
+ * The status line for one progress note of the engine — `message` is what arrived over
+ * `chrome.runtime.onMessage`, `id` the request the panel is waiting for. `""` for anything that
+ * is not a note about that request: nothing is shown for it.
+ * - `load`: the model is being downloaded or read from the browser's cache — a percentage and
+ *   WebLLM's own line. Never "ready": that is a note of its own, sent once the engine exists.
+ * - `ready`, `read`: the model is loaded and is reading the text.
+ * - `write`: it is writing the plan, and how much it has written.
+ */
+export function describeStoryboardProgress(message, id) {
+  if (message?.target !== STORYBOARD_PANEL || message.type !== STORYBOARD_PROGRESS || message.id !== id) {
+    return "";
+  }
+  switch (message.phase) {
+    case "load": {
+      const percent = Math.round((typeof message.progress === "number" && message.progress > 0 ? Math.min(1, message.progress) : 0) * 100);
+      const detail = text(message.text).trim().slice(0, MAX_ENGINE_MESSAGE);
+      return `載入瀏覽器裡的模型中… ${percent}%（第一次使用要下載約 1 GB；模型還沒準備好）${detail === "" ? "" : `\n${detail}`}`;
+    }
+    case "ready":
+      return "模型已載入，正在讀全文、整理角色設定…";
+    case "read":
+      return "模型正在讀全文、整理角色設定…（文字越長越久）";
+    case "write":
+      return `模型正在寫分鏡…（已寫出 ${typeof message.chars === "number" ? message.chars : 0} 個字元）`;
+    default:
+      return "";
+  }
+}
+
 // ---- 分鏡方式: lazy (no LLM, no key) or the user's own LLM ----------------------------------------
 // (Not used by the panel since brief 024: the owner rejected the mechanical cut. Kept, like `/split-lazy`.)
 
@@ -369,12 +937,13 @@ const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
  * the two things a clip can be asked for, — for a generation by login — the model and whether
  * the character reference image goes along, and — since brief 024 — where the local text LLM
  * of the storyboard is and which model it is asked for (`llmBaseUrl`, `llmModel`: the names
- * they had before brief 018 retired them; no key goes with them).
+ * they had before brief 018 retired them; no key goes with them). Since brief 026 `splitEngine`
+ * says which engine writes the storyboard: nothing stored means the browser's (`splitEngineFor`).
  * Since brief 023 `duration` is a setting in name only: the clip length is measured from each
  * scene's text (`durationForChars`), the element of that id is a read-only display, and the
  * popup neither restores nor saves it. The id and the key keep their place in this list.
  */
-export const SETTINGS_FIELDS = ["serverUrl", "higgsfieldKey", "duration", "resolution", "higgsfieldModel", "useCharacter", "llmBaseUrl", "llmModel"];
+export const SETTINGS_FIELDS = ["serverUrl", "higgsfieldKey", "duration", "resolution", "higgsfieldModel", "useCharacter", "splitEngine", "llmBaseUrl", "llmModel"];
 /** The draft in the main view: the text, 補充說明 and the 快速單支 switch. */
 export const DRAFT_FIELDS = ["mainText", "notes", "quickSingle"];
 export const PERSISTED = [...SETTINGS_FIELDS, ...DRAFT_FIELDS];
@@ -429,6 +998,9 @@ export function usableSettings(saved) {
     }
     if (key === "higgsfieldModel" && !isModelId(value)) {
       continue;
+    }
+    if (key === "splitEngine" && !SPLIT_ENGINES.includes(value)) {
+      continue; // not an engine there is: the page's default stands
     }
     kept[key] = value;
   }

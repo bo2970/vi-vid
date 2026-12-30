@@ -209,13 +209,22 @@
     <div id="higgsfieldNote" class="note">備用：已登入 Higgsfield 帳號時不需要填，填了也不會使用（要改用憑證，請先登出）。Higgsfield（Wan 3.0 文字轉影片）：把 key id 和 key secret 用冒號接成一個字串貼上（keyId:secret）。憑證只由 Server URL 那台 server 送給 Higgsfield，瀏覽器不會直接呼叫 Higgsfield。每段 2–30 秒，解析度 480p／720p／1080p。費用以 Higgsfield 帳單為準。</div>
   </div>
 
+  <div id="engineBlock">
+    <label for="splitEngine">分鏡引擎</label>
+    <select id="splitEngine">
+      <option value="webgpu" selected>瀏覽器 WebGPU（推薦、免安裝）</option>
+      <option value="local">本機 LLM（進階）</option>
+    </select>
+    <div id="engineNote" class="note">瀏覽器 WebGPU：整章的分鏡由 ViVid 在瀏覽器裡執行的小模型（Qwen2.5 1.5B）來寫，不用安裝任何東西、不需要 key，也不經過 server 上的 LLM。第一次按「製作影片」時會從網路下載約 1 GB 的模型，存進瀏覽器的快取，之後不用再下載；下載和載入的進度會顯示在「製作影片」下面，載入完成之前模型還不能用。需要支援 WebGPU 的瀏覽器和顯示卡；文字越長，需要的顯示卡記憶體越多，太長的文字這個模型讀不完。這個模型很小，分鏡和角色設定的品質比不上 7B 的本機模型：生成前請看過角色設定和各段的 prompt，不合適就直接改。不能用 WebGPU、模型載入失敗或回覆不能用時，會直接顯示錯誤，不會改用別的方式切段；那時可以在這裡改選「本機 LLM（進階）」，用下面「分鏡：本機 LLM」的設定。</div>
+  </div>
+
   <div id="llmBlock">
     <div class="label">分鏡：本機 LLM</div>
     <label for="llmBaseUrl">Base URL</label>
     <input id="llmBaseUrl" type="url" autocomplete="off" spellcheck="false" value="http://127.0.0.1:11434/v1">
     <label for="llmModel">Model</label>
     <input id="llmModel" type="text" autocomplete="off" spellcheck="false" value="qwen2.5:7b-instruct">
-    <div id="llmNote" class="note">整章的分鏡由這個 LLM 來寫：它先讀完全文、整理出角色設定（整體畫風和每個角色的外觀），再替每一段寫一個畫面 prompt，並在每一段重複同一個角色的描述，讓各段的人物保持一致。段數由 LLM 決定（3–12 段）。LLM 必須在這台機器上（和 ViVid server 同一台）：Base URL 只接受 http://127.0.0.1 或 http://localhost，不需要 key，也不會送出任何 key。Model 填這個 LLM server 認得的代號，而且模型要先下載好、正在執行（例如 Ollama：先 ollama pull 那個模型，並讓 Ollama 保持開著）；第一次載入可能要幾分鐘。連不上、逾時或回覆不能用時，會直接顯示錯誤，不會改用別的方式切段。</div>
+    <div id="llmNote" class="note">上面的分鏡引擎選「本機 LLM（進階）」時，整章的分鏡由這個 LLM 來寫：它先讀完全文、整理出角色設定（整體畫風和每個角色的外觀），再替每一段寫一個畫面 prompt，並在每一段重複同一個角色的描述，讓各段的人物保持一致。段數由 LLM 決定（3–12 段）。LLM 必須在這台機器上（和 ViVid server 同一台）：Base URL 只接受 http://127.0.0.1 或 http://localhost，不需要 key，也不會送出任何 key。Model 填這個 LLM server 認得的代號，而且模型要先下載好、正在執行（例如 Ollama：先 ollama pull 那個模型，並讓 Ollama 保持開著）；第一次載入可能要幾分鐘。連不上、逾時或回覆不能用時，會直接顯示錯誤，不會改用別的方式切段。</div>
     <div id="matureNote" class="note">18+ 內容：LLM 會把性、裸露和血腥暴力的段落改成含蓄的畫面或略過，不照原文描寫。即使如此，Higgsfield 的內容審核仍可能拒絕某一段（被拒絕的片段不計費）；那一段可以展開「分鏡」改寫後再重生。</div>
   </div>
   <div class="note">Higgsfield 憑證以明文存在這個瀏覽器（chrome.storage.local），而且沒有登入時每次生成都會送到上面的 Server URL。畫面上遮住只是不讓旁人看到，不是加密。</div>

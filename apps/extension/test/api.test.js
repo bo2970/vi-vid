@@ -70,7 +70,7 @@ const FIELDS = { prompt: "a cat walks in", duration: "5", resolution: "480p" };
 // Brief 023: the popup measures a clip's length from its prompt — one second per 48 characters, within 2–30 s
 // (`durationForChars`, held to literal numbers by its own tests at the end of this file). "a cat walks in" is
 // 14 characters: 2 s, the shortest clip there is.
-import { durationForChars } from "../api.js";
+import { createStoryboardHost, durationForChars } from "../api.js";
 /** The seconds the popup gives the clip of `prompt`. */
 const secondsOf = (prompt) => durationForChars(prompt.length);
 
@@ -529,10 +529,15 @@ const POPUP_JS = readFileSync(new URL("../popup.js", import.meta.url), "utf8");
 // What the tests below ban from the page (本機, a port of Ollama's, a model's name) they still ban from
 // everything outside it (`APP_HTML_BUT_LLM`); the block has tests of its own at the end of this file.
 const LLM_BLOCK = /\n  <div id="llmBlock">\n[\s\S]*?\n  <\/div>\n/.exec(APP_HTML)?.[0] ?? assert.fail("app.html has no #llmBlock");
-const APP_HTML_BUT_LLM = APP_HTML.replace(LLM_BLOCK, "\n");
+// Brief 026: one more block of the settings says 本機 and names a model — 「分鏡引擎」, the choice between the browser's
+// own model and that LLM, right above it. It is taken out with the other, and has tests of its own with brief 026's.
+const ENGINE_BLOCK = /\n  <div id="engineBlock">\n[\s\S]*?\n  <\/div>\n/.exec(APP_HTML)?.[0] ?? assert.fail("app.html has no #engineBlock");
+const APP_HTML_BUT_LLM = APP_HTML.replace(LLM_BLOCK, "\n").replace(ENGINE_BLOCK, "\n");
+assert.equal(APP_HTML_BUT_LLM.length, APP_HTML.length - LLM_BLOCK.length - ENGINE_BLOCK.length + 2, "two blocks, each taken out once");
 
 test("the settings kept in storage are Higgsfield's four, since brief 020 the login's two (its model, its character-image switch) and, since brief 024, the storyboard LLM's two (its address, its model); of the six keys of earlier versions those two and serverUrl are settings, and no key is", () => {
-  assert.deepEqual(SETTINGS_FIELDS, ["serverUrl", "higgsfieldKey", "duration", "resolution", "higgsfieldModel", "useCharacter", "llmBaseUrl", "llmModel"]);
+  // (Brief 026 added one: `splitEngine`, which engine writes the storyboard. Not a key, and not one of the six of before.)
+  assert.deepEqual(SETTINGS_FIELDS, ["serverUrl", "higgsfieldKey", "duration", "resolution", "higgsfieldModel", "useCharacter", "splitEngine", "llmBaseUrl", "llmModel"]);
   assert.deepEqual(DRAFT_FIELDS, ["mainText", "notes", "quickSingle"]);
   assert.deepEqual(PERSISTED, [...SETTINGS_FIELDS, ...DRAFT_FIELDS]);
   assert.equal(new Set(PERSISTED).size, PERSISTED.length);
@@ -580,6 +585,7 @@ test("the persisted fields are the settings and the draft — nothing of the tra
     "resolution",
     "higgsfieldModel", // brief 020: the model a generation by login asks for (`auto` is never stored as a choice of the server's)
     "useCharacter", // brief 020: whether the character reference image goes along
+    "splitEngine", // brief 026: which engine writes the storyboard — the browser's own model, or the LLM on this machine
     "llmBaseUrl", // brief 024: where the storyboard's text LLM is — on this machine
     "llmModel", // brief 024: the model it is asked for
     "mainText",
@@ -841,13 +847,15 @@ test("the popup has no provider choice and nothing of pika, fal or local generat
   assert.equal(/#provider\b/.test(APP_HTML + POPUP_JS), false);
   // Two selects: the resolution, and — brief 020 — the model of a generation by login. Neither is a choice
   // of provider, and the page itself offers one model: `auto`. The rest of that list is the account's own.
-  assert.deepEqual([...APP_HTML.matchAll(/<select id="([^"]+)"/g)].map(([, id]) => id), ["higgsfieldModel", "resolution"]);
+  // (Brief 026 adds a third, between them: `splitEngine` — which engine writes the storyboard. Not a provider of video either.)
+  assert.deepEqual([...APP_HTML.matchAll(/<select id="([^"]+)"/g)].map(([, id]) => id), ["higgsfieldModel", "splitEngine", "resolution"]);
   const modelSelect = APP_HTML.slice(APP_HTML.indexOf('<select id="higgsfieldModel">')).split("</select>")[0];
   assert.deepEqual([...modelSelect.matchAll(/<option value="([^"]*)"/g)].map(([, value]) => value), ["auto"]);
   // Not a word of the other providers or of local generation, in the markup or in the wiring. (Brief 024: the
   // settings have one block that says 本機 — 「分鏡：本機 LLM」, the text LLM of the storyboard — and it is held to its
   // own test. Everything outside that block, and all of popup.js, is held to what it was.)
-  assert.equal(APP_HTML.split("本機").length - 1, LLM_BLOCK.split("本機").length - 1, "本機 is said in that block and nowhere else");
+  // (Brief 026: and in the block above it, 「分鏡引擎」, whose second option is that LLM.)
+  assert.equal(APP_HTML.split("本機").length - 1, LLM_BLOCK.split("本機").length - 1 + (ENGINE_BLOCK.split("本機").length - 1), "本機 is said in those two blocks and nowhere else");
   for (const source of [APP_HTML_BUT_LLM, POPUP_JS]) {
     assert.equal(/pika|\bfal\b|fal-ai|comfy|hugging|wan2\.2|TI2V|DGX|Spark|本機|全本機/i.test(source), false);
   }
@@ -879,7 +887,8 @@ test("the manifest grants only this machine up front; any other host is optional
   // Brief 022: https as well as http — the page beside the side panel is asked for, by its own host, before it is read.
   assert.deepEqual(MANIFEST.optional_host_permissions, ["http://*/*", "https://*/*"]);
   // Brief 022: the side panel, and `tabs` — the address of the tab beside it, which is what the host is asked by.
-  assert.deepEqual(MANIFEST.permissions, ["storage", "activeTab", "scripting", "sidePanel", "tabs"]);
+  // Brief 026: and `offscreen` — the document the browser's storyboard model runs in. It grants no host.
+  assert.deepEqual(MANIFEST.permissions, ["storage", "activeTab", "scripting", "sidePanel", "tabs", "offscreen"]);
   assert.equal(MANIFEST.manifest_version, 3);
   assert.equal(JSON.stringify(MANIFEST).includes("<all_urls>"), false);
   assert.equal(Object.hasOwn(MANIFEST, "content_scripts"), false);
@@ -1198,7 +1207,7 @@ test("the settings: one secret field — the Higgsfield credential — no model 
  * are the ones `popup.html` declares (id, tag, type, initial value, `hidden`, the options of a
  * select). Evidence about the wiring, not about Chrome.
  */
-async function openPopup(name, stored, respond, extraGlobals = {}, { html = APP_HTML, hash = "", activeTab = { id: 7 }, scripting, permissions } = {}) {
+async function openPopup(name, stored, respond, extraGlobals = {}, { html = APP_HTML, hash = "", activeTab = { id: 7 }, scripting, permissions, browser = browserOf() } = {}) {
   const elements = new Map();
   const makeElement = (tagName, attrs = {}) => {
     const listeners = new Map();
@@ -1289,7 +1298,9 @@ async function openPopup(name, stored, respond, extraGlobals = {}, { html = APP_
         onActivated: { addListener: (listener) => page.onActivated.push(listener) },
         onUpdated: { addListener: (listener) => page.onUpdated.push(listener) },
       },
-      runtime: { getURL: (file) => `chrome-extension://vivid-test-id/${file}` },
+      runtime: { getURL: (file) => `chrome-extension://vivid-test-id/${file}`, ...browser.runtime },
+      // Brief 026: the API the panel opens the engine's document with (a test may take it away: an old Chrome).
+      ...(browser.offscreen ? { offscreen: browser.offscreen } : {}),
       ...(scripting ? { scripting } : {}),
       // Brief 022: Chrome's answer to a request for a host. A popup opened without one has no such API to ask.
       ...(permissions ? { permissions } : {}),
@@ -1330,7 +1341,128 @@ async function openPopup(name, stored, respond, extraGlobals = {}, { html = APP_
     }
   };
   await settle();
-  return { $: (id) => elements.get(id), storage, requests, answers, tabs, page, settle, close: restoreGlobals };
+  return { $: (id) => elements.get(id), storage, requests, answers, tabs, page, browser, settle, close: restoreGlobals };
+}
+
+/**
+ * Brief 026 — what of Chrome the browser engine needs, outside the panel: `chrome.offscreen`, the
+ * document it opens, and the messages between the two. The document is the real
+ * `createStoryboardHost` of api.js (what offscreen.js runs); only WebLLM and the GPU are stand-ins:
+ * `create` is the test's `CreateMLCEngine` (`fakeWebLlm`), `gpu` its `navigator.gpu` — by default
+ * there is none, so a test that did not bring an engine and asks for one is told there is no WebGPU.
+ * It outlives a panel, as the offscreen document does: hand the same one to the next `openPopup`.
+ * Every message crosses as JSON, as Chrome sends it. `offscreenApi: false` is a Chrome without the API.
+ */
+function browserOf({ gpu, create, offscreenApi = true } = {}) {
+  const wire = (message) => JSON.parse(JSON.stringify(message));
+  const state = {
+    /** What `createDocument` was called with — at most one is ever open. */
+    documents: [],
+    /** What `getContexts` was asked. */
+    contexts: [],
+    /** Every message the panel sent, and every note the document sent back. */
+    asked: [],
+    notes: [],
+    /** The listeners of whichever panels are open, and of the document. */
+    panels: [],
+    hosts: [],
+  };
+  state.runtime = {
+    onMessage: { addListener: (listener) => state.panels.push(listener) },
+    getContexts: async (filter) => {
+      state.contexts.push(filter);
+      return state.documents
+        .map((document) => ({ contextType: "OFFSCREEN_DOCUMENT", documentUrl: `chrome-extension://vivid-test-id/${document.url}` }))
+        .filter((context) => filter.contextTypes.includes(context.contextType) && filter.documentUrls.includes(context.documentUrl));
+    },
+    sendMessage: (message) =>
+      new Promise((resolve, reject) => {
+        state.asked.push(wire(message));
+        const kept = state.hosts.map((listener) => listener(wire(message), {}, (answer) => resolve(answer === undefined ? undefined : wire(answer))));
+        if (!kept.includes(true)) {
+          reject(new Error("Could not establish connection. Receiving end does not exist."));
+        }
+      }),
+  };
+  state.offscreen = offscreenApi
+    ? {
+        createDocument: async (parameters) => {
+          if (state.documents.length > 0) {
+            throw new Error("Only a single offscreen document may be created.");
+          }
+          state.documents.push(parameters);
+          const host = createStoryboardHost({
+            gpu: () => gpu,
+            loadFactory: async () => create ?? assert.fail("this test brought no engine, and the panel went on to load one"),
+            send: async (note) => {
+              state.notes.push(wire(note));
+              for (const listener of state.panels) {
+                listener(wire(note), {}, () => assert.fail("the panel answered a progress note"));
+              }
+            },
+          });
+          state.hosts.push(host.onMessage);
+        },
+      }
+    : undefined;
+  return state;
+}
+
+/** A `navigator.gpu` that has an adapter with shader-f16: what the model needs. */
+const GPU = { requestAdapter: async () => ({ features: new Set(["shader-f16"]) }) };
+
+/**
+ * A stand-in for WebLLM's `CreateMLCEngine` — not a model. `create(modelId, engineConfig, chatOpts)`
+ * reports `progress` through `initProgressCallback`, waits for `gate` when there is one, and resolves
+ * to an engine whose one streamed chat completion is `reply(request)`, a few characters a chunk.
+ * `calls` keeps what it was asked.
+ */
+function fakeWebLlm({ reply, progress = [{ progress: 0.25, timeElapsed: 1, text: "Fetching param cache[10/40]: 250MB fetched." }, { progress: 1, timeElapsed: 9, text: "Finish loading on WebGPU" }], gate, loadError } = {}) {
+  const calls = { created: [], requests: [], unloaded: 0 };
+  const create = async (modelId, engineConfig, chatOpts) => {
+    calls.created.push({ modelId, chatOpts });
+    for (const report of progress) {
+      engineConfig.initProgressCallback(report);
+    }
+    await gate;
+    if (loadError) {
+      throw loadError;
+    }
+    return {
+      unload: async () => {
+        calls.unloaded += 1;
+      },
+      chat: {
+        completions: {
+          create: async (request) => {
+            calls.requests.push(request);
+            const content = reply(request);
+            return (async function* stream() {
+              for (let at = 0; at < content.length; at += 60) {
+                yield { choices: [{ delta: { content: content.slice(at, at + 60) }, finish_reason: null }] };
+              }
+              yield { choices: [{ delta: {}, finish_reason: "stop" }] };
+            })();
+          },
+        },
+      },
+    };
+  };
+  return { create, calls };
+}
+
+/**
+ * Every popup test written before brief 026 is about a panel whose storyboard comes from the LLM on
+ * this machine (`POST /split`). Since brief 026 that is the advanced choice of `#splitEngine`, so
+ * those tests open the panel with it chosen: the same document, with `selected` on the other
+ * option — what the panel shows once 本機 LLM（進階） was picked. Nothing is put in storage for
+ * it, so what those tests say about storage stands as written; that the choice is stored, and
+ * comes back, is tested with brief 026's own tests, which use `openPopup` — the page as it ships.
+ */
+const LOCAL_ENGINE_HTML = APP_HTML.replace('<option value="webgpu" selected>', '<option value="webgpu">').replace('<option value="local">', '<option value="local" selected>');
+assert.notEqual(LOCAL_ENGINE_HTML, APP_HTML);
+function openLocalPopup(name, stored, respond, extraGlobals = {}, options = {}) {
+  return openPopup(name, stored, respond, extraGlobals, { html: LOCAL_ENGINE_HTML, ...options });
 }
 
 /**
@@ -1448,8 +1580,8 @@ const PLAN_READY = "分鏡好了：確認段數和費用說明後按「開始生
 /** What stands under 製作影片 (整章) while there is no plan. */
 const PLAN_NOTE = "產生分鏡會請這台機器上的 LLM 讀全文（不需要 key，也不花錢）；影片要等你按下「開始生成」才開始計費。";
 
-test("popup, fresh install: one path — nothing of a provider, a video model or a key is on screen, in storage or on the wire; the storyboard's LLM is this machine's, keyless (brief 024)", async (t) => {
-  const popup = await openPopup("fresh", {}, failingServer());
+test("popup, nothing stored and 本機 LLM chosen (since brief 026 the advanced engine; the fresh install's own path is brief 026's test): one path — nothing of a provider, a video model or a key is on screen, in storage or on the wire; the storyboard's LLM is this machine's, keyless (brief 024)", async (t) => {
+  const popup = await openLocalPopup("fresh", {}, failingServer());
   t.after(popup.close);
   const { $ } = popup;
 
@@ -1514,7 +1646,7 @@ test("popup, an install left on 全本機模式 (comfy, the local LLM, 智慧): 
     llmMature: "off",
     mainText: chapterOf(2),
   };
-  const popup = await openPopup("was-local", stored, failingServer());
+  const popup = await openLocalPopup("was-local", stored, failingServer());
   t.after(popup.close);
   const { $ } = popup;
 
@@ -1569,7 +1701,7 @@ test("popup, an install left on 全本機模式 (comfy, the local LLM, 智慧): 
 
 test("popup, an install with a pika key and an OpenRouter key: neither is read, shown or sent — both are deleted on opening, and neither stands in for the Higgsfield credential; the cloud LLM's address that is left is not asked for a storyboard (brief 024)", async (t) => {
   const stored = { apiKey: KEY, llmApiKey: LLM_KEY, llmBaseUrl: CLOUD_LLM_BASE_URL, llmModel: CLOUD_LLM_MODEL, provider: "pika", model: "pika/pika-h3-flex/text-to-video", duration: "3", serverUrl: BASE };
-  const popup = await openPopup("was-cloud", stored, failingServer());
+  const popup = await openLocalPopup("was-cloud", stored, failingServer());
   t.after(popup.close);
   const { $ } = popup;
 
@@ -1841,7 +1973,7 @@ test("the settings are Higgsfield's: one credential field, the limits and whose 
 
 test("popup, Higgsfield from the first open: the credential field is there, and the credential is what /generate and /batches get", async (t) => {
   const moderated = "rejected by Higgsfield's content moderation (nsfw) — not billed";
-  const popup = await openPopup(
+  const popup = await openLocalPopup(
     "higgsfield",
     { apiKey: KEY }, // a pika key from before: it must go nowhere
     failingServer(moderated),
@@ -1957,7 +2089,7 @@ test("popup, a Higgsfield install reopened: credential and resolution come back 
     higgsfieldKey: HF_CREDENTIAL,
     singleJob: { id: "job-h", base: BASE, started: 0 },
   };
-  const popup = await openPopup(
+  const popup = await openLocalPopup(
     "higgsfield-reopened",
     stored,
     serverWith(({ method, path }) =>
@@ -1987,7 +2119,7 @@ test("popup, a Higgsfield install reopened: credential and resolution come back 
 test("popup, a saved comfy provider is ignored: with a Higgsfield credential stored, a single clip and a batch both go to Higgsfield — the local path is not there to send anything keyless", async (t) => {
   // Before brief 018 this storage made a keyless /generate and /batches for the local provider.
   const stored = { provider: "comfy", model: "wan2.2-ti2v-5b", duration: "5", higgsfieldKey: HF_CREDENTIAL, apiKey: KEY, quickSingle: "1", mainText: "a cat walks in" };
-  const popup = await openPopup("comfy-saved", stored, failingServer("stopped by the test"));
+  const popup = await openLocalPopup("comfy-saved", stored, failingServer("stopped by the test"));
   t.after(popup.close);
   const { $ } = popup;
 
@@ -2144,7 +2276,7 @@ test("splitLazy posts to /split-lazy and returns the plan, held to 20 scenes —
   await assertErrorsPropagate((base, fetchFn) => splitLazy(base, body, fetchFn));
 });
 
-test("the settings have no 分鏡方式 selector: one block, 「分鏡：本機 LLM」, with the LLM's address and model and no key — its notes say who writes the scenes, that it must be on this machine, and what happens to 18+ text (brief 024)", () => {
+test("the settings have no 分鏡方式 selector (brief 026: the engine is chosen in the block above this one, which has its own test): one block, 「分鏡：本機 LLM」, with the LLM's address and model and no key — its notes say who writes the scenes, that it must be on this machine, and what happens to 18+ text (brief 024)", () => {
   for (const id of ["splitMode", "llmFields", "llmMature", "lazyNote"]) {
     assert.equal(APP_HTML.includes(`id="${id}"`), false, id);
   }
@@ -2175,7 +2307,8 @@ test("the settings have no 分鏡方式 selector: one block, 「分鏡：本機 
   assert.equal(/llm/i.test(fold[1]), false);
   assert.equal(/\$\("(llmBlock|llmNote|matureNote)"\)/.test(POPUP_JS), false, "nothing hides it, nothing rewrites it");
 
-  // makePlan has one way to make a plan: the two fields, through the one rule that can only name this machine
+  // (Brief 026: of the two engines, this is the one that goes to the server.)
+  // makePlan has one way to make a plan there: the two fields, through the one rule that can only name this machine
   // and can only send an empty key, to the one route — with the 18+ mode api.js fixes.
   assert.match(POPUP_JS, /const llm = storyboardLlm\(\$\("llmBaseUrl"\)\.value, \$\("llmModel"\)\.value\);\n    plan = await splitText\(serverUrl\(\), \{ text, llm, mature: STORYBOARD_MATURE \}\);/);
   assert.equal(POPUP_JS.split("splitText(").length - 1, 1);
@@ -2188,8 +2321,8 @@ test("the settings have no 分鏡方式 selector: one block, 「分鏡：本機 
   assert.equal(/llmConfig|buildLlm|apiKey: ""|llmApiKey/.test(POPUP_JS), false, "the empty key is api.js's to write; popup.js has no key of an LLM to read");
 });
 
-test("popup, fresh install: 製作影片 asks the LLM on this machine for the storyboard — no key — shows its character bible for review, and the plan goes to Higgsfield as it is (brief 024)", async (t) => {
-  const popup = await openPopup("storyboard-fresh", {}, failingServer());
+test("popup, nothing stored and 本機 LLM chosen (since brief 026 the advanced engine): 製作影片 asks the LLM on this machine for the storyboard — no key — shows its character bible for review, and the plan goes to Higgsfield as it is (brief 024)", async (t) => {
+  const popup = await openLocalPopup("storyboard-fresh", {}, failingServer());
   t.after(popup.close);
   const { $ } = popup;
 
@@ -2268,7 +2401,7 @@ test("popup, fresh install: 製作影片 asks the LLM on this machine for the st
 
 test("popup, an install that was on 智慧 with a cloud LLM key: the key and the mode are deleted and never leave; the cloud address that is left is refused — an error, no request, no mechanical cut — until the field names this machine; the next open is the same (brief 024)", async (t) => {
   const stored = { splitMode: "llm", llmBaseUrl: CLOUD_LLM_BASE_URL, llmModel: CLOUD_LLM_MODEL, llmApiKey: LLM_KEY, llmMature: "off", higgsfieldKey: HF_CREDENTIAL };
-  const popup = await openPopup("was-llm", stored, failingServer());
+  const popup = await openLocalPopup("was-llm", stored, failingServer());
   t.after(popup.close);
   const { $ } = popup;
 
@@ -2321,7 +2454,7 @@ test("popup, an install that was on 智慧 with a cloud LLM key: the key and the
   popup.close();
 
   // The next open, from what that session stored: still no mode and no LLM key — the two fields, and the plan.
-  const reopened = await openPopup("was-llm-reopened", popup.storage, failingServer());
+  const reopened = await openLocalPopup("was-llm-reopened", popup.storage, failingServer());
   t.after(reopened.close);
   assert.deepEqual(Object.keys(reopened.storage).sort(), ["chapterDraft", "higgsfieldKey", "llmBaseUrl", "llmModel"]);
   assert.equal(Object.keys(reopened.storage).some((key) => /llmApiKey|llmMature|splitMode|provider|^model$/i.test(key)), false, Object.keys(reopened.storage).join(","));
@@ -2339,7 +2472,7 @@ test("popup, an install that was on 智慧 with a cloud LLM key: the key and the
 });
 
 test("popup, a long text: the scene count is the LLM's — 3 to 12, here 10 — not 20; the whole plan is one batch, and nothing is said to have been left out (brief 024)", async (t) => {
-  const popup = await openPopup("storyboard-long", { higgsfieldKey: HF_CREDENTIAL }, failingServer());
+  const popup = await openLocalPopup("storyboard-long", { higgsfieldKey: HF_CREDENTIAL }, failingServer());
   t.after(popup.close);
   const { $ } = popup;
 
@@ -2381,7 +2514,7 @@ test("popup, a long text: the scene count is the LLM's — 3 to 12, here 10 — 
 
 test("popup, a saved LLM setup that would have demanded a key (智慧, a cloud base URL, no key): no key is asked for — the address is refused as not this machine, and once the field is emptied the default on this machine writes the plan; an empty text is an error, not a request", async (t) => {
   // Before brief 018 this storage opened the settings on the LLM key field at 製作影片.
-  const popup = await openPopup("was-llm-keyless", { splitMode: "llm", llmBaseUrl: CLOUD_LLM_BASE_URL }, failingServer());
+  const popup = await openLocalPopup("was-llm-keyless", { splitMode: "llm", llmBaseUrl: CLOUD_LLM_BASE_URL }, failingServer());
   t.after(popup.close);
   const { $ } = popup;
   assert.deepEqual(popup.storage, { llmBaseUrl: CLOUD_LLM_BASE_URL });
@@ -2554,8 +2687,8 @@ test("the settings have a Higgsfield 帳號 block — 狀態, 用 Higgsfield 登
     assert.equal(/higgsfield\.ai|_clerk|oauth-authorization-server|github\.io/i.test(source), false);
     assert.equal(/access_token|refresh_token|code_verifier|client_secret/i.test(source), false);
   }
-  // Opening a tab needs no permission of its own. (The two after `scripting` are the side panel's: brief 022.)
-  assert.deepEqual(MANIFEST.permissions, ["storage", "activeTab", "scripting", "sidePanel", "tabs"]);
+  // Opening a tab needs no permission of its own. (The two after `scripting` are the side panel's: brief 022. The last is brief 026's.)
+  assert.deepEqual(MANIFEST.permissions, ["storage", "activeTab", "scripting", "sidePanel", "tabs", "offscreen"]);
   assert.deepEqual(MANIFEST.host_permissions, ["http://127.0.0.1/*", "http://localhost/*"]);
   // Brief 018: Higgsfield is not one option among several — no other is offered.
   assert.equal(DEFAULT_PROVIDER, "higgsfield");
@@ -2609,7 +2742,7 @@ const paths = (popup, prefix) => popup.requests.filter((request) => request.path
 test("popup, Higgsfield 帳號: 登入 opens the server's URL in a new tab, the status is polled until 已登入, 登出 clears it — and nothing of it is stored", async (t) => {
   const timers = handTimers();
   const account = { authenticated: false, expiresAt: new Date(Date.now() + 58 * 60 * 1000 + 5000).toISOString() };
-  const popup = await openPopup("account", {}, accountServer(account), timers.globals);
+  const popup = await openLocalPopup("account", {}, accountServer(account), timers.globals);
   t.after(popup.close);
   const { $ } = popup;
 
@@ -2681,7 +2814,7 @@ test("popup, Higgsfield 帳號: a login that cannot finish opens no tab — wron
   // The server in use is on another port: the redirect would land on nothing.
   const timers = handTimers();
   const account = { authenticated: false };
-  const other = await openPopup("account-port", { serverUrl: "http://127.0.0.1:9000" }, accountServer(account), timers.globals);
+  const other = await openLocalPopup("account-port", { serverUrl: "http://127.0.0.1:9000" }, accountServer(account), timers.globals);
   await other.$("openSettings").fire("click");
   await other.$("accountLogin").fire("click");
   await other.settle();
@@ -2692,7 +2825,7 @@ test("popup, Higgsfield 帳號: a login that cannot finish opens no tab — wron
 
   // The server could not start a login: its reason is shown.
   account.startError = "could not reach Higgsfield's OAuth metadata (the request failed)";
-  const refused = await openPopup("account-refused", {}, accountServer(account), handTimers().globals);
+  const refused = await openLocalPopup("account-refused", {}, accountServer(account), handTimers().globals);
   await refused.$("openSettings").fire("click");
   await refused.$("accountLogin").fire("click");
   await refused.settle();
@@ -2703,7 +2836,7 @@ test("popup, Higgsfield 帳號: a login that cannot finish opens no tab — wron
 
   // A URL that is not https is never opened, whatever server sent it.
   for (const loginUrl of ["javascript:alert(1)", "http://auth.example/oauth/authorize", "chrome://settings"]) {
-    const odd = await openPopup(`account-odd-${loginUrl.length}`, {}, accountServer({ authenticated: false, loginUrl }), handTimers().globals);
+    const odd = await openLocalPopup(`account-odd-${loginUrl.length}`, {}, accountServer({ authenticated: false, loginUrl }), handTimers().globals);
     await odd.$("openSettings").fire("click");
     await odd.$("accountLogin").fire("click");
     await odd.settle();
@@ -2713,7 +2846,7 @@ test("popup, Higgsfield 帳號: a login that cannot finish opens no tab — wron
   }
 
   // A server from before brief 017 has no /auth routes: the settings say so, and everything else works as it did.
-  const old = await openPopup("account-old", {}, vividServer(), handTimers().globals);
+  const old = await openLocalPopup("account-old", {}, vividServer(), handTimers().globals);
   t.after(old.close);
   await old.$("openSettings").fire("click");
   await old.settle();
@@ -2727,7 +2860,7 @@ test("popup, Higgsfield 帳號: closing the settings stops the polling; Higgsfie
   const timers = handTimers();
   const account = { authenticated: false, revoked: false, expiresAt: new Date(Date.now() + 30 * 60 * 1000 + 5000).toISOString() };
   const generated = [];
-  const popup = await openPopup(
+  const popup = await openLocalPopup(
     "account-fallback",
     {},
     accountServer(account, (request) => {
@@ -2923,13 +3056,13 @@ test("brief 018: usableSettings — a saved comfy provider, a local video model,
     assert.deepEqual(usableSettings(nothing), {});
   }
   // The answer never holds a key the popup has no element for.
-  const everything = Object.fromEntries([...PERSISTED, ...RETIRED_KEYS, "chapterDraft", "singleJob", "bogus"].map((key) => [key, key === "duration" ? "5" : key === "resolution" ? "480p" : "x"]));
+  const everything = Object.fromEntries([...PERSISTED, ...RETIRED_KEYS, "chapterDraft", "singleJob", "bogus"].map((key) => [key, key === "duration" ? "5" : key === "resolution" ? "480p" : key === "splitEngine" ? "local" : "x"]));
   assert.deepEqual(Object.keys(usableSettings(everything)), PERSISTED);
 });
 
 test("brief 018, popup: a clip length and a resolution left from another provider do not fail every request — the resolution falls back to Higgsfield's default, and the clip length is measured from the text (brief 023)", async (t) => {
   // pika allowed 1 s clips; a hand-edited or older install may hold a resolution Wan 3.0 does not have.
-  const popup = await openPopup("stale-limits", { provider: "pika", duration: "1", resolution: "4k", higgsfieldKey: HF_CREDENTIAL, quickSingle: "1", mainText: "a cat walks in" }, failingServer());
+  const popup = await openLocalPopup("stale-limits", { provider: "pika", duration: "1", resolution: "4k", higgsfieldKey: HF_CREDENTIAL, quickSingle: "1", mainText: "a cat walks in" }, failingServer());
   t.after(popup.close);
   const { $ } = popup;
   assert.equal($("duration").value, "自動");
@@ -2947,7 +3080,7 @@ test("brief 018, popup: a plan and a batch saved by a local run are picked up as
   // What a comfy batch left in storage: its plan, its batch id, `local: true` and a wait of several hours.
   const scenes = [{ title: "Scene 1", prompt: "A man walks into heavy rain at dusk.", id: "s1" }, { title: "Scene 2", prompt: "A woman waits under a stone bridge.", id: "s2" }];
   const stored = { provider: "comfy", higgsfieldKey: HF_CREDENTIAL, chapterDraft: { scenes, batchId: "batch-old", base: BASE, local: true, waitMs: 5088 * 3 * 1000 + 30 * 60 * 1000 } };
-  const popup = await openPopup("stale-batch", stored, failingServer());
+  const popup = await openLocalPopup("stale-batch", stored, failingServer());
   t.after(popup.close);
   const { $ } = popup;
 
@@ -3054,7 +3187,7 @@ test("popup, logged in and no credential anywhere: 製作影片 generates a clip
   const timers = handTimers();
   const account = { authenticated: true, expiresAt: new Date(Date.now() + 40 * 60 * 1000).toISOString() };
   const generated = [];
-  const popup = await openPopup("login-generates", {}, generatingServer(account, generated), { ...timers.globals, setInterval: () => 0, clearInterval() {} });
+  const popup = await openLocalPopup("login-generates", {}, generatingServer(account, generated), { ...timers.globals, setInterval: () => 0, clearInterval() {} });
   t.after(popup.close);
   const { $ } = popup;
   assert.deepEqual(popup.requests.map((request) => `${request.method} ${request.path}`), ["GET /health"], "opening the popup asks nothing about the account");
@@ -3140,7 +3273,7 @@ test("popup, a credential saved from before and a login: the login generates and
     }
     return undefined;
   });
-  const popup = await openPopup("login-over-saved-key", stored, server, handTimers().globals);
+  const popup = await openLocalPopup("login-over-saved-key", stored, server, handTimers().globals);
   t.after(popup.close);
   const { $ } = popup;
   const request = { model: WAN, prompt: "a cat walks in", durationSec: 2, resolution: "480p" };
@@ -3213,7 +3346,7 @@ test("popup, a server that cannot be asked about a login (an older one, another 
     }
     return undefined;
   });
-  const popup = await openPopup("login-unknown", { quickSingle: "1", mainText: "a cat walks in" }, server, handTimers().globals);
+  const popup = await openLocalPopup("login-unknown", { quickSingle: "1", mainText: "a cat walks in" }, server, handTimers().globals);
   t.after(popup.close);
   const { $ } = popup;
   const focused = [];
@@ -3318,7 +3451,7 @@ test("brief 022, the manifest: the icon opens the side panel — app.html — an
   assert.equal(JSON.stringify(MANIFEST).includes("popup.html"), false, "nothing in the manifest points at the launcher");
   assert.deepEqual(MANIFEST.side_panel, { default_path: "app.html" });
   assert.deepEqual(MANIFEST.options_ui, { page: "app.html#settings", open_in_tab: true });
-  assert.deepEqual(MANIFEST.permissions, ["storage", "activeTab", "scripting", "sidePanel", "tabs"], "the side panel, and the address of the tab beside it");
+  assert.deepEqual(MANIFEST.permissions, ["storage", "activeTab", "scripting", "sidePanel", "tabs", "offscreen"], "the side panel, and the address of the tab beside it (and, brief 026, the engine's offscreen document)");
   assert.deepEqual(MANIFEST.host_permissions, ["http://127.0.0.1/*", "http://localhost/*"]);
   assert.deepEqual(MANIFEST.background, { service_worker: "background.js" });
   assert.equal(Object.hasOwn(MANIFEST, "options_page"), false);
@@ -3406,7 +3539,7 @@ test("brief 020, the launcher when things are not there: no login, an older serv
 
 test("brief 020, app.html#settings opens on the settings view; app.html opens on the two cards", async (t) => {
   const account = { authenticated: false };
-  const settings = await openPopup("app-settings", {}, accountServer(account), handTimers().globals, { hash: "#settings" });
+  const settings = await openLocalPopup("app-settings", {}, accountServer(account), handTimers().globals, { hash: "#settings" });
   t.after(settings.close);
   assert.equal(settings.$("settingsView").hidden, false);
   assert.equal(settings.$("mainView").hidden, true);
@@ -3419,7 +3552,7 @@ test("brief 020, app.html#settings opens on the settings view; app.html opens on
   assert.equal(settings.$("mainView").hidden, false);
 
   for (const hash of ["", "#", "#main", "#settings-not"]) {
-    const main = await openPopup(`app-main-${hash.length}`, {}, accountServer(account), handTimers().globals, { hash });
+    const main = await openLocalPopup(`app-main-${hash.length}`, {}, accountServer(account), handTimers().globals, { hash });
     assert.equal(main.$("settingsView").hidden, true, JSON.stringify(hash));
     assert.equal(main.$("mainView").hidden, false, JSON.stringify(hash));
     assert.deepEqual(main.requests.map(line), ["GET /health"]);
@@ -3440,7 +3573,7 @@ test("brief 020 (a fallback since brief 022), app.html with no page beside it gr
     },
   };
   // The active tab has no address to go by — as when it is app.html itself, in a tab of its own (the next test has that one by name).
-  const popup = await openPopup("app-grab", { sourceTab: 41 }, vividServer(), {}, { scripting, activeTab: { id: 7 } });
+  const popup = await openLocalPopup("app-grab", { sourceTab: 41 }, vividServer(), {}, { scripting, activeTab: { id: 7 } });
   t.after(popup.close);
   const { $ } = popup;
   await $("grabFull").fire("click");
@@ -3523,7 +3656,7 @@ test("brief 020, popup: logged in, the settings load the account's models into t
   const account = { authenticated: true };
   const tools = { models: MODELS_OF_THE_ACCOUNT, quote: 40, balance: 100 };
   const generated = [];
-  const popup = await openPopup("model", { quickSingle: "1", mainText: "a cat walks in" }, toolServer(account, tools, generated), handTimers().globals);
+  const popup = await openLocalPopup("model", { quickSingle: "1", mainText: "a cat walks in" }, toolServer(account, tools, generated), handTimers().globals);
   t.after(popup.close);
   const { $ } = popup;
 
@@ -3579,7 +3712,7 @@ test("brief 020, popup: logged in, the settings load the account's models into t
   assert.deepEqual(strayRequests(popup), []);
 
   // Reopened: the choice is back before any list is — as an option of its own — and the list, once loaded, keeps it.
-  const reopened = await openPopup("model-reopened", popup.storage, toolServer(account, { models: [MODELS_OF_THE_ACCOUNT[1]] }), handTimers().globals);
+  const reopened = await openLocalPopup("model-reopened", popup.storage, toolServer(account, { models: [MODELS_OF_THE_ACCOUNT[1]] }), handTimers().globals);
   t.after(reopened.close);
   assert.equal(reopened.$("higgsfieldModel").value, "kling-3.0");
   assert.deepEqual(reopened.$("higgsfieldModel").children.map((option) => option.value), ["auto", "kling-3.0"]);
@@ -3594,7 +3727,7 @@ test("brief 020, popup: logged in, the settings load the account's models into t
 test("brief 020, popup: not logged in, the model and the character image are not asked for and not sent — a credential generates as before; an older server says what it lacks", async (t) => {
   const account = { authenticated: false };
   const generated = [];
-  const popup = await openPopup("model-by-key", { higgsfieldKey: HF_CREDENTIAL, higgsfieldModel: "kling-3.0", useCharacter: "1", quickSingle: "1", mainText: "a cat walks in" }, toolServer(account, { models: MODELS_OF_THE_ACCOUNT }, generated), handTimers().globals);
+  const popup = await openLocalPopup("model-by-key", { higgsfieldKey: HF_CREDENTIAL, higgsfieldModel: "kling-3.0", useCharacter: "1", quickSingle: "1", mainText: "a cat walks in" }, toolServer(account, { models: MODELS_OF_THE_ACCOUNT }, generated), handTimers().globals);
   t.after(popup.close);
   const { $ } = popup;
   await $("openSettings").fire("click");
@@ -3613,7 +3746,7 @@ test("brief 020, popup: not logged in, the model and the character image are not
   assert.deepEqual(strayRequests(popup), []);
 
   // Logged in on a server from before brief 020: no such routes — said, in the settings, and nothing else breaks.
-  const old = await openPopup("model-old-server", {}, accountServer({ authenticated: true }), handTimers().globals);
+  const old = await openLocalPopup("model-old-server", {}, accountServer({ authenticated: true }), handTimers().globals);
   t.after(old.close);
   await old.$("openSettings").fire("click");
   await old.settle();
@@ -3674,7 +3807,7 @@ test("brief 020, popup: logged in, the confirm step shows 預計 X credits／剩
   const account = { authenticated: true };
   const tools = { models: MODELS_OF_THE_ACCOUNT, quote: 40, balance: 100 };
   const generated = [];
-  const popup = await openPopup("credits", {}, toolServer(account, tools, generated), handTimers().globals);
+  const popup = await openLocalPopup("credits", {}, toolServer(account, tools, generated), handTimers().globals);
   t.after(popup.close);
   const { $ } = popup;
   assert.deepEqual(popup.requests.map(line), ["GET /health"], "no plan: nothing to quote");
@@ -3739,7 +3872,7 @@ test("brief 020, popup: a quote that cannot be had is said and stops nothing; a 
   const account = { authenticated: true };
   const tools = { quote: "higgsfield-mcp: estimate_video_cost was refused: not available", balance: 100 };
   const generated = [];
-  const popup = await openPopup("credits-failing", {}, toolServer(account, tools, generated), handTimers().globals);
+  const popup = await openLocalPopup("credits-failing", {}, toolServer(account, tools, generated), handTimers().globals);
   t.after(popup.close);
   const { $ } = popup;
   $("mainText").value = chapterOf(3);
@@ -3810,7 +3943,7 @@ test("brief 020, popup: a character image is uploaded from the settings, turns i
   const account = { authenticated: true };
   const tools = { models: [] };
   const generated = [];
-  const popup = await openPopup("character", { quickSingle: "1", mainText: "a cat walks in" }, toolServer(account, tools, generated), handTimers().globals);
+  const popup = await openLocalPopup("character", { quickSingle: "1", mainText: "a cat walks in" }, toolServer(account, tools, generated), handTimers().globals);
   t.after(popup.close);
   const { $ } = popup;
   const request = { model: WAN, prompt: "a cat walks in", durationSec: 2, resolution: "480p" };
@@ -4033,7 +4166,7 @@ test("brief 021, popup: 全部重生 is hidden without a failed scene, counts th
     }
     return routes(request);
   });
-  const popup = await openPopup("retry-visible", {}, server, timers.globals);
+  const popup = await openLocalPopup("retry-visible", {}, server, timers.globals);
   t.after(popup.close);
   const { $ } = popup;
   const retry = () => ({ hidden: $("regenerateAll").hidden, disabled: $("regenerateAll").disabled, label: $("regenerateAll").textContent, note: $("regenerateAllNote").hidden });
@@ -4097,7 +4230,7 @@ test("brief 021, popup: one click sends every failed scene again with what its t
       disabled: [popup.$("regenerateAll").disabled, popup.$("startBatch").disabled, sceneRow(popup, 1).action.disabled],
       progress: popup.$("chapterStatus").textContent,
     });
-  popup = await openPopup("retry-all", { higgsfieldKey: HF_CREDENTIAL, chapterDraft: savedBatch(5) }, serverWith(retryRoutes(state, { seen })), { ...timers.globals, ...kept.globals });
+  popup = await openLocalPopup("retry-all", { higgsfieldKey: HF_CREDENTIAL, chapterDraft: savedBatch(5) }, serverWith(retryRoutes(state, { seen })), { ...timers.globals, ...kept.globals });
   t.after(popup.close);
   const { $ } = popup;
 
@@ -4192,7 +4325,7 @@ test("brief 021, popup: a scene that cannot be sent again — refused by the ser
   const timers = handTimers();
   const state = { scenes: [done("s1"), failed("s2"), done("s3"), failed("s4"), failed("s5", NSFW_REJECTED)], stitched: true };
   const refuse = { s2: "HTTP 429: the account's queue is full" };
-  const popup = await openPopup("retry-refused", { higgsfieldKey: HF_CREDENTIAL, chapterDraft: savedBatch(5) }, serverWith(retryRoutes(state, { refuse })), timers.globals);
+  const popup = await openLocalPopup("retry-refused", { higgsfieldKey: HF_CREDENTIAL, chapterDraft: savedBatch(5) }, serverWith(retryRoutes(state, { refuse })), timers.globals);
   t.after(popup.close);
   const { $ } = popup;
   assert.equal($("regenerateAll").textContent, "全部重生（3）");
@@ -4265,7 +4398,8 @@ const BACKGROUND_JS = readFileSync(new URL("../background.js", import.meta.url),
  * step (`styleBlock`, `planStyle`) and the block of the storyboard's LLM in the settings (`llmBlock`, `llmBaseUrl`,
  * `llmModel`, `llmNote`, `matureNote`) — and removed one, `lazyNote`: the note of the mechanical cut the owner rejected.
  * Brief 025 added four, between the bible and the confirm step: the characters and their images (`castBlock`,
- * `castList`, `makeCast`, `castStatus`).
+ * `castList`, `makeCast`, `castStatus`). Brief 026 added three, above the LLM's block in the settings: the choice of
+ * the storyboard's engine (`engineBlock`, `splitEngine`, `engineNote`).
  */
 const APP_IDS = [
   "openSettings", "mainView", "serverDown", "serverDownText", "serverDownSettings", "serverHost", "mainText", "grabFull", "grab", "textCount",
@@ -4274,24 +4408,25 @@ const APP_IDS = [
   "chapterStatus", "chapterResult", "settingsView", "closeSettings", "settingsNotice", "serverUrl", "checkHealth", "healthResult",
   "higgsfieldAccount", "accountStatus", "accountLogin", "accountLogout", "accountNote", "higgsfieldTools", "higgsfieldModel",
   "higgsfieldModelNote", "characterFile", "characterRemove", "characterStatus", "useCharacter", "higgsfieldKeyField", "higgsfieldKey",
-  "higgsfieldKeySaved", "higgsfieldKeyClear", "higgsfieldNote", "llmBlock", "llmBaseUrl", "llmModel", "llmNote", "matureNote", "settingsAdvanced",
+  "higgsfieldKeySaved", "higgsfieldKeyClear", "higgsfieldNote", "engineBlock", "splitEngine", "engineNote", "llmBlock", "llmBaseUrl", "llmModel", "llmNote", "matureNote", "settingsAdvanced",
   "duration", "durationNote", "resolution",
 ];
 
 test("brief 022, app.html is the side panel's document: the ids and storage keys of the full page, unchanged but for the one note brief 023 added and the storyboard of brief 024 (its bible, its LLM block, and the lazy note gone), and CSS that fits a panel about 400 px wide", () => {
-  assert.deepEqual([...APP_HTML.matchAll(/ id="([^"]+)"/g)].map(([, id]) => id), APP_IDS, "no id renamed or moved; none removed but lazyNote; none added but durationNote, the seven of brief 024 and the four of brief 025");
-  assert.equal(APP_IDS.length, 70, "59 of brief 020, + durationNote, + 7 of brief 024, − lazyNote, + 4 of brief 025");
+  assert.deepEqual([...APP_HTML.matchAll(/ id="([^"]+)"/g)].map(([, id]) => id), APP_IDS, "no id renamed or moved; none removed but lazyNote; none added but durationNote, the seven of brief 024, the four of brief 025 and the three of brief 026");
+  assert.equal(APP_IDS.length, 73, "59 of brief 020, + durationNote, + 7 of brief 024, − lazyNote, + 4 of brief 025, + 3 of brief 026");
   assert.equal(new Set(APP_IDS).size, APP_IDS.length);
   // What is kept in chrome.storage.local goes by the same names: the fields, the plan, the last clip, the noted tab.
   // (Brief 024: `llmBaseUrl` and `llmModel` are stored again, under the names they had before brief 018 retired them.)
-  assert.deepEqual(PERSISTED, ["serverUrl", "higgsfieldKey", "duration", "resolution", "higgsfieldModel", "useCharacter", "llmBaseUrl", "llmModel", "mainText", "notes", "quickSingle"]);
+  // (Brief 026: `splitEngine`, the one new key, is the id of the one new field.)
+  assert.deepEqual(PERSISTED, ["serverUrl", "higgsfieldKey", "duration", "resolution", "higgsfieldModel", "useCharacter", "splitEngine", "llmBaseUrl", "llmModel", "mainText", "notes", "quickSingle"]);
   assert.match(POPUP_JS, /\nconst CHAPTER_KEY = "chapterDraft";\nconst SINGLE_KEY = "singleJob";\n/);
   assert.match(POPUP_JS, /\nconst SOURCE_TAB_KEY = "sourceTab";\n/);
   // No field was added for the scene size (never typed) and none for the clip length (brief 023: measured from the text — its
   // element is a read-only display). Brief 024 added two: the base URL and the model of the storyboard's LLM.
   assert.equal(APP_HTML.split("<input").length - 1, 8);
   assert.equal(APP_HTML.split("<textarea").length - 1, 2);
-  assert.equal(APP_HTML.split("<select").length - 1, 2);
+  assert.equal(APP_HTML.split("<select").length - 1, 3, "brief 026 added one: the storyboard's engine");
   assert.match(APP_HTML, /<input id="duration" type="text" value="自動" readonly>/);
 
   const [, style] = APP_HTML.match(/<style>([\s\S]*?)<\/style>/);
@@ -4422,7 +4557,7 @@ test("brief 022, the side panel grabs from the tab beside it: Chrome is asked wh
   };
   const NO_PAGE = "抓取失敗：找不到要抓取的頁面：請切到那個頁面，按一下工具列的 ViVid 圖示，再回到這裡抓取";
   // A tab the launcher once noted is in storage: with a page beside the panel it is not what is read.
-  const popup = await openPopup("panel-grab", { sourceTab: 41 }, vividServer(), {}, { scripting, permissions, activeTab: { id: 7, url: "https://novel.example/book/1/ch/3?p=2#top" } });
+  const popup = await openLocalPopup("panel-grab", { sourceTab: 41 }, vividServer(), {}, { scripting, permissions, activeTab: { id: 7, url: "https://novel.example/book/1/ch/3?p=2#top" } });
   t.after(popup.close);
   const { $, page } = popup;
   const lookAgain = async (tab, notify) => {
@@ -4603,7 +4738,7 @@ test("brief 022 → 024, popup: a storyboard is not sized by the chosen model's 
     balance: 100,
   };
   const generated = [];
-  const popup = await openPopup("sized-plan", { higgsfieldModel: "kling-3.0" }, toolServer(account, tools, generated), handTimers().globals);
+  const popup = await openLocalPopup("sized-plan", { higgsfieldModel: "kling-3.0" }, toolServer(account, tools, generated), handTimers().globals);
   t.after(popup.close);
   const { $ } = popup;
   /** Plan `text` with `model` chosen; resolves to the requests it took and the prompts of the plan that came of it. */
@@ -4807,7 +4942,7 @@ test("brief 023, popup: each scene of a plan carries its own length — in the q
   const account = { authenticated: true };
   const tools = { models: [], quote: 40, balance: 100 };
   const generated = [];
-  const popup = await openPopup("auto-duration", { duration: "12" }, toolServer(account, tools, generated), handTimers().globals);
+  const popup = await openLocalPopup("auto-duration", { duration: "12" }, toolServer(account, tools, generated), handTimers().globals);
   t.after(popup.close);
   const { $ } = popup;
 
@@ -4880,7 +5015,7 @@ test("brief 023, popup: each scene of a plan carries its own length — in the q
 
 test("brief 023, popup: a plan edited through its textareas without an input event (pasted by a script, restored by the browser) is still measured when it is sent", async (t) => {
   const generated = [];
-  const popup = await openPopup("auto-duration-sync", { higgsfieldKey: HF_CREDENTIAL }, toolServer({ authenticated: false }, {}, generated), handTimers().globals);
+  const popup = await openLocalPopup("auto-duration-sync", { higgsfieldKey: HF_CREDENTIAL }, toolServer({ authenticated: false }, {}, generated), handTimers().globals);
   t.after(popup.close);
   const { $ } = popup;
   $("mainText").value = chapterOf(2);
@@ -4898,7 +5033,7 @@ test("brief 023, popup: a plan edited through its textareas without an input eve
 test("brief 023, popup: 重生 and 全部重生 measure the prompt again — an edited scene is sent with the length its new text asks for", async (t) => {
   const timers = handTimers();
   const state = { scenes: [failed("s1"), done("s2"), failed("s3", NSFW_REJECTED), failed("s4")], stitched: true };
-  const popup = await openPopup("retry-measured", { higgsfieldKey: HF_CREDENTIAL, chapterDraft: savedBatch(4) }, serverWith(retryRoutes(state)), timers.globals);
+  const popup = await openLocalPopup("retry-measured", { higgsfieldKey: HF_CREDENTIAL, chapterDraft: savedBatch(4) }, serverWith(retryRoutes(state)), timers.globals);
   t.after(popup.close);
   const { $ } = popup;
   const retries = () => popup.requests.filter((request) => request.method === "POST" && request.path.startsWith("/batches/batch-r/scenes/"));
@@ -4956,7 +5091,7 @@ test("brief 023, popup: 重生 and 全部重生 measure the prompt again — an 
 
 test("brief 023, popup: the single clip is measured too — the text that is sent (its first 2000 characters) and 補充說明 both count", async (t) => {
   const generated = [];
-  const popup = await openPopup("single-measured", { higgsfieldKey: HF_CREDENTIAL, quickSingle: "1", duration: "12" }, toolServer({ authenticated: false }, {}, generated), handTimers().globals);
+  const popup = await openLocalPopup("single-measured", { higgsfieldKey: HF_CREDENTIAL, quickSingle: "1", duration: "12" }, toolServer({ authenticated: false }, {}, generated), handTimers().globals);
   t.after(popup.close);
   const { $ } = popup;
   const make = async (text, notes = "") => {
@@ -5131,7 +5266,7 @@ test("brief 024, the markup: 角色設定（每鏡會重複這些描述） stand
 });
 
 test("brief 024, popup: the two fields are stored under llmBaseUrl and llmModel — typed, kept, back on the next open, and what the next plan is asked with; emptied, they are the defaults again", async (t) => {
-  const popup = await openPopup("llm-fields", {}, failingServer());
+  const popup = await openLocalPopup("llm-fields", {}, failingServer());
   t.after(popup.close);
   const { $ } = popup;
   assert.deepEqual(popup.storage, {}, "the defaults are the page's: nothing is stored for them");
@@ -5158,7 +5293,7 @@ test("brief 024, popup: the two fields are stored under llmBaseUrl and llmModel 
   popup.close();
 
   // The next open: both are back in their fields, still in storage (opening retires neither), and still what a plan is asked with.
-  const reopened = await openPopup("llm-fields-reopened", popup.storage, failingServer());
+  const reopened = await openLocalPopup("llm-fields-reopened", popup.storage, failingServer());
   t.after(reopened.close);
   assert.equal(reopened.$("llmBaseUrl").value, "http://localhost:8080/v1");
   assert.equal(reopened.$("llmModel").value, "llama3.2:3b-instruct-q4_K_M");
@@ -5186,7 +5321,7 @@ test("brief 024, popup: the two fields are stored under llmBaseUrl and llmModel 
   assert.deepEqual(reopened.requests.filter((request) => request.path.startsWith("/split")).at(-1), { method: "POST", path: "/split", body: splitBodyOf(text) });
   assert.deepEqual(DEFAULT_LLM, storyboardLlm("", ""));
   reopened.close();
-  const fresh = await openPopup("llm-fields-defaults", reopened.storage, failingServer());
+  const fresh = await openLocalPopup("llm-fields-defaults", reopened.storage, failingServer());
   t.after(fresh.close);
   assert.equal(fresh.$("llmBaseUrl").value, LOCAL_LLM_BASE_URL);
   assert.equal(fresh.$("llmModel").value, STORYBOARD_LLM_MODEL);
@@ -5203,7 +5338,7 @@ test("brief 024, popup: a storyboard of 5 scenes with repeated descriptors — t
   const generated = [];
   // An install that still holds what the versions before brief 018 stored for a cloud LLM — its key, the mode, the 18+ switch.
   const stored = { llmApiKey: STALE_LLM_KEY, splitMode: "lazy", llmMature: "off", higgsfieldKey: HF_CREDENTIAL };
-  const popup = await openPopup("storyboard", stored, toolServer(account, tools, generated), { ...handTimers().globals, ...kept.globals });
+  const popup = await openLocalPopup("storyboard", stored, toolServer(account, tools, generated), { ...handTimers().globals, ...kept.globals });
   t.after(popup.close);
   const { $ } = popup;
   assert.deepEqual(popup.storage, { higgsfieldKey: HF_CREDENTIAL }, "the LLM's key, the mode and the switch are deleted on opening");
@@ -5300,7 +5435,7 @@ test("brief 024, popup: no storyboard, no plan — the LLM down, timed out, answ
     }
     return undefined;
   });
-  const popup = await openPopup("storyboard-fails", { higgsfieldKey: HF_CREDENTIAL }, server, keptConsole().globals);
+  const popup = await openLocalPopup("storyboard-fails", { higgsfieldKey: HF_CREDENTIAL }, server, keptConsole().globals);
   t.after(popup.close);
   const { $ } = popup;
   const text = chapterOf(4);
@@ -5401,7 +5536,7 @@ test("brief 024, popup: no storyboard, no plan — the LLM down, timed out, answ
 
 test("brief 024, popup: a failed re-plan leaves the plan that was on screen as it was; a plan whose LLM gave no character bible says so; a plan saved before brief 024 has none to show", async (t) => {
   let answer = (text) => [200, storyboard(text)];
-  const popup = await openPopup("storyboard-keeps", {}, splitAnswering((text) => answer(text)));
+  const popup = await openLocalPopup("storyboard-keeps", {}, splitAnswering((text) => answer(text)));
   t.after(popup.close);
   const { $ } = popup;
   const text = chapterOf(3);
@@ -5453,7 +5588,7 @@ test("brief 024, popup: a failed re-plan leaves the plan that was on screen as i
   popup.close();
 
   // A plan saved by v17 or earlier (the mechanical cut) has no `style`: it opens as it was, with no bible block.
-  const old = await openPopup("storyboard-old-draft", { chapterDraft: { scenes: [{ title: "Scene 1", prompt: "夜色很深。", id: "" }, { title: "Scene 2", prompt: "他走進雨裡。", id: "" }], batchId: "", base: "" } }, vividServer());
+  const old = await openLocalPopup("storyboard-old-draft", { chapterDraft: { scenes: [{ title: "Scene 1", prompt: "夜色很深。", id: "" }, { title: "Scene 2", prompt: "他走進雨裡。", id: "" }], batchId: "", base: "" } }, vividServer());
   t.after(old.close);
   assert.equal(old.$("planHeader").textContent, "2 段・費用以 Higgsfield 帳單為準");
   assert.equal(old.$("styleBlock").hidden, true);
@@ -5681,7 +5816,7 @@ test("brief 025, the markup and the wiring: 角色圖（可選） stands between
   assert.equal(block[1].split("<button").length - 1, 1);
   assert.equal(/<input|<textarea|<select/.test(block[1]), false);
   assert.equal(/key|憑證|apiKey/i.test(block[1]), false);
-  assert.deepEqual(SETTINGS_FIELDS, ["serverUrl", "higgsfieldKey", "duration", "resolution", "higgsfieldModel", "useCharacter", "llmBaseUrl", "llmModel"], "no settings field was added");
+  assert.deepEqual(SETTINGS_FIELDS, ["serverUrl", "higgsfieldKey", "duration", "resolution", "higgsfieldModel", "useCharacter", "splitEngine", "llmBaseUrl", "llmModel"], "no settings field was added (the one after useCharacter is brief 026's)");
   // After the bible, before 開始生成 — in the main view.
   const order = ['<div id="styleBlock" hidden>', '<div id="castBlock" hidden>', '<div id="confirm" hidden>', 'id="startBatch"', '<div id="settingsView" hidden>'].map((mark) => APP_HTML.indexOf(mark));
   assert.ok(order.every((at) => at !== -1), order.join(","));
@@ -5714,7 +5849,7 @@ test("brief 025, popup: the LLM's characters are listed; 產生角色圖（N） 
   const account = { authenticated: true };
   const state = { plan: CAST_STORY, images: new Map(), fail: {} };
   const generated = [];
-  const popup = await openPopup("cast", {}, castServer(account, state, generated), { ...handTimers().globals, ...kept.globals });
+  const popup = await openLocalPopup("cast", {}, castServer(account, state, generated), { ...handTimers().globals, ...kept.globals });
   t.after(popup.close);
   const { $ } = popup;
   const sentSince = (from) => popup.requests.slice(from).map((request) => ({ ...request }));
@@ -5825,7 +5960,7 @@ test("brief 025, popup: a plan generates without any image — by login or by cr
   const account = { authenticated: true };
   const state = { plan: CAST_STORY, images: new Map(), fail: {} };
   const generated = [];
-  const popup = await openPopup("cast-none", {}, castServer(account, state, generated), handTimers().globals);
+  const popup = await openLocalPopup("cast-none", {}, castServer(account, state, generated), handTimers().globals);
   t.after(popup.close);
   const { $ } = popup;
   $("mainText").value = chapterOf(3);
@@ -5840,7 +5975,7 @@ test("brief 025, popup: a plan generates without any image — by login or by cr
   assert.deepEqual(strayRequests(popup), []);
 
   // An LLM that lists no characters (or a plan of before): no block at all, and the same batch as ever.
-  const plain = await openPopup("cast-plain", {}, toolServer({ authenticated: true }, { models: [], quote: 5, balance: 9 }, generated), handTimers().globals);
+  const plain = await openLocalPopup("cast-plain", {}, toolServer({ authenticated: true }, { models: [], quote: 5, balance: 9 }, generated), handTimers().globals);
   t.after(plain.close);
   plain.$("mainText").value = chapterOf(3);
   await plain.$("makeVideo").fire("click");
@@ -5859,7 +5994,7 @@ test("brief 025, popup: a plan generates without any image — by login or by cr
   const keyedAccount = { authenticated: false };
   const keyedState = { plan: CAST_STORY, images: new Map(), fail: {} };
   const keyedGenerated = [];
-  const keyed = await openPopup("cast-keyed", { higgsfieldKey: HF_CREDENTIAL }, castServer(keyedAccount, keyedState, keyedGenerated), handTimers().globals);
+  const keyed = await openLocalPopup("cast-keyed", { higgsfieldKey: HF_CREDENTIAL }, castServer(keyedAccount, keyedState, keyedGenerated), handTimers().globals);
   t.after(keyed.close);
   keyed.$("mainText").value = chapterOf(3);
   await keyed.$("makeVideo").fire("click");
@@ -5889,7 +6024,7 @@ test("brief 025, popup: reopened, the thumbnails come back from the server — a
   const account = { authenticated: true };
   const state = { plan: CAST_STORY, images: new Map(), fail: {} };
   const generated = [];
-  const first = await openPopup("cast-first", {}, castServer(account, state, generated), handTimers().globals);
+  const first = await openLocalPopup("cast-first", {}, castServer(account, state, generated), handTimers().globals);
   t.after(first.close);
   first.$("mainText").value = chapterOf(3);
   await first.$("makeVideo").fire("click");
@@ -5900,7 +6035,7 @@ test("brief 025, popup: reopened, the thumbnails come back from the server — a
   first.close();
 
   // The next open: the plan is back, the server is asked which images it holds, and the thumbnails are there — then the quote counts them.
-  const again = await openPopup("cast-again", first.storage, castServer(account, state, generated), handTimers().globals);
+  const again = await openLocalPopup("cast-again", first.storage, castServer(account, state, generated), handTimers().globals);
   t.after(again.close);
   assert.deepEqual(again.requests.filter((request) => request.path === "/characters/images"), [{ method: "GET", path: "/characters/images", body: undefined }]);
   assert.deepEqual(castRows(again).map((row) => row.image), ["https://images.test/LIN-1.png", "https://images.test/MEI-2.png", ""]);
@@ -5917,7 +6052,7 @@ test("brief 025, popup: reopened, the thumbnails come back from the server — a
 
   // The server lost one (it was restarted, and only MEI was made again by another panel): the panel follows the server.
   state.images.delete("LIN");
-  const partly = await openPopup("cast-partly", again.storage, castServer(account, state, generated), handTimers().globals);
+  const partly = await openLocalPopup("cast-partly", again.storage, castServer(account, state, generated), handTimers().globals);
   t.after(partly.close);
   assert.deepEqual(castRows(partly).map((row) => row.image), ["", "https://images.test/MEI-2.png", ""]);
   assert.equal(partly.$("castStatus").textContent, CAST_GONE);
@@ -5931,7 +6066,7 @@ test("brief 025, popup: reopened, the thumbnails come back from the server — a
 
   // Logged out and in again while the panel was closed: the server holds nothing. Said, nothing named, and the plan still generates.
   state.images.clear();
-  const gone = await openPopup("cast-gone", again.storage, castServer(account, state, generated), handTimers().globals);
+  const gone = await openLocalPopup("cast-gone", again.storage, castServer(account, state, generated), handTimers().globals);
   t.after(gone.close);
   assert.deepEqual(castRows(gone).map((row) => row.image), ["", "", ""]);
   assert.equal(gone.$("castStatus").textContent, CAST_GONE);
@@ -5947,7 +6082,7 @@ test("brief 025, popup: reopened, the thumbnails come back from the server — a
 
   // The images vanish between the open and the click (a logout in another window): 開始生成 asks first, and names nobody.
   state.images = new Map([["LIN", "https://images.test/LIN-9.png"], ["MEI", "https://images.test/MEI-9.png"]]);
-  const late = await openPopup("cast-late", again.storage, castServer(account, state, generated), handTimers().globals);
+  const late = await openLocalPopup("cast-late", again.storage, castServer(account, state, generated), handTimers().globals);
   t.after(late.close);
   assert.deepEqual(castRows(late).map((row) => row.image), ["https://images.test/LIN-9.png", "https://images.test/MEI-9.png", ""]);
   state.images.clear();
@@ -5958,7 +6093,7 @@ test("brief 025, popup: reopened, the thumbnails come back from the server — a
   late.close();
 
   // A server that cannot be asked about the images (an older one: 404) shows none and names nobody — but forgets nothing: it gave no answer.
-  const old = await openPopup("cast-old-server", again.storage, toolServer(account, { models: [], quote: 5, balance: 9 }, generated), handTimers().globals);
+  const old = await openLocalPopup("cast-old-server", again.storage, toolServer(account, { models: [], quote: 5, balance: 9 }, generated), handTimers().globals);
   t.after(old.close);
   assert.deepEqual(castRows(old).map((row) => row.image), ["", "", ""]);
   assert.deepEqual(old.storage.chapterDraft.cast, ["LIN", "MEI"]);
@@ -5970,6 +6105,455 @@ test("brief 025, popup: reopened, the thumbnails come back from the server — a
     assert.deepEqual(strayRequests(opened), []);
     assert.equal(/images\.test|media-char/.test(JSON.stringify(opened.storage)), false);
   }
+});
+
+// ---- Brief 026: the storyboard is written in the browser (WebGPU) by default ---------------------------
+// The engine's own rules — the prompt, the parser, the context window, the offscreen document, the vendored
+// bundle, the manifest — are tested in webgpu.test.js. Here: the panel. These tests open the page as it
+// ships (`openPopup`), with a stand-in for WebLLM behind a real `createStoryboardHost` (`browserOf`).
+
+import { OFFSCREEN_JUSTIFICATION, SPLIT_ENGINES, WEBGPU_MODEL, WEBGPU_NOTE, WEBGPU_WAITING, webgpuSystemPrompt } from "../api.js";
+
+/** The address of the engine's document, as the panel asks Chrome about it. */
+const OFFSCREEN_URL = "chrome-extension://vivid-test-id/offscreen.html";
+/** What a model would send for `CAST_STORY`: prose, a code fence, and a last scene without a title or a list of characters. */
+const MODEL_STORY = { ...CAST_STORY, scenes: [CAST_STORY.scenes[0], CAST_STORY.scenes[1], { prompt: CAST_STORY.scenes[2].prompt }] };
+const modelReply = () => "Here is the scene plan:\n```json\n" + JSON.stringify(MODEL_STORY, null, 1) + "\n```\nEvery prompt repeats the descriptors of the cast.";
+/** Where a failed storyboard of the browser engine points, whatever went wrong. */
+const TO_THE_OTHER_ENGINE = "到「設定」裡的「分鏡引擎」改選「本機 LLM（進階）」";
+/** Every text `element.textContent` is given from here on, in order. */
+function textsOf(element) {
+  const said = [];
+  let now = element.textContent;
+  Object.defineProperty(element, "textContent", {
+    get: () => now,
+    set: (value) => {
+      now = value;
+      said.push(value);
+    },
+  });
+  return said;
+}
+
+test("brief 026, the markup and the wiring: 分鏡引擎 is one select in the settings — 瀏覽器 WebGPU（推薦、免安裝） first and selected, 本機 LLM（進階） second — with a note that does not oversell; makePlan goes by it, and neither engine stands in for the other", () => {
+  // The block: a label, one select with exactly the two options, one note. In the settings, right above the LLM's own block.
+  assert.deepEqual([...ENGINE_BLOCK.matchAll(/ id="([^"]+)"/g)].map(([, id]) => id), ["engineBlock", "splitEngine", "engineNote"]);
+  assert.match(ENGINE_BLOCK, /<label for="splitEngine">分鏡引擎<\/label>\s*<select id="splitEngine">\s*<option value="webgpu" selected>瀏覽器 WebGPU（推薦、免安裝）<\/option>\s*<option value="local">本機 LLM（進階）<\/option>\s*<\/select>\s*<div id="engineNote" class="note">/);
+  assert.deepEqual([...ENGINE_BLOCK.matchAll(/<option value="([^"]*)"/g)].map(([, value]) => value), SPLIT_ENGINES);
+  assert.equal(ENGINE_BLOCK.split(" selected").length - 1, 1);
+  assert.equal(/<input|<textarea|<button|type="password"|type="checkbox"/.test(ENGINE_BLOCK), false, "one choice, nothing to type, no key");
+  const order = ['<div id="settingsView" hidden>', '<div id="higgsfieldKeyField">', '<div id="engineBlock">', '<div id="llmBlock">', '<details id="settingsAdvanced">'].map((mark) => APP_HTML.indexOf(mark));
+  assert.ok(order.every((at) => at !== -1), order.join(","));
+  assert.deepEqual(order, [...order].sort((a, b) => a - b));
+  assert.equal(/<div id="engineBlock"[^>]*hidden/.test(APP_HTML), false);
+  // The note: what it is, what the first use costs in time and disk, that the model is not ready until it is loaded,
+  // that it is weaker than a 7B local model, and what happens when it fails — an error and a pointer, never another way of cutting.
+  const note = ENGINE_BLOCK.match(/<div id="engineNote" class="note">([^<]*)<\/div>/)?.[1] ?? "";
+  for (const part of ["不用安裝任何東西", "不需要 key", "Qwen2.5 1.5B", "約 1 GB", "瀏覽器的快取", "之後不用再下載", "進度會顯示在「製作影片」下面", "載入完成之前模型還不能用", "需要支援 WebGPU 的瀏覽器和顯示卡", "太長的文字這個模型讀不完", "品質比不上 7B 的本機模型", "生成前請看過角色設定和各段的 prompt", "直接顯示錯誤", "不會改用別的方式切段", "改選「本機 LLM（進階）」"]) {
+    assert.ok(note.includes(part), part);
+  }
+  assert.equal(/最好|最佳|媲美|一樣好|不輸|保證|完美/.test(note), false, "nothing is promised of the small model");
+  assert.equal(/\$0|估計|預估|USD/.test(note), false);
+  // The LLM's own block says when it is used.
+  assert.match(LLM_BLOCK, /<div id="llmNote" class="note">上面的分鏡引擎選「本機 LLM（進階）」時，整章的分鏡由這個 LLM 來寫：/);
+  // Nothing in the page loads a script from anywhere but the extension — the engine's bundle is not loaded by the panel at all.
+  assert.deepEqual([...APP_HTML.matchAll(/<script([^>]*)>/g)].map(([, attributes]) => attributes.trim()), ['type="module" src="popup.js"']);
+  assert.equal(/web-llm|vendor\//.test(APP_HTML + POPUP_JS), false, "the bundle is the offscreen document's to read");
+
+  // The wiring: the engine is read where the plan is made, and decides between the two — the browser unless "local" is chosen.
+  assert.match(POPUP_JS, /const engine = splitEngineFor\(\$\("splitEngine"\)\.value\);\n  show\(\$\("chapterStatus"\), storyboardWaiting\(engine\)\);\n  const plan = engine === SPLIT_ENGINE_WEBGPU \? await browserPlan\(text\) : await serverPlan\(text\);/);
+  assert.equal(POPUP_JS.split("browserPlan(").length - 1, 2, "defined, and called from that one place");
+  assert.equal(POPUP_JS.split("serverPlan(").length - 1, 2);
+  assert.equal(POPUP_JS.split("webgpuStoryboard(").length - 1, 1);
+  // A failure of the browser engine is thrown on as what it is: never caught into the other engine, or into a cut of another kind.
+  const browserPlan = POPUP_JS.slice(POPUP_JS.indexOf("async function browserPlan(text) {")).split("\n}\n")[0];
+  assert.match(browserPlan, /\} catch \(err\) \{\n    throw new Error\(webgpuProblem\(err\)\);\n  \} finally \{\n    storyboardId = "";\n  \}/);
+  assert.equal(/splitText|serverPlan|storyboardLlm|serverUrl/.test(browserPlan), false, "it never turns to the server");
+  const serverPlan = POPUP_JS.slice(POPUP_JS.indexOf("async function serverPlan(text) {")).split("\n}\n")[0];
+  assert.equal(/webgpu|browserPlan|chrome\./i.test(serverPlan), false, "nor the server's to the browser");
+  assert.equal(/isLazy|splitLazy|split-lazy|LAZY_/.test(POPUP_JS), false);
+  // The engine's document: opened through chrome.offscreen with the reason and the page api.js names; talked to over chrome.runtime.
+  assert.match(POPUP_JS, /chrome\.offscreen\.createDocument\(\{ url: OFFSCREEN_PAGE, reasons: \[OFFSCREEN_REASON\], justification: OFFSCREEN_JUSTIFICATION \}\)/);
+  assert.match(POPUP_JS, /chrome\.runtime\.getContexts\(\{ contextTypes: \["OFFSCREEN_DOCUMENT"\], documentUrls: \[chrome\.runtime\.getURL\(OFFSCREEN_PAGE\)\] \}\)/);
+  assert.equal(POPUP_JS.split("chrome.runtime.sendMessage(").length - 1, 1);
+  assert.match(POPUP_JS, /chrome\.runtime\.onMessage\.addListener\(showStoryboardProgress\);/);
+  // The note under 製作影片 follows the choice.
+  assert.match(POPUP_JS, /\$\("estimate"\)\.textContent = chapter\.planned \? "" : storyboardNote\(\$\("splitEngine"\)\.value\);/);
+  assert.match(POPUP_JS, /\$\("splitEngine"\)\.addEventListener\("change", updateMode\);/);
+  // The service worker has no part in it: it is as it was (its own test holds it to one job).
+  assert.equal(/offscreen|onMessage|sendMessage/.test(BACKGROUND_JS), false);
+});
+
+test("brief 026, popup, fresh install: 製作影片 needs no setup — the storyboard is written by the model in the browser, no /split is asked, the character bible and the characters are shown, and 角色圖 and 開始生成 work as before", async (t) => {
+  const kept = keptConsole();
+  const account = { authenticated: true };
+  // What `/split` would answer, if it were asked: a plan nobody must see.
+  const state = { plan: { style: "FROM THE SERVER", scenes: [{ title: "Wrong", prompt: "This plan came from /split." }] }, images: new Map(), fail: {} };
+  const generated = [];
+  const engine = fakeWebLlm({ reply: modelReply });
+  const browser = browserOf({ gpu: GPU, create: engine.create });
+  const popup = await openPopup("webgpu-fresh", {}, castServer(account, state, generated), { ...handTimers().globals, ...kept.globals }, { browser });
+  t.after(popup.close);
+  const { $ } = popup;
+
+  // Opening: the engine is the browser's, and nothing of it has started — no document, no model, nothing stored, one request.
+  assert.equal($("splitEngine").value, "webgpu");
+  assert.deepEqual($("splitEngine").options, [{ value: "webgpu", selected: true }, { value: "local", selected: false }]);
+  assert.deepEqual(popup.requests.map(line), ["GET /health"]);
+  assert.deepEqual(popup.storage, {});
+  assert.deepEqual(browser.documents, []);
+  assert.deepEqual(browser.asked, []);
+  assert.deepEqual(engine.calls.created, []);
+  assert.equal($("estimate").textContent, WEBGPU_NOTE);
+  assert.equal($("makeVideo").textContent, "製作影片");
+
+  const text = chapterOf(3);
+  $("mainText").value = text;
+  await $("makeVideo").fire("click");
+  await popup.settle();
+
+  // The settings did not open, and the server was asked nothing about a plan: no /split, of either kind.
+  assert.equal($("settingsView").hidden, true);
+  assert.equal($("settingsNotice").textContent, "");
+  assert.deepEqual(popup.requests.slice(1).map(line), ["GET /auth/status", "POST /quote", "GET /credits"]);
+  assert.deepEqual(popup.requests.filter((request) => request.path.startsWith("/split")), []);
+  // The engine's document: looked for, opened once — offscreen.html, by the reason and the words api.js gives — and asked once.
+  assert.deepEqual(browser.contexts, [{ contextTypes: ["OFFSCREEN_DOCUMENT"], documentUrls: [OFFSCREEN_URL] }]);
+  assert.deepEqual(browser.documents, [{ url: "offscreen.html", reasons: ["WORKERS"], justification: OFFSCREEN_JUSTIFICATION }]);
+  assert.equal(browser.asked.length, 1);
+  const [{ id, ...asked }] = browser.asked;
+  assert.deepEqual(asked, { target: "vivid-storyboard-host", type: "storyboard", text });
+  assert.match(id, /^\d+-1$/);
+  // The model: the one of the brief, loaded once; asked with the ported rules and the text.
+  assert.deepEqual(engine.calls.created, [{ modelId: WEBGPU_MODEL, chatOpts: { context_window_size: 4096 } }]);
+  assert.equal(engine.calls.requests.length, 1);
+  assert.deepEqual(engine.calls.requests[0].messages, [
+    { role: "system", content: webgpuSystemPrompt() },
+    { role: "user", content: `${text}\n\nProduce about 3 scenes.` },
+  ]);
+  assert.match(engine.calls.requests[0].messages[0].content, /describe each one's key look once in "style", and\n  repeat those key descriptors in every scene prompt where they appear/);
+
+  // The plan on screen is the model's — out of its fence and its prose, the untitled scene numbered — in the shape of briefs 024 and 025.
+  assert.equal($("planHeader").textContent, "3 段・費用以 Higgsfield 帳單為準");
+  assert.equal($("chapterStatus").textContent, PLAN_READY);
+  assert.equal($("styleBlock").hidden, false);
+  assert.equal($("planStyle").textContent, BIBLE);
+  assert.equal($("confirm").hidden, false);
+  assert.deepEqual($("plan").children.map((row) => row.children[0].children[0].textContent), ["1. At the gate", "2. Alone", "3. Scene 3"]);
+  assert.deepEqual([1, 2, 3].map((n) => sceneRow(popup, n).prompt.value), CAST_STORY.scenes.map((scene) => scene.prompt), "each prompt as the model wrote it: nothing appended");
+  assert.equal(pageText(popup).includes("FROM THE SERVER") || pageText(popup).includes("This plan came from /split."), false);
+  assert.deepEqual(castRows(popup), [
+    { ...LIN, where: "出現在第 1、2 段", image: "" },
+    { ...MEI, where: "出現在第 1 段", image: "" },
+    { ...FERRYMAN, where: "沒有出現在任何一段：不會產生角色圖", image: "" },
+  ]);
+  assert.equal($("makeCast").textContent, "產生角色圖（2）");
+  assert.equal($("estimate").textContent, "", "with a plan on screen the note steps aside, as before");
+  assert.equal($("makeVideo").textContent, "重新產生分鏡");
+  // Kept as any plan is. The engine was not written down: nothing was chosen.
+  assert.deepEqual(popup.storage, {
+    chapterDraft: {
+      scenes: [
+        { title: "At the gate", prompt: CAST_STORY.scenes[0].prompt, id: "", characters: ["LIN", "MEI"] },
+        { title: "Alone", prompt: CAST_STORY.scenes[1].prompt, id: "", characters: ["LIN"] },
+        { title: "Scene 3", prompt: CAST_STORY.scenes[2].prompt, id: "" },
+      ],
+      style: BIBLE,
+      characters: [LIN, MEI, FERRYMAN],
+      batchId: "",
+      base: "",
+    },
+  });
+  assert.deepEqual(popup.requests.find((request) => request.path === "/quote").body, { scenes: [castScene(1), castScene(2), castScene(3)] });
+
+  // 角色圖 and 開始生成, unchanged: one image per character seen, then one batch that names each scene's characters.
+  await $("makeCast").fire("click");
+  await popup.settle();
+  assert.deepEqual(popup.requests.filter((request) => request.path === "/characters/images" && request.method === "POST").map((request) => request.body), [{ characters: [LIN] }, { characters: [MEI] }]);
+  assert.deepEqual(castRows(popup).map((row) => row.image), ["https://images.test/LIN-1.png", "https://images.test/MEI-2.png", ""]);
+  assert.equal($("makeCast").textContent, "重新產生角色圖（2）");
+  await $("startBatch").fire("click");
+  await popup.settle();
+  assert.deepEqual(generated, [{ provider: "higgsfield", model: WAN, scenes: [castScene(1, ["LIN", "MEI"], { resolution: "480p" }), castScene(2, ["LIN"], { resolution: "480p" }), castScene(3, undefined, { resolution: "480p" })] }]);
+  // Per-scene durations are still measured from each prompt.
+  assert.deepEqual(generated[0].scenes.map((scene) => scene.durationSec), CAST_STORY.scenes.map((scene) => secondsOf(scene.prompt)));
+
+  // The whole run: one document, one model load, nothing asked of an LLM through the server, no key, nothing logged.
+  assert.equal(browser.documents.length, 1);
+  assert.equal(engine.calls.created.length, 1);
+  assert.deepEqual(strayRequests(popup), []);
+  assert.equal(popup.requests.some((request) => /"llm"|"mature"|11434/.test(JSON.stringify(request.body ?? {}))), false);
+  assert.equal(Object.keys(popup.storage).some((key) => /key|engine/i.test(key)), false, Object.keys(popup.storage).join(","));
+  assert.deepEqual(kept.logged, []);
+});
+
+test("brief 026, popup: the engine's progress reaches #chapterStatus — the download and load in percent, never \"ready\" before the engine exists, then reading and writing — and 製作影片 waits meanwhile", async (t) => {
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const engine = fakeWebLlm({ reply: modelReply, gate });
+  const browser = browserOf({ gpu: GPU, create: engine.create });
+  const popup = await openPopup("webgpu-progress", {}, failingServer(), {}, { browser });
+  t.after(popup.close);
+  const { $ } = popup;
+  const said = textsOf($("chapterStatus"));
+
+  $("mainText").value = chapterOf(3);
+  const clicked = $("makeVideo").fire("click");
+  await popup.settle();
+  // WebLLM has reported 100% and has not handed over the engine: the status is still about loading.
+  assert.deepEqual(said, [
+    WEBGPU_WAITING,
+    "載入瀏覽器裡的模型中… 0%（第一次使用要下載約 1 GB；模型還沒準備好）",
+    "載入瀏覽器裡的模型中… 25%（第一次使用要下載約 1 GB；模型還沒準備好）\nFetching param cache[10/40]: 250MB fetched.",
+    "載入瀏覽器裡的模型中… 100%（第一次使用要下載約 1 GB；模型還沒準備好）\nFinish loading on WebGPU",
+  ]);
+  assert.equal(said.some((line) => /已載入|分鏡好了/.test(line)), false, "nothing says the model is ready");
+  assert.equal($("makeVideo").disabled, true, "one storyboard at a time");
+  assert.equal($("confirm").hidden, true);
+  assert.equal(engine.calls.requests.length, 0);
+  // A click meanwhile is ignored: nothing more is asked of the engine.
+  await $("makeVideo").fire("click");
+  assert.equal(browser.asked.length, 1);
+
+  release();
+  await clicked;
+  await popup.settle();
+  const after = said.slice(4);
+  assert.deepEqual(after.slice(0, 2), ["模型已載入，正在讀全文、整理角色設定…", "模型正在讀全文、整理角色設定…（文字越長越久）"]);
+  const writing = after.slice(2, -1);
+  assert.ok(writing.length >= 2, "the panel hears that the plan is being written");
+  for (const [index, line] of writing.entries()) {
+    assert.equal(line, `模型正在寫分鏡…（已寫出 ${(index + 1) * 120} 個字元）`);
+  }
+  assert.equal(after.at(-1), PLAN_READY);
+  assert.equal($("makeVideo").disabled, false);
+  assert.equal($("planHeader").textContent, "3 段・費用以 Higgsfield 帳單為準");
+  // Every note was about this request, and the panel answered none of them (the stand-in would have failed the test).
+  assert.ok(browser.notes.length >= 7);
+  assert.ok(browser.notes.every((note) => note.target === "vivid-storyboard-panel" && note.type === "storyboard-progress" && note.id === browser.asked[0].id));
+
+  // A note that arrives when nothing is being waited for — a late one, another panel's — changes nothing on screen.
+  const before = said.length;
+  for (const listener of browser.panels) {
+    listener({ ...browser.notes.at(-1) }, {}, () => assert.fail("answered"));
+    listener({ target: "vivid-storyboard-panel", type: "storyboard-progress", id: "", phase: "read" }, {}, () => assert.fail("answered"));
+  }
+  assert.equal(said.length, before);
+  assert.equal($("chapterStatus").textContent, PLAN_READY);
+  assert.deepEqual(strayRequests(popup), []);
+});
+
+test("brief 026, popup: when the browser engine gives no storyboard the panel says why and points at 本機 LLM（進階） — it does not switch engines, asks no /split and no /split-lazy, and the plan on screen stays", async (t) => {
+  const text = chapterOf(3);
+  /** Open the page as it ships on `browser`, press 製作影片, and hand back what came of it. */
+  const press = async (name, browser, stored = {}) => {
+    const popup = await openPopup(name, stored, failingServer(), {}, { browser });
+    t.after(popup.close);
+    popup.$("mainText").value = text;
+    await popup.$("makeVideo").fire("click");
+    await popup.settle();
+    return popup;
+  };
+  const noFallback = (popup, label) => {
+    assert.deepEqual(popup.requests.filter((request) => /^\/split/.test(request.path)), [], `${label}: neither /split nor /split-lazy`);
+    assert.deepEqual(strayRequests(popup), [], label);
+    assert.equal(popup.$("splitEngine").value, "webgpu", `${label}: the choice is the owner's — it is not changed for them`);
+    assert.equal(Object.hasOwn(popup.storage, "splitEngine"), false, label);
+    assert.equal(popup.$("settingsView").hidden, true, label);
+    assert.equal(popup.$("makeVideo").disabled, false, `${label}: it can be pressed again`);
+    assert.ok(popup.$("chapterStatus").textContent.endsWith("ViVid 不會改用機械切段。"), label);
+    assert.ok(popup.$("chapterStatus").textContent.includes(TO_THE_OTHER_ENGINE), label);
+  };
+
+  // A browser without WebGPU (what a test that brings no engine gets): said at once, and nothing is downloaded.
+  const bare = browserOf();
+  const unsupported = await press("webgpu-none", bare);
+  assert.equal(
+    unsupported.$("chapterStatus").textContent,
+    `錯誤：沒有產生分鏡：這個瀏覽器沒有 WebGPU（navigator.gpu 不存在）\n這台電腦的瀏覽器不能用 WebGPU 產生分鏡：請${TO_THE_OTHER_ENGINE}。ViVid 不會改用機械切段。`,
+  );
+  assert.deepEqual(bare.notes, [], "no loading was shown: there was none");
+  assert.equal(unsupported.$("confirm").hidden, true);
+  assert.equal(unsupported.$("planDetails").hidden, true);
+  assert.equal(Object.hasOwn(unsupported.storage, "chapterDraft"), false);
+  assert.equal(unsupported.$("estimate").textContent, WEBGPU_NOTE);
+  noFallback(unsupported, "no WebGPU");
+
+  // A GPU without shader-f16.
+  const weak = await press("webgpu-f16", browserOf({ gpu: { requestAdapter: async () => ({ features: new Set() }) } }));
+  assert.equal(weak.$("chapterStatus").textContent, `錯誤：沒有產生分鏡：這台電腦的 WebGPU 不支援 shader-f16，這個模型需要它\n這台電腦的瀏覽器不能用 WebGPU 產生分鏡：請${TO_THE_OTHER_ENGINE}。ViVid 不會改用機械切段。`);
+  noFallback(weak, "no shader-f16");
+
+  // The model does not load (the download fails): WebLLM's own words, and what to check.
+  const offline = fakeWebLlm({ reply: modelReply, loadError: new TypeError("Failed to fetch") });
+  const down = await press("webgpu-offline", browserOf({ gpu: GPU, create: offline.create }));
+  assert.equal(
+    down.$("chapterStatus").textContent,
+    `錯誤：沒有產生分鏡：Failed to fetch\n瀏覽器裡的模型沒有載入成功：第一次使用要下載約 1 GB，請確認網路和磁碟空間後再按一次「製作影片」；也可以${TO_THE_OTHER_ENGINE}。ViVid 不會改用機械切段。`,
+  );
+  noFallback(down, "load failed");
+
+  // A Chrome without the offscreen API: the engine's document cannot be opened at all.
+  const old = browserOf({ gpu: GPU, create: offline.create, offscreenApi: false });
+  const ancient = await press("webgpu-no-offscreen", old);
+  assert.equal(
+    ancient.$("chapterStatus").textContent,
+    `錯誤：沒有產生分鏡：這個 Chrome 沒有分鏡引擎需要的 offscreen API（需要 Chrome 116 以上）\n瀏覽器裡的模型沒有載入成功：第一次使用要下載約 1 GB，請確認網路和磁碟空間後再按一次「製作影片」；也可以${TO_THE_OTHER_ENGINE}。ViVid 不會改用機械切段。`,
+  );
+  assert.deepEqual(old.asked, [], "nothing was sent to a document that is not there");
+  noFallback(ancient, "no offscreen API");
+
+  // The model answers, and what it wrote is no plan.
+  const rambling = fakeWebLlm({ reply: () => "I am sorry, I cannot write a storyboard for this text." });
+  const useless = await press("webgpu-no-plan", browserOf({ gpu: GPU, create: rambling.create }));
+  assert.equal(useless.$("chapterStatus").textContent, `錯誤：沒有產生分鏡：模型的回覆裡沒有可用的分鏡\n可以再按一次「製作影片」重試；也可以${TO_THE_OTHER_ENGINE}。ViVid 不會改用機械切段。`);
+  noFallback(useless, "no plan");
+
+  // A text too long for the model's largest window: said before anything is loaded.
+  const never = fakeWebLlm({ reply: modelReply });
+  const longBrowser = browserOf({ gpu: GPU, create: never.create });
+  const long = await openPopup("webgpu-too-long", {}, failingServer(), {}, { browser: longBrowser });
+  t.after(long.close);
+  long.$("mainText").value = "字".repeat(40000);
+  await long.$("makeVideo").fire("click");
+  await long.settle();
+  assert.match(long.$("chapterStatus").textContent, /^錯誤：沒有產生分鏡：文字太長：這段文字大約要 \d+ tokens，瀏覽器裡的模型一次最多讀 32768 tokens\n請縮短文字後再按一次「製作影片」；較長的文字可以到「設定」裡的「分鏡引擎」改選「本機 LLM（進階）」。ViVid 不會改用機械切段。$/);
+  assert.deepEqual(never.calls.created, []);
+  noFallback(long, "too long");
+
+  // With a plan on screen, a failed 重新產生分鏡 leaves it exactly as it was.
+  let fail = false;
+  const moody = fakeWebLlm({ reply: () => (fail ? "no." : modelReply()) });
+  const kept = await press("webgpu-keeps-plan", browserOf({ gpu: GPU, create: moody.create }));
+  assert.equal(kept.$("chapterStatus").textContent, PLAN_READY);
+  const draft = structuredClone(kept.storage.chapterDraft);
+  fail = true;
+  await kept.$("makeVideo").fire("click");
+  await kept.settle();
+  assert.match(kept.$("chapterStatus").textContent, /^錯誤：沒有產生分鏡：模型的回覆裡沒有可用的分鏡\n/);
+  assert.deepEqual(kept.storage.chapterDraft, draft);
+  assert.equal(kept.$("planHeader").textContent, "3 段・費用以 Higgsfield 帳單為準");
+  assert.equal(kept.$("planStyle").textContent, BIBLE);
+  assert.equal(kept.$("confirm").hidden, false);
+  noFallback(kept, "a plan was on screen");
+});
+
+test("brief 026, popup: 本機 LLM（進階） still writes the storyboard through /split with the settings of brief 024 — chosen in the settings, stored under splitEngine, back on the next open; the browser engine is not touched", async (t) => {
+  const engine = fakeWebLlm({ reply: modelReply });
+  const browser = browserOf({ gpu: GPU, create: engine.create });
+  const popup = await openPopup("engine-local", {}, failingServer(), {}, { browser });
+  t.after(popup.close);
+  const { $ } = popup;
+  assert.equal($("splitEngine").value, "webgpu");
+  assert.equal($("estimate").textContent, WEBGPU_NOTE);
+
+  // Chosen: written down under the element's id, and the note under 製作影片 is the local LLM's again.
+  await $("openSettings").fire("click");
+  $("splitEngine").value = "local";
+  await $("splitEngine").fire("change");
+  assert.deepEqual(popup.storage, { splitEngine: "local" });
+  await $("closeSettings").fire("click");
+  assert.equal($("estimate").textContent, PLAN_NOTE);
+
+  const text = chapterOf(3);
+  $("mainText").value = text;
+  const said = textsOf($("chapterStatus"));
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  // One /split, exactly brief 024's: this machine, the default model, an empty key, 18+ adapted.
+  assert.deepEqual(popup.requests.filter((request) => request.path.startsWith("/split")), [{ method: "POST", path: "/split", body: splitBodyOf(text) }]);
+  assert.equal(said[0], "產生分鏡中…（LLM 正在讀全文、整理角色設定；第一次載入模型可能要幾分鐘）");
+  assert.equal($("chapterStatus").textContent, PLAN_READY);
+  assert.equal($("planStyle").textContent, BIBLE);
+  assert.equal($("planHeader").textContent, "3 段・費用以 Higgsfield 帳單為準");
+  // The browser engine had no part in it: no document, no message, no model.
+  assert.deepEqual(browser.documents, []);
+  assert.deepEqual(browser.contexts, []);
+  assert.deepEqual(browser.asked, []);
+  assert.deepEqual(engine.calls.created, []);
+  popup.close();
+
+  // The next open: the choice is back in the select, and a plan is asked of /split again — with the LLM fields as typed.
+  const reopened = await openPopup("engine-local-reopened", { ...popup.storage, llmModel: "llama3.2:3b" }, failingServer(), {}, { browser });
+  t.after(reopened.close);
+  assert.equal(reopened.$("splitEngine").value, "local");
+  assert.equal(reopened.storage.splitEngine, "local");
+  reopened.$("mainText").value = text;
+  await reopened.$("makeVideo").fire("click");
+  await reopened.settle();
+  assert.deepEqual(reopened.requests.filter((request) => request.path.startsWith("/split")), [{ method: "POST", path: "/split", body: splitBodyOf(text, { ...DEFAULT_LLM, model: "llama3.2:3b" }) }]);
+  assert.deepEqual(browser.asked, []);
+  // When that LLM is down the error is brief 024's — its own pointer, and no turn to the browser engine either.
+  reopened.close();
+  const down = await openPopup("engine-local-down", { splitEngine: "local" }, splitAnswering(() => [502, { error: "LLM request failed: connect ECONNREFUSED 127.0.0.1:11434" }]), {}, { browser });
+  t.after(down.close);
+  down.$("mainText").value = text;
+  await down.$("makeVideo").fire("click");
+  await down.settle();
+  assert.equal(down.$("chapterStatus").textContent, `錯誤：沒有產生分鏡：LLM request failed: connect ECONNREFUSED 127.0.0.1:11434\n${TO_THE_LLM_FIELDS}`);
+  assert.deepEqual(browser.asked, []);
+  assert.deepEqual(engine.calls.created, []);
+
+  // Switched back: stored as chosen, and the next plan is the browser's — no /split.
+  await down.$("openSettings").fire("click");
+  down.$("splitEngine").value = "webgpu";
+  await down.$("splitEngine").fire("change");
+  assert.equal(down.storage.splitEngine, "webgpu");
+  await down.$("closeSettings").fire("click");
+  const before = down.requests.filter((request) => request.path.startsWith("/split")).length;
+  await down.$("makeVideo").fire("click");
+  await down.settle();
+  assert.equal(down.requests.filter((request) => request.path.startsWith("/split")).length, before);
+  assert.equal(browser.asked.length, 1);
+  assert.equal(down.$("chapterStatus").textContent, PLAN_READY);
+  down.close();
+
+  // Something else under that key (an older build's, a typo): not an engine — the page's default stands.
+  for (const value of ["lazy", "llm", "LOCAL", ""]) {
+    const odd = await openPopup(`engine-odd-${value}`, { splitEngine: value }, failingServer(), {}, { browser: browserOf() });
+    assert.equal(odd.$("splitEngine").value, "webgpu", value);
+    assert.equal(odd.$("estimate").textContent, WEBGPU_NOTE, value);
+    odd.close();
+  }
+  for (const opened of [popup, reopened, down]) {
+    assert.deepEqual(strayRequests(opened), []);
+  }
+});
+
+test("brief 026, popup: the engine's document outlives the panel — reopened, the panel finds it, opens no second one, and the model is not loaded again", async (t) => {
+  const engine = fakeWebLlm({ reply: modelReply });
+  const browser = browserOf({ gpu: GPU, create: engine.create });
+  const text = chapterOf(3);
+  const first = await openPopup("webgpu-first", {}, failingServer(), {}, { browser });
+  t.after(first.close);
+  first.$("mainText").value = text;
+  await first.$("makeVideo").fire("click");
+  await first.settle();
+  assert.equal(first.$("chapterStatus").textContent, PLAN_READY);
+  first.close();
+
+  const again = await openPopup("webgpu-again", first.storage, failingServer(), {}, { browser });
+  t.after(again.close);
+  // Opening asked nothing of the engine: the plan of before is back from storage.
+  assert.equal(browser.asked.length, 1);
+  assert.equal(again.$("planHeader").textContent, "3 段・費用以 Higgsfield 帳單為準");
+  const said = textsOf(again.$("chapterStatus"));
+  again.$("mainText").value = text;
+  await again.$("makeVideo").fire("click");
+  await again.settle();
+  assert.equal(again.$("chapterStatus").textContent, PLAN_READY);
+  // Looked for and found: one document in all, one model load in all, two storyboards.
+  assert.equal(browser.contexts.length, 2);
+  assert.equal(browser.documents.length, 1);
+  assert.equal(engine.calls.created.length, 1);
+  assert.equal(engine.calls.requests.length, 2);
+  // No loading was shown the second time: the model was already there.
+  assert.equal(said.some((line) => line.startsWith("載入瀏覽器裡的模型中")), false);
+  assert.equal(said[0], WEBGPU_WAITING);
+  assert.equal(said[1], "模型正在讀全文、整理角色設定…（文字越長越久）");
+  assert.notEqual(browser.asked[0].id, browser.asked[1].id);
 });
 
 test("these tests never used the real fetch", () => {

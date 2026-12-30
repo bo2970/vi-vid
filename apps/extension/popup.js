@@ -2,9 +2,12 @@
 //
 // app.html — the side panel (brief 022): the toolbar icon opens it beside the page being read,
 // and it stays there while that page is scrolled, changed or switched away from. One flow, two
-// cards sharing one text: ① 抓出文本 → ② 製作影片. A chapter's scene plan is a storyboard written
-// by a text LLM on this machine (brief 024: no key, and a character bible shown for review before
-// anything is generated). One provider of video, Higgsfield. The account, its model and
+// cards sharing one text: ① 抓出文本 → ② 製作影片. A chapter's scene plan is a storyboard with a
+// character bible, shown for review before anything is generated (brief 024). By default it is
+// written by a small model the extension runs in the browser itself (brief 026: WebGPU — nothing
+// to install, no key; the model lives in offscreen.html and is talked to over chrome.runtime
+// messages); a text LLM the owner runs is the advanced choice of the settings, through the
+// server. One provider of video, Higgsfield. The account, its model and
 // character reference image, the API credential, the address and model of that LLM and the
 // resolution of a clip live in the settings view (a clip's length is not set there: it is
 // measured from the text of each scene — brief 023), which is this same document with the main
@@ -26,11 +29,13 @@ import {
   HIGGSFIELD_COST_NOTE,
   MAX_COST_POLLS,
   MAX_POLL_ERRORS,
+  OFFSCREEN_JUSTIFICATION,
+  OFFSCREEN_PAGE,
+  OFFSCREEN_REASON,
   PERSISTED,
   RETIRED_KEYS,
+  SPLIT_ENGINE_WEBGPU,
   STORYBOARD_MATURE,
-  STORYBOARD_NOTE,
-  STORYBOARD_WAITING,
   accountModels,
   authStatus,
   batchVideoUrl,
@@ -51,6 +56,7 @@ import {
   describeCharacter,
   describeCredits,
   describeDurations,
+  describeStoryboardProgress,
   durationForChars,
   generate,
   generationAuth,
@@ -74,15 +80,21 @@ import {
   removeCharacter,
   sceneCast,
   sceneCharacters,
+  splitEngineFor,
   splitText,
   startLogin,
   stitchBatch,
   storyboardLlm,
+  storyboardNote,
   storyboardProblem,
   storyboardReview,
+  storyboardWaiting,
   uploadCharacter,
   usableSettings,
   videoUrl,
+  webgpuHostProblem,
+  webgpuProblem,
+  webgpuStoryboard,
 } from "./api.js";
 import { grabPageText } from "./grab.js";
 
@@ -728,7 +740,7 @@ function updateMode() {
   if (single) {
     $("estimate").textContent = HIGGSFIELD_COST_NOTE;
   } else {
-    $("estimate").textContent = chapter.planned ? "" : STORYBOARD_NOTE;
+    $("estimate").textContent = chapter.planned ? "" : storyboardNote($("splitEngine").value);
   }
   updateMakeButton();
 }
@@ -1343,12 +1355,81 @@ async function batchOp(operation) {
 }
 
 /**
- * 製作影片 (整章): make the storyboard, then show it to confirm. The server hands the text to the
- * text LLM of the settings — on this machine, with no key (`storyboardLlm`, `splitText`) — which
- * writes the character bible once and one prompt per scene that repeats it. The scene count is
- * the LLM's. When no plan comes of it — the LLM is down, is not on this machine, timed out or
- * sent nothing usable — that is an error on screen, with where to fix it: there is no other
- * way to make a plan, and whatever plan was on screen stays as it was.
+ * The storyboard of the advanced choice (brief 024): the server hands the text to the text LLM of
+ * the settings — on this machine, with no key (`storyboardLlm`, `splitText`). When no plan comes
+ * of it — the LLM is down, is not on this machine, timed out or sent nothing usable — that is an
+ * error with where to fix it.
+ */
+async function serverPlan(text) {
+  let plan;
+  try {
+    const llm = storyboardLlm($("llmBaseUrl").value, $("llmModel").value);
+    plan = await splitText(serverUrl(), { text, llm, mature: STORYBOARD_MATURE });
+  } catch (err) {
+    throw new Error(storyboardProblem(err));
+  }
+  return plan;
+}
+
+/** The request the browser engine is working on for this panel: only its progress notes are shown. `""` when there is none. */
+let storyboardId = "";
+let storyboardCount = 0;
+let hostOpening;
+
+/**
+ * Make sure the engine's document (offscreen.html) is open. Chrome keeps at most one offscreen
+ * document per extension, and it outlives this panel — with the model still in memory — so one
+ * that is already there is used as it is.
+ */
+async function ensureStoryboardHost() {
+  if (typeof chrome.offscreen?.createDocument !== "function" || typeof chrome.runtime.getContexts !== "function") {
+    throw webgpuHostProblem("這個 Chrome 沒有分鏡引擎需要的 offscreen API（需要 Chrome 116 以上）");
+  }
+  const open = await chrome.runtime.getContexts({ contextTypes: ["OFFSCREEN_DOCUMENT"], documentUrls: [chrome.runtime.getURL(OFFSCREEN_PAGE)] });
+  if (open.length > 0) {
+    return;
+  }
+  // One request to open it at a time: a second createDocument would be refused.
+  hostOpening ??= chrome.offscreen.createDocument({ url: OFFSCREEN_PAGE, reasons: [OFFSCREEN_REASON], justification: OFFSCREEN_JUSTIFICATION }).finally(() => {
+    hostOpening = undefined;
+  });
+  await hostOpening;
+}
+
+/** A progress note of the engine (`chrome.runtime.onMessage`): shown while this panel waits for that storyboard, and never answered. */
+function showStoryboardProgress(message) {
+  const line = storyboardId === "" ? "" : describeStoryboardProgress(message, storyboardId);
+  if (line !== "") {
+    show($("chapterStatus"), line);
+  }
+}
+
+/**
+ * The storyboard of the default engine (brief 026): the model the extension runs in the browser
+ * (`webgpuStoryboard`). The first one downloads the model; its progress is shown as it arrives.
+ * When no plan comes of it — no WebGPU, the model did not load, the text is too long for it, its
+ * answer is not a plan — that is an error that says so and points at the other engine.
+ */
+async function browserPlan(text) {
+  storyboardCount += 1;
+  const id = `${Date.now()}-${storyboardCount}`;
+  storyboardId = id;
+  try {
+    return await webgpuStoryboard(text, { ensureHost: ensureStoryboardHost, send: (message) => chrome.runtime.sendMessage(message), id });
+  } catch (err) {
+    throw new Error(webgpuProblem(err));
+  } finally {
+    storyboardId = "";
+  }
+}
+
+/**
+ * 製作影片 (整章): make the storyboard, then show it to confirm. Who writes it is the engine of the
+ * settings (`#splitEngine`): the browser's own model unless the LLM on this machine was chosen.
+ * Either writes the character bible once and one prompt per scene that repeats it; the scene
+ * count is the model's. When no plan comes of it, that is an error on screen with what to do
+ * about it: neither engine stands in for the other, there is no other way to make a plan, and
+ * whatever plan was on screen stays as it was.
  */
 async function makePlan() {
   const text = $("mainText").value;
@@ -1358,14 +1439,9 @@ async function makePlan() {
   if (text.length > MAX_SPLIT_CHARS) {
     throw new Error(`文字有 ${text.length} 字，超過上限 ${MAX_SPLIT_CHARS} 字`);
   }
-  show($("chapterStatus"), STORYBOARD_WAITING);
-  let plan;
-  try {
-    const llm = storyboardLlm($("llmBaseUrl").value, $("llmModel").value);
-    plan = await splitText(serverUrl(), { text, llm, mature: STORYBOARD_MATURE });
-  } catch (err) {
-    throw new Error(storyboardProblem(err));
-  }
+  const engine = splitEngineFor($("splitEngine").value);
+  show($("chapterStatus"), storyboardWaiting(engine));
+  const plan = engine === SPLIT_ENGINE_WEBGPU ? await browserPlan(text) : await serverPlan(text);
   // Brief 025: the characters the LLM listed, and for each scene the names of those seen in it.
   const characters = planCharacters(plan.characters);
   const scenes = [];
@@ -1740,6 +1816,8 @@ async function startApp() {
   $("grab").addEventListener("click", () => grab($("grab"), SINGLE_CHARS));
 
   $("quickSingle").addEventListener("change", updateMode);
+  $("splitEngine").addEventListener("change", updateMode); // the note under 製作影片 names the engine
+  chrome.runtime.onMessage.addListener(showStoryboardProgress);
   $("makeVideo").addEventListener("click", () => (isSingle() ? singleOp(startSingle) : chapterOp(makePlan)));
   $("startBatch").addEventListener("click", () => batchOp(startBatch));
   $("makeCast").addEventListener("click", () => chapterOp(makeCast));
