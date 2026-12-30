@@ -2140,7 +2140,7 @@ async function watchStudio() {
       return;
     }
     if (Date.now() - started >= STUDIO_WAIT_MS) {
-      show(out, `等了 ${Math.round(STUDIO_WAIT_MS / 60000)} 分鐘，Higgsfield 的分鏡仍未完成，已停止等待：重新開啟這個面板會再檢查一次，也可以直接在 Studio 開啟。`, true);
+      show(out, `Higgsfield 還在處理（已等 ${Math.round(STUDIO_WAIT_MS / 60000)} 分鐘），面板已停止自動檢查；重新開啟這個面板會再檢查一次，也可以直接在 Studio 開啟。`, true);
       return;
     }
     await sleep(STUDIO_POLL_MS);

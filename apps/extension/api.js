@@ -2117,7 +2117,7 @@ export function describeCastResult(made, failed) {
 export const STUDIO_MAX_CHARS = 500000;
 /** How often the panel asks how the breakdown stands, and for how long before it stops asking. */
 export const STUDIO_POLL_MS = 3000;
-export const STUDIO_WAIT_MS = 15 * 60 * 1000;
+export const STUDIO_WAIT_MS = 60 * 60 * 1000;
 /**
  * What the Studio panel keeps in `chrome.storage.local` under the id of its element: where the
  * server is, and the text. Nothing else of the panel is a setting — it has no credential field,

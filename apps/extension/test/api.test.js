@@ -7223,7 +7223,7 @@ test("brief 027, what the panel says: the status line, an episode, and the previ
     assert.equal(describeStudioPreview(empty), "Higgsfield 沒有列出套用後會建立的內容。", JSON.stringify(empty));
   }
   assert.equal(STUDIO_POLL_MS, 3000);
-  assert.equal(STUDIO_WAIT_MS, 15 * 60 * 1000);
+  assert.equal(STUDIO_WAIT_MS, 60 * 60 * 1000);
 });
 
 test("brief 027, the panel opens: it asks the server whether it is there and nothing else — what the panels before it left in storage is not read, not shown and not sent, and the keys among it are deleted", async (t) => {
