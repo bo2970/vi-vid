@@ -854,14 +854,17 @@ test("the popup has no provider choice and nothing of pika, fal or local generat
   assert.equal(APP_HTML.split('class="card"').length - 1, 2);
 });
 
-test("the manifest grants only this machine up front; any other http host is optional, asked for one host at a time", () => {
+test("the manifest grants only this machine up front; any other host is optional, asked for one host at a time", () => {
   assert.deepEqual(MANIFEST.host_permissions, ["http://127.0.0.1/*", "http://localhost/*"]);
-  assert.deepEqual(MANIFEST.optional_host_permissions, ["http://*/*"]);
-  assert.deepEqual(MANIFEST.permissions, ["storage", "activeTab", "scripting"]);
+  // Brief 022: https as well as http — the page beside the side panel is asked for, by its own host, before it is read.
+  assert.deepEqual(MANIFEST.optional_host_permissions, ["http://*/*", "https://*/*"]);
+  // Brief 022: the side panel, and `tabs` — the address of the tab beside it, which is what the host is asked by.
+  assert.deepEqual(MANIFEST.permissions, ["storage", "activeTab", "scripting", "sidePanel", "tabs"]);
   assert.equal(MANIFEST.manifest_version, 3);
   assert.equal(JSON.stringify(MANIFEST).includes("<all_urls>"), false);
   assert.equal(Object.hasOwn(MANIFEST, "content_scripts"), false);
-  assert.equal(Object.hasOwn(MANIFEST, "background"), false);
+  // Brief 022: one service worker, and all it does is make the icon open the panel (see the background.js test).
+  assert.deepEqual(MANIFEST.background, { service_worker: "background.js" });
 });
 
 test("hostPattern names the one host Chrome must grant — none for this machine, none for what cannot be asked", () => {
@@ -1159,7 +1162,7 @@ test("the settings: one secret field — the Higgsfield credential — no model 
  * are the ones `popup.html` declares (id, tag, type, initial value, `hidden`, the options of a
  * select). Evidence about the wiring, not about Chrome.
  */
-async function openPopup(name, stored, respond, extraGlobals = {}, { html = APP_HTML, hash = "", activeTab = { id: 7 }, scripting } = {}) {
+async function openPopup(name, stored, respond, extraGlobals = {}, { html = APP_HTML, hash = "", activeTab = { id: 7 }, scripting, permissions } = {}) {
   const elements = new Map();
   const makeElement = (tagName, attrs = {}) => {
     const listeners = new Map();
@@ -1209,6 +1212,11 @@ async function openPopup(name, stored, respond, extraGlobals = {}, { html = APP_
   /** What the server answered, `[status, body]`, in step with `requests`. */
   const answers = [];
   const tabs = [];
+  /**
+   * Brief 022: the tab Chrome says is the active one (a test may put another there), what it was
+   * asked each time, and what the panel listens for about tabs — a test calls those as Chrome would.
+   */
+  const page = { activeTab, queries: [], onActivated: [], onUpdated: [] };
   const globals = {
     ...extraGlobals,
     document: {
@@ -1238,10 +1246,17 @@ async function openPopup(name, stored, respond, extraGlobals = {}, { html = APP_
           return { id: tabs.length };
         },
         // Brief 020: the launcher notes which tab it was opened on.
-        query: async () => (activeTab ? [activeTab] : []),
+        query: async (queryInfo) => {
+          page.queries.push(queryInfo);
+          return page.activeTab ? [page.activeTab] : [];
+        },
+        onActivated: { addListener: (listener) => page.onActivated.push(listener) },
+        onUpdated: { addListener: (listener) => page.onUpdated.push(listener) },
       },
-      runtime: { getURL: (page) => `chrome-extension://vivid-test-id/${page}` },
+      runtime: { getURL: (file) => `chrome-extension://vivid-test-id/${file}` },
       ...(scripting ? { scripting } : {}),
+      // Brief 022: Chrome's answer to a request for a host. A popup opened without one has no such API to ask.
+      ...(permissions ? { permissions } : {}),
     },
     fetch: async (url, init = {}) => {
       // A JSON body is read as JSON; an upload's body (a file) is kept as it was handed over.
@@ -1279,7 +1294,7 @@ async function openPopup(name, stored, respond, extraGlobals = {}, { html = APP_
     }
   };
   await settle();
-  return { $: (id) => elements.get(id), storage, requests, answers, tabs, settle, close: restoreGlobals };
+  return { $: (id) => elements.get(id), storage, requests, answers, tabs, page, settle, close: restoreGlobals };
 }
 
 /**
@@ -1390,7 +1405,10 @@ test("popup, fresh install: one path — nothing of a provider, a model or an LL
   assert.equal($("settingsNotice").textContent, "");
   // Brief 020: with the plan on screen the server is asked, once, whether it holds a login — a plan generated
   // by login is quoted in credits. This one holds none (it has no such route): nothing more is asked, nothing shown.
+  // Brief 022: before the plan the server is asked, once, for the account's models — the chosen one's prompt limit
+  // is what a scene is sized by. This server has no such route: no limit, so no `charsPerScene` — the plan is cut as before.
   assert.deepEqual(popup.requests.slice(1), [
+    { method: "GET", path: "/mcp/models", body: undefined },
     { method: "POST", path: "/split-lazy", body: { text, maxScenes: 21 } },
     { method: "GET", path: "/auth/status", body: undefined },
   ]);
@@ -1912,7 +1930,8 @@ test("popup, a saved comfy provider is ignored: with a Higgsfield credential sto
   // with no login held, asks for no quote and no balance.
   assert.deepEqual(
     popup.requests.map((request) => `${request.method} ${request.path}`),
-    ["GET /health", "GET /auth/status", "POST /generate", "POST /split-lazy", "GET /auth/status", "GET /auth/status", "POST /batches"],
+    // (Brief 022: a plan first asks for the account's models — the prompt limit a scene is sized by. A single clip does not.)
+    ["GET /health", "GET /auth/status", "POST /generate", "GET /mcp/models", "POST /split-lazy", "GET /auth/status", "GET /auth/status", "POST /batches"],
   );
   assert.equal($("creditsNote").textContent, "");
 });
@@ -2036,7 +2055,9 @@ test("the settings have no 分鏡方式 selector and no LLM block: one note says
 
   // makePlan has one way to make a plan, and it reads no LLM setting: there is none to read.
   assert.equal(/isLazy|else \{\s*const llm/.test(POPUP_JS), false);
-  assert.match(POPUP_JS, /const plan = await splitLazy\(serverUrl\(\), buildLazySplitBody\(text\)\);/);
+  // (Brief 022: the body also takes the chosen model's prompt limit — a number read from the server's model list, no LLM setting.)
+  assert.match(POPUP_JS, /const promptMax = await planPromptMax\(\);\n  const body = buildLazySplitBody\(text, promptMax\);\n  const plan = await splitLazy\(serverUrl\(\), body\);/);
+  assert.equal(POPUP_JS.split("buildLazySplitBody(").length - 1, 1);
   assert.equal(POPUP_JS.split("splitLazy(").length - 1, 1);
   assert.equal(/\$\("llm|llmConfig|buildLlm|splitText|mature/.test(POPUP_JS), false);
 });
@@ -2166,7 +2187,14 @@ test("popup, a long text: the plan stops at 20 scenes — one batch — and says
     "分鏡好了：確認段數和費用說明後按「開始生成」。要改內容可以展開「分鏡」。一次最多 20 段：文字比較長，後面的部分沒有排進分鏡（可以分次貼上）。",
   );
   assert.equal(popup.storage.chapterDraft.scenes.length, 20);
-  assert.ok(popup.storage.chapterDraft.scenes[19].prompt.startsWith("第20幕。"));
+  // The 20th scene is the 20th stretch of the text, in order. Since brief 022 a scene is filled before the next
+  // opens: the first holds 第1幕 whole and the short opening sentence of 第2幕 (200 + 1 + 4 of 240 characters),
+  // and so on down — the 20th is the rest of 第20幕 and the opening sentence of 第21幕, where the plan stops.
+  const drafted = popup.storage.chapterDraft.scenes.map((scene) => scene.prompt);
+  assert.equal(drafted[0], `第1幕。${"景".repeat(195)}。\n第2幕。\n\n${LAZY_SHOT_SUFFIX}`);
+  assert.equal(drafted[19], `${"景".repeat(194)}。\n第21幕。\n\n${LAZY_SHOT_SUFFIX}`);
+  assert.deepEqual(drafted, lazyScenes(chapterOf(30)).map((scene) => scene.prompt));
+  assert.equal(drafted.join("").includes("第22幕"), false, "what came after the 20th scene is in none");
 
   await $("startBatch").fire("click");
   await popup.settle();
@@ -2341,8 +2369,8 @@ test("the settings have a Higgsfield 帳號 block — 狀態, 用 Higgsfield 登
     assert.equal(/higgsfield\.ai|_clerk|oauth-authorization-server|github\.io/i.test(source), false);
     assert.equal(/access_token|refresh_token|code_verifier|client_secret/i.test(source), false);
   }
-  // Opening a tab needs no new permission, and none was added.
-  assert.deepEqual(MANIFEST.permissions, ["storage", "activeTab", "scripting"]);
+  // Opening a tab needs no permission of its own. (The two after `scripting` are the side panel's: brief 022.)
+  assert.deepEqual(MANIFEST.permissions, ["storage", "activeTab", "scripting", "sidePanel", "tabs"]);
   assert.deepEqual(MANIFEST.host_permissions, ["http://127.0.0.1/*", "http://localhost/*"]);
   // Brief 018: Higgsfield is not one option among several — no other is offered.
   assert.equal(DEFAULT_PROVIDER, "higgsfield");
@@ -3077,13 +3105,19 @@ function toolServer(account, tools, generated = []) {
 
 const line = (request) => `${request.method} ${request.path}`;
 
-test("brief 020, the manifest: the action still opens popup.html, Chrome's options entry opens the full page on its settings — in a tab — and nothing more is asked of Chrome", () => {
-  assert.deepEqual(MANIFEST.action, { default_popup: "popup.html" });
+test("brief 022, the manifest: the icon opens the side panel — app.html — and no popup; Chrome's options entry still opens app.html on its settings, in a tab", () => {
+  // Brief 020 had `default_popup: "popup.html"` here. The action is still declared (the icon is what opens the panel) and opens no popup.
+  assert.deepEqual(MANIFEST.action, { default_title: "ViVid" });
+  assert.equal(Object.hasOwn(MANIFEST.action, "default_popup"), false);
+  assert.equal(JSON.stringify(MANIFEST).includes("popup.html"), false, "nothing in the manifest points at the launcher");
+  assert.deepEqual(MANIFEST.side_panel, { default_path: "app.html" });
   assert.deepEqual(MANIFEST.options_ui, { page: "app.html#settings", open_in_tab: true });
-  assert.deepEqual(MANIFEST.permissions, ["storage", "activeTab", "scripting"], "opening a tab, and noting which one the popup was opened on, need no new permission");
+  assert.deepEqual(MANIFEST.permissions, ["storage", "activeTab", "scripting", "sidePanel", "tabs"], "the side panel, and the address of the tab beside it");
   assert.deepEqual(MANIFEST.host_permissions, ["http://127.0.0.1/*", "http://localhost/*"]);
-  assert.equal(Object.hasOwn(MANIFEST, "background"), false);
+  assert.deepEqual(MANIFEST.background, { service_worker: "background.js" });
   assert.equal(Object.hasOwn(MANIFEST, "options_page"), false);
+  // The launcher stays a file of the extension, where it was — unreferenced, not deleted.
+  assert.match(LAUNCHER_HTML, /<button id="openApp" type="button" class="primary">開啟完整介面<\/button>/);
   // Both documents are run by the one popup.js — no second copy of the logic, and no inline script (MV3 forbids one).
   for (const [name, html] of [["app.html", APP_HTML], ["popup.html", LAUNCHER_HTML]]) {
     assert.deepEqual([...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/g)].map(([, attrs, body]) => [attrs.trim(), body]), [['type="module" src="popup.js"', ""]], name);
@@ -3188,7 +3222,7 @@ test("brief 020, app.html#settings opens on the settings view; app.html opens on
   assert.match(POPUP_JS, /if \(globalThis\.location\?\.hash === "#settings"\) \{\n    showSettings\(\);\n  \}/);
 });
 
-test("brief 020, the full page grabs from the tab the launcher was opened on — never from itself — and says what to do when there is none", async (t) => {
+test("brief 020 (a fallback since brief 022), app.html with no page beside it grabs from the tab the launcher was opened on — never from itself — and says what to do when there is none", async (t) => {
   const ran = [];
   const scripting = {
     executeScript: async (injection) => {
@@ -3199,6 +3233,7 @@ test("brief 020, the full page grabs from the tab the launcher was opened on —
       return [{ result: "第一章　夜色很深。" }];
     },
   };
+  // The active tab has no address to go by — as when it is app.html itself, in a tab of its own (the next test has that one by name).
   const popup = await openPopup("app-grab", { sourceTab: 41 }, vividServer(), {}, { scripting, activeTab: { id: 7 } });
   t.after(popup.close);
   const { $ } = popup;
@@ -3220,9 +3255,14 @@ test("brief 020, the full page grabs from the tab the launcher was opened on —
   assert.equal(ran.length, before);
   assert.equal($("grabStatus").textContent, "抓取失敗：找不到要抓取的頁面：請切到那個頁面，按一下工具列的 ViVid 圖示，再回到這裡抓取");
   assert.equal($("mainText").value, "第一章　夜色很深。", "what was there stays");
-  // The full page itself never asks Chrome which tab is active: that would be this page.
+  // Chrome is asked which tab is active in one place (brief 022: the panel asks too, so it is a function of its
+  // own); the launcher still notes that tab, and the noted tab is read only after the active one was ruled out.
   assert.equal(POPUP_JS.split("chrome.tabs.query(").length - 1, 1);
-  assert.match(POPUP_JS, /async function startLauncher\(\) \{[\s\S]*chrome\.tabs\.query\(\{ active: true, currentWindow: true \}\)/);
+  assert.match(POPUP_JS, /async function findPageTab\(\) \{[\s\S]*?\[tab\] = await chrome\.tabs\.query\(\{ active: true, currentWindow: true \}\);/);
+  assert.match(POPUP_JS, /async function startLauncher\(\) \{[\s\S]*const tab = await findPageTab\(\);\n  if \(typeof tab\?\.id === "number"\) \{\n    storeSet\(SOURCE_TAB_KEY, tab\.id\);/);
+  const grabTabId = POPUP_JS.match(/async function grabTabId\(\) \{[\s\S]*?\n\}\n/)[0];
+  assert.ok(grabTabId.indexOf("pageTarget(") !== -1 && grabTabId.indexOf("pageTarget(") < grabTabId.indexOf("SOURCE_TAB_KEY"), "the tab beside the panel first, the noted one after");
+  assert.equal(POPUP_JS.split("chrome.storage.local.get([SOURCE_TAB_KEY])").length - 1, 1);
 });
 
 test("brief 020, the model: accountModels reads /mcp/models, modelOptions puts auto first and keeps what was chosen, and only a model that is not auto goes into a body — by login only", async () => {
@@ -3439,8 +3479,10 @@ test("brief 020, popup: logged in, the confirm step shows 預計 X credits／剩
   $("mainText").value = text;
   await $("makeVideo").fire("click");
   await popup.settle();
-  // The plan, then: is a login held? It is — a quote for exactly this plan, and the balance.
+  // The account's models first (brief 022: the chosen model's prompt limit sizes the scenes — these two report
+  // none, so the body is what it was). The plan, then: is a login held? It is — a quote for exactly this plan, and the balance.
   assert.deepEqual(popup.requests.slice(1), [
+    { method: "GET", path: "/mcp/models", body: undefined },
     { method: "POST", path: "/split-lazy", body: { text, maxScenes: 21 } },
     { method: "GET", path: "/auth/status", body: undefined },
     { method: "POST", path: "/quote", body: { scenes: scenes.map(({ prompt }) => ({ prompt, durationSec: 5 })) } },
@@ -4001,6 +4043,443 @@ test("brief 021, popup: a scene that cannot be sent again — refused by the ser
   assert.equal($("chapterStatus").textContent, "完成：已合併 5/5 段", "nothing was left unsent this time: nothing more is said");
   assert.equal($("regenerateAll").hidden, true);
   assert.equal(JSON.stringify(popup.requests).includes("SECRET"), false);
+});
+
+// ---- Brief 022: the side panel, and scenes sized by the model's own prompt limit ---------------------
+
+import { LAZY_CHARS_PER_SCENE_RANGE, LAZY_PROMPT_OVERHEAD, pageTarget, promptMaxFor, sceneCharsFor } from "../api.js";
+import { LAZY_CHARS_PER_SCENE_RANGE as SERVER_LAZY_RANGE, LAZY_PROMPT_OVERHEAD as SERVER_LAZY_OVERHEAD } from "../../server/src/lazy-split.ts";
+
+const BACKGROUND_JS = readFileSync(new URL("../background.js", import.meta.url), "utf8");
+
+/** Every id app.html declared as the full page of brief 020 (v15), in document order. The side panel is the same document. */
+const APP_IDS = [
+  "openSettings", "mainView", "serverDown", "serverDownText", "serverDownSettings", "serverHost", "mainText", "grabFull", "grab", "textCount",
+  "grabStatus", "quickSingle", "modeNote", "videoAdvanced", "notes", "estimate", "makeVideo", "singleArea", "status", "cost", "result",
+  "chapterArea", "confirm", "planHeader", "creditsNote", "startBatch", "regenerateAll", "regenerateAllNote", "planDetails", "plan",
+  "chapterStatus", "chapterResult", "settingsView", "closeSettings", "settingsNotice", "serverUrl", "checkHealth", "healthResult",
+  "higgsfieldAccount", "accountStatus", "accountLogin", "accountLogout", "accountNote", "higgsfieldTools", "higgsfieldModel",
+  "higgsfieldModelNote", "characterFile", "characterRemove", "characterStatus", "useCharacter", "higgsfieldKeyField", "higgsfieldKey",
+  "higgsfieldKeySaved", "higgsfieldKeyClear", "higgsfieldNote", "lazyNote", "settingsAdvanced", "duration", "resolution",
+];
+
+test("brief 022, app.html is the side panel's document: the ids and storage keys of the full page, unchanged, and CSS that fits a panel about 400 px wide", () => {
+  assert.deepEqual([...APP_HTML.matchAll(/ id="([^"]+)"/g)].map(([, id]) => id), APP_IDS, "no id added, removed, renamed or moved");
+  assert.equal(new Set(APP_IDS).size, APP_IDS.length);
+  // What is kept in chrome.storage.local goes by the same names: the fields, the plan, the last clip, the noted tab.
+  assert.deepEqual(PERSISTED, ["serverUrl", "higgsfieldKey", "duration", "resolution", "higgsfieldModel", "useCharacter", "mainText", "notes", "quickSingle"]);
+  assert.match(POPUP_JS, /\nconst CHAPTER_KEY = "chapterDraft";\nconst SINGLE_KEY = "singleJob";\n/);
+  assert.match(POPUP_JS, /\nconst SOURCE_TAB_KEY = "sourceTab";\n/);
+  // No field was added for the scene size (it is read from the model, never typed) and the clip is 5 s by default, as before.
+  assert.equal(APP_HTML.split("<input").length - 1, 6);
+  assert.equal(APP_HTML.split("<textarea").length - 1, 2);
+  assert.equal(APP_HTML.split("<select").length - 1, 2);
+  assert.match(APP_HTML, /<input id="duration" type="number" min="2" max="30" step="1" value="5">/);
+
+  const [, style] = APP_HTML.match(/<style>([\s\S]*?)<\/style>/);
+  // One rule for the narrow panel — it applies at 400 px and well under it.
+  const narrow = [...style.matchAll(/@media \(max-width: (\d+)px\) \{\n([\s\S]*?)\n  \}\n/g)];
+  assert.equal(narrow.length, 1);
+  const [[, breakpoint, rules]] = narrow;
+  assert.ok(Number(breakpoint) >= 400, breakpoint);
+  // In it: the page has no width of its own, the two side-by-side fields stack, and a row of buttons wraps instead of running off the edge.
+  for (const rule of ["body { max-width: none;", ".pair { flex-direction: column;", ".row { flex-wrap: wrap; }", ".scene-head { flex-wrap: wrap; }", "input, select, textarea, video { max-width: 100%; }"]) {
+    assert.ok(rules.includes(rule), rule);
+  }
+  // The text to read is not a slit: the main textarea is taller in the panel than its default.
+  assert.match(rules, /#mainText \{ min-height: (\d+)px; \}/);
+  assert.ok(Number(rules.match(/#mainText \{ min-height: (\d+)px; \}/)[1]) > Number(style.match(/\n  textarea \{ min-height: (\d+)px;/)[1]));
+  // Nothing can push the panel sideways: a field is as wide as its box, a flex child may shrink, long words break —
+  // and no rule anywhere gives anything a fixed width (or a least width) wider than a narrow panel.
+  assert.match(style, /input, select, textarea \{ display: block; width: 100%; box-sizing: border-box;/);
+  assert.match(style, /\.row input, \.row select, \.grow \{ flex: 1; min-width: 0; \}/);
+  assert.match(style, /\n  body \{[^}]*overflow-wrap: anywhere;[^}]*\}/);
+  const fixed = [...style.matchAll(/(?<![-\w])(min-width|width):\s*(\d+)px/g)].map(([, property, px]) => [property, Number(px)]);
+  assert.deepEqual(fixed, [["width", 20]], "the step badge, and nothing else");
+  assert.equal(/white-space:\s*nowrap/.test(style.replace(".row button { white-space: nowrap; }", "")), false, "only a button's own label is kept on one line");
+  // The settings are this same document: the ⚙ swaps the view, `#settings` opens on it — no second page, no tab-group code.
+  assert.ok(POPUP_JS.includes('$("openSettings").addEventListener("click", () => ($("settingsView").hidden ? showSettings() : showMain()));'));
+  assert.match(POPUP_JS, /if \(globalThis\.location\?\.hash === "#settings"\) \{\n    showSettings\(\);\n  \}/);
+  assert.equal(/tabGroups|chrome\.tabs\.group/.test(POPUP_JS + BACKGROUND_JS + JSON.stringify(MANIFEST)), false);
+  // What the card says about where the text comes from is the panel's truth, not the launcher's.
+  assert.ok(APP_HTML.includes("抓的是這個面板旁邊、目前顯示的那個分頁"));
+  assert.equal(APP_HTML.includes("按下工具列 ViVid 圖示時所在的那個分頁"), false);
+});
+
+/** Run background.js as a service worker would be started, against `chromeStub`. The stub stays `chrome` until the test ends. */
+async function startWorker(t, name, chromeStub) {
+  const before = Object.getOwnPropertyDescriptor(globalThis, "chrome");
+  Object.defineProperty(globalThis, "chrome", { value: chromeStub, configurable: true, writable: true });
+  t.after(() => {
+    if (before) {
+      Object.defineProperty(globalThis, "chrome", before);
+    } else {
+      delete globalThis.chrome;
+    }
+  });
+  await import(`../background.js?worker=${name}`);
+  await new Promise((resolve) => setImmediate(resolve));
+}
+
+test("brief 022, background.js: the service worker tells Chrome that the icon opens the side panel — when it starts, on install and on browser start — and does nothing else", async (t) => {
+  const asked = [];
+  const listeners = { installed: [], startup: [] };
+  const runtime = {
+    onInstalled: { addListener: (listener) => listeners.installed.push(listener) },
+    onStartup: { addListener: (listener) => listeners.startup.push(listener) },
+  };
+  await startWorker(t, "panel", {
+    runtime,
+    sidePanel: {
+      setPanelBehavior: async (behavior) => {
+        asked.push(behavior);
+      },
+    },
+  });
+  assert.deepEqual(asked, [{ openPanelOnActionClick: true }], "said as soon as the worker starts");
+  assert.deepEqual([listeners.installed.length, listeners.startup.length], [1, 1]);
+  listeners.installed[0]({ reason: "install" });
+  listeners.startup[0]();
+  assert.deepEqual(asked, [{ openPanelOnActionClick: true }, { openPanelOnActionClick: true }, { openPanelOnActionClick: true }]);
+
+  // A Chrome that refuses, and one from before the side panel: the worker starts all the same, and stays quiet.
+  const refused = [];
+  await startWorker(t, "refusing", {
+    runtime,
+    sidePanel: {
+      setPanelBehavior: (behavior) => {
+        refused.push(behavior);
+        return Promise.reject(new Error("No side panel here"));
+      },
+    },
+  });
+  assert.deepEqual(refused, [{ openPanelOnActionClick: true }]);
+  await startWorker(t, "no-side-panel", { runtime });
+  assert.deepEqual([listeners.installed.length, listeners.startup.length], [3, 3], "each worker registered its two listeners");
+  listeners.installed[2]({ reason: "update" });
+
+  // One job: no request, no storage, no message, no tab, no other file — and it is a plain script, as the manifest loads it.
+  assert.equal(BACKGROUND_JS.split("setPanelBehavior(").length - 1, 1);
+  assert.equal(/\bfetch\b|XMLHttpRequest|chrome\.storage|chrome\.tabs|chrome\.scripting|onMessage|importScripts|\bimport\b|\bexport\b/.test(BACKGROUND_JS.replace(/\/\/.*|\/\*[\s\S]*?\*\//g, "")), false);
+  assert.equal(Object.hasOwn(MANIFEST.background, "type"), false);
+});
+
+test("brief 022, pageTarget: a web page is asked for by its own host and nothing wider; a tab no script can run in is blocked; no tab — or this extension's own page — is none", () => {
+  assert.deepEqual(pageTarget({ id: 7, url: "https://novel.example/book/1/ch/3?p=2#top" }, EXTENSION), { kind: "page", tabId: 7, pattern: "https://novel.example/*" });
+  assert.deepEqual(pageTarget({ id: 8, url: "http://192.168.1.9:3000/read" }, EXTENSION), { kind: "page", tabId: 8, pattern: "http://192.168.1.9/*" });
+  assert.deepEqual(pageTarget({ id: 9, url: "http://localhost:5173/" }), { kind: "page", tabId: 9, pattern: "http://localhost/*" });
+  assert.deepEqual(pageTarget({ id: 0, url: " https://user:pw@Novel.Example:8443/x " }, EXTENSION), { kind: "page", tabId: 0, pattern: "https://novel.example/*" });
+  // Chrome's own pages, files, other extensions, anything that is not http(s) — and anything that would ask for more than one host.
+  for (const url of ["chrome://extensions/", "chrome://newtab/", "chrome-extension://another-extension-id/page.html", "file:///Users/someone/book.html", "about:blank", "view-source:https://novel.example/", "javascript:alert(1)", "data:text/html,hi", "not a url", "https://*/", "https://*.example.com/ch/1"]) {
+    assert.deepEqual(pageTarget({ id: 7, url }, EXTENSION), { kind: "blocked" }, url);
+  }
+  // Nothing to go by: only then is the tab the launcher noted worth a try.
+  for (const tab of [undefined, null, {}, { id: 7 }, { id: 7, url: "" }, { id: 7, url: "   " }, { url: "https://novel.example/" }, { id: "7", url: "https://novel.example/" }]) {
+    assert.deepEqual(pageTarget(tab, EXTENSION), { kind: "none" }, JSON.stringify(tab));
+  }
+  for (const own of ["app.html", "app.html#settings", "popup.html", ""]) {
+    assert.deepEqual(pageTarget({ id: 7, url: `${EXTENSION}${own}` }, EXTENSION), { kind: "none" }, own);
+  }
+  // Without knowing its own address the panel cannot tell: another extension's page is blocked, not grabbed from.
+  assert.deepEqual(pageTarget({ id: 7, url: `${EXTENSION}app.html` }), { kind: "blocked" });
+});
+
+test("brief 022, the side panel grabs from the tab beside it: Chrome is asked which tab is active, then for that page's host, and only then is the script run", async (t) => {
+  const events = [];
+  const scripting = {
+    executeScript: async (injection) => {
+      events.push(["script", injection.target.tabId, injection.args]);
+      return [{ result: "第一章　夜色很深。" }];
+    },
+  };
+  const chromeSays = { grant: true };
+  const permissions = {
+    request: async (what) => {
+      events.push(["ask", what]);
+      if (chromeSays.grant === "throws") {
+        throw new Error("This function must be called during a user gesture");
+      }
+      return chromeSays.grant;
+    },
+  };
+  const NO_PAGE = "抓取失敗：找不到要抓取的頁面：請切到那個頁面，按一下工具列的 ViVid 圖示，再回到這裡抓取";
+  // A tab the launcher once noted is in storage: with a page beside the panel it is not what is read.
+  const popup = await openPopup("panel-grab", { sourceTab: 41 }, vividServer(), {}, { scripting, permissions, activeTab: { id: 7, url: "https://novel.example/book/1/ch/3?p=2#top" } });
+  t.after(popup.close);
+  const { $, page } = popup;
+  const lookAgain = async (tab, notify) => {
+    page.activeTab = tab;
+    notify();
+    await popup.settle();
+  };
+
+  // On load the panel asks Chrome for the active tab of its window, and listens for that to change. Nothing is asked for yet.
+  assert.deepEqual(page.queries, [{ active: true, currentWindow: true }]);
+  assert.deepEqual([page.onActivated.length, page.onUpdated.length], [1, 1]);
+  assert.deepEqual(events, []);
+
+  await $("grabFull").fire("click");
+  assert.deepEqual(events, [["ask", { origins: ["https://novel.example/*"] }], ["script", 7, [50000]]], "the host first — that one host — then the script, in the active tab");
+  assert.equal($("mainText").value, "第一章　夜色很深。");
+  assert.equal($("grabStatus").textContent, "已抓取 9 字");
+  assert.equal(popup.storage.sourceTab, 41, "the noted tab was neither used nor rewritten");
+
+  // Chrome (the user) says no, or will not even ask: no script is run anywhere, and what was grabbed stays.
+  for (const grant of [false, "throws"]) {
+    chromeSays.grant = grant;
+    events.length = 0;
+    $("mainText").value = "what was there";
+    await $("grab").fire("click");
+    assert.deepEqual(events, [["ask", { origins: ["https://novel.example/*"] }]], String(grant));
+    assert.equal($("grabStatus").textContent, "抓取失敗：Chrome 沒有允許 ViVid 讀取這個網站：請再按一次抓取，並在 Chrome 的詢問視窗按「允許」");
+    assert.equal($("mainText").value, "what was there");
+  }
+  chromeSays.grant = true;
+
+  // Another tab is switched to: the panel looks again, and the next grab is from that one, by its host.
+  events.length = 0;
+  await lookAgain({ id: 12, url: "http://192.168.1.9:3000/read" }, () => page.onActivated[0]({ tabId: 12, windowId: 1 }));
+  assert.equal(page.queries.length, 2);
+  await $("grab").fire("click");
+  assert.deepEqual(events, [["ask", { origins: ["http://192.168.1.9/*"] }], ["script", 12, [2000]]]);
+
+  // The tab goes to another address: looked at again. A change that is neither an address nor a finished load is not.
+  page.onUpdated[0](12, { title: "讀到一半" }, page.activeTab);
+  page.onUpdated[0](12, { status: "loading" }, page.activeTab);
+  await popup.settle();
+  assert.equal(page.queries.length, 2);
+  // A page no script can run in — Chrome's own: the message of old, nothing asked, nothing run, and the noted tab is not read in its place.
+  events.length = 0;
+  await lookAgain({ id: 12, url: "chrome://extensions/" }, () => page.onUpdated[0](12, { url: "chrome://extensions/" }, page.activeTab));
+  assert.equal(page.queries.length, 3);
+  await $("grabFull").fire("click");
+  assert.deepEqual(events, []);
+  assert.equal($("grabStatus").textContent, NO_PAGE);
+  // …and back on a page once it has loaded.
+  await lookAgain({ id: 12, url: "https://novel.example/book/1/ch/4" }, () => page.onUpdated[0](12, { status: "complete" }, page.activeTab));
+  assert.equal(page.queries.length, 4);
+  await $("grabFull").fire("click");
+  assert.deepEqual(events, [["ask", { origins: ["https://novel.example/*"] }], ["script", 12, [50000]]]);
+
+  // The fallback of before the panel, and only a fallback: with no tab beside it — none at all, or app.html in a
+  // tab of its own — the tab the launcher noted is read, and there is no host to ask for.
+  for (const tab of [undefined, { id: 30, url: "chrome-extension://vivid-test-id/app.html#settings" }]) {
+    events.length = 0;
+    await lookAgain(tab, () => page.onActivated[0]({ tabId: 30, windowId: 1 }));
+    await $("grabFull").fire("click");
+    assert.deepEqual(events, [["script", 41, [50000]]], JSON.stringify(tab));
+  }
+  // Neither a page nor a noted tab: the message, and nothing is run.
+  delete popup.storage.sourceTab;
+  events.length = 0;
+  await $("grabFull").fire("click");
+  assert.deepEqual(events, []);
+  assert.equal($("grabStatus").textContent, NO_PAGE);
+
+  // The wiring: the one request for a host takes the pattern it is handed (the page's, or the server's from 檢查連線),
+  // and the panel does not lean on `activeTab` — it is only ever named in a comment saying why not.
+  assert.match(POPUP_JS, /if \(target\.kind === "page"\) \{\n    if \(!\(await allowHost\(target\.pattern\)\)\) \{\n      throw new Error\(PAGE_NOT_ALLOWED\);\n    \}\n    return target\.tabId;\n  \}/);
+  assert.match(POPUP_JS, /function allowServerHost\(\) \{\n  return allowHost\(hostPattern\(serverUrl\(\)\)\);\n\}/);
+  assert.equal(/activeTab/.test(POPUP_JS.replace(/\/\/.*|\/\*[\s\S]*?\*\//g, "")), false);
+  assert.deepEqual(popup.requests.map(line), ["GET /health"], "grabbing asked the server nothing");
+});
+
+test("brief 022, sceneCharsFor and buildLazySplitBody: a scene holds the model's prompt limit less the shot description — and without a limit the body says nothing about size", () => {
+  // The popup's copies are the server's numbers: what is appended to every scene, and what `charsPerScene` may be.
+  assert.equal(LAZY_PROMPT_OVERHEAD, SERVER_LAZY_OVERHEAD);
+  assert.equal(LAZY_PROMPT_OVERHEAD, "\n\n".length + LAZY_SHOT_SUFFIX.length, "the suffix and the blank line before it");
+  assert.deepEqual(LAZY_CHARS_PER_SCENE_RANGE, SERVER_LAZY_RANGE);
+  assert.deepEqual(LAZY_CHARS_PER_SCENE_RANGE, { min: 40, max: 52000 });
+
+  for (const [promptMax, chars] of [[2000, 1815], [10_000, 9815], [25_000, 24_815], [800, 615], [2000.9, 1815], [225, 40]]) {
+    assert.equal(sceneCharsFor(promptMax), chars, String(promptMax));
+    assert.equal(sceneCharsFor(promptMax), Math.floor(promptMax) - LAZY_PROMPT_OVERHEAD);
+  }
+  // Never more than the server takes; and no room for a scene beside the shot description is no size at all.
+  assert.equal(sceneCharsFor(1_000_000), 52000);
+  assert.equal(sceneCharsFor(52000 + LAZY_PROMPT_OVERHEAD), 52000);
+  for (const none of [undefined, null, "2000", "", Number.NaN, Number.POSITIVE_INFINITY, 0, -2000, LAZY_PROMPT_OVERHEAD, 224, {}, [2000]]) {
+    assert.equal(sceneCharsFor(none), undefined, String(none));
+  }
+
+  const text = "夜色很深。\n\n他推開門，走進了雨裡。";
+  assert.deepEqual(buildLazySplitBody(text, 2000), { text, maxScenes: 21, charsPerScene: 1815 });
+  assert.deepEqual(buildLazySplitBody(text, 800), { text, maxScenes: 21, charsPerScene: 615 });
+  // The fallback: no metadata, no field — not `undefined`, not 240, not a guess. The server keeps its own default.
+  for (const none of [undefined, null, "2000", 0, 100, Number.NaN]) {
+    const body = buildLazySplitBody(text, none);
+    assert.deepEqual(body, { text, maxScenes: 21 }, String(none));
+    assert.equal(Object.hasOwn(body, "charsPerScene"), false, String(none));
+    assert.equal(JSON.stringify(body).includes("charsPerScene"), false, String(none));
+  }
+  assert.throws(() => buildLazySplitBody("  ", 2000), /請先抓取或貼上文字/);
+
+  // What it is for: the finished prompt — text, blank line, shot description — is never over the model's limit, and close to it.
+  const chapter = chapterOf(60);
+  for (const promptMax of [800, 2000, 10_000]) {
+    const { charsPerScene, maxScenes } = buildLazySplitBody(chapter, promptMax);
+    const { scenes } = lazySplit(chapter, { charsPerScene, maxScenes });
+    for (const scene of scenes) {
+      assert.ok(scene.prompt.length <= promptMax, `${scene.prompt.length} > ${promptMax}`);
+    }
+    assert.ok(scenes[0].prompt.length > promptMax - 200, `${scenes[0].prompt.length} of ${promptMax}`);
+  }
+  // Sized by the shot description alone (without the blank line) a full prompt would be over: 2002 of 2000.
+  assert.equal(lazySplit("字".repeat(5000), { charsPerScene: 2000 - LAZY_SHOT_SUFFIX.length }).scenes[0].prompt.length, 2002);
+  // No size is written into the code: where `charsPerScene` is given a value, the value is computed.
+  assert.equal(/charsPerScene\s*[:=]\s*\d/.test(API_JS_SOURCE + POPUP_JS), false);
+  assert.match(API_JS_SOURCE, /const charsPerScene = sceneCharsFor\(promptMax\);/);
+});
+
+test("brief 022, accountModels and promptMaxFor: a model's own prompt limit is kept from /mcp/models; auto has no one model, so the smallest listed limit; nothing reported is nothing assumed", async () => {
+  const listed = [
+    { id: "kling-3.0", purpose: "cinematic motion", promptMax: 2000 },
+    { id: "wan-3.0", purpose: "" },
+    { id: "cinema-studio-4.0", purpose: "", promptMax: 10_000.9 },
+    { id: "as-text", promptMax: "800" },
+    { id: "zero", promptMax: 0 },
+    { id: "negative", promptMax: -5 },
+    { id: "not-finite", promptMax: null },
+  ];
+  const models = await accountModels(BASE, fakeFetch([reply(200, { default: "auto", models: listed })]));
+  assert.deepEqual(models, [
+    { id: "kling-3.0", purpose: "cinematic motion", promptMax: 2000 },
+    { id: "wan-3.0", purpose: "" },
+    { id: "cinema-studio-4.0", purpose: "", promptMax: 10_000 },
+    { id: "as-text", purpose: "" },
+    { id: "zero", purpose: "" },
+    { id: "negative", purpose: "" },
+    { id: "not-finite", purpose: "" },
+  ]);
+
+  // A model that was chosen: its own limit, or none — never another model's.
+  assert.equal(promptMaxFor(models, "kling-3.0"), 2000);
+  assert.equal(promptMaxFor(models, " cinema-studio-4.0 "), 10_000);
+  assert.equal(promptMaxFor(models, "wan-3.0"), undefined);
+  assert.equal(promptMaxFor(models, "not-in-the-list"), undefined);
+  // auto, or nothing chosen: Higgsfield picks, so a prompt has to fit whichever model that is.
+  for (const chosen of ["auto", " auto ", "", undefined, null]) {
+    assert.equal(promptMaxFor(models, chosen), 2000, String(chosen));
+  }
+  assert.equal(promptMaxFor([...models, { id: "tiny", purpose: "", promptMax: 800 }], "auto"), 800);
+  // A list that names the default itself says what the default takes.
+  assert.equal(promptMaxFor([{ id: "auto", purpose: "", promptMax: 5000 }, ...models], "auto"), 5000);
+  // Nothing reported, nothing listed, nothing read: no limit — and then no `charsPerScene` (the test above).
+  for (const none of [[], [{ id: "wan-3.0", purpose: "" }], [{ id: "x", promptMax: "2000" }], [{ id: "two words", promptMax: 2000 }], undefined, null, "models"]) {
+    assert.equal(promptMaxFor(none, "auto"), undefined, JSON.stringify(none));
+    assert.equal(promptMaxFor(none, "x y"), undefined, JSON.stringify(none));
+  }
+  assert.deepEqual(buildLazySplitBody("夜色很深。", promptMaxFor(models, "wan-3.0")), { text: "夜色很深。", maxScenes: 21 });
+  assert.deepEqual(buildLazySplitBody("夜色很深。", promptMaxFor(models, "kling-3.0")), { text: "夜色很深。", maxScenes: 21, charsPerScene: 1815 });
+});
+
+test("brief 022, popup: a plan is sized by the chosen model's prompt limit — fewer, fuller scenes; no limit or no login leaves the body as it was; 20 scenes is still the most; the clip stays 5 s", async (t) => {
+  const account = { authenticated: true };
+  const tools = {
+    models: [
+      { id: "kling-3.0", purpose: "cinematic motion", promptMax: 2000 },
+      { id: "wan-3.0", purpose: "" },
+      { id: "cinema-studio-4.0", purpose: "", promptMax: 10_000 },
+    ],
+    quote: 40,
+    balance: 100,
+  };
+  const generated = [];
+  const popup = await openPopup("sized-plan", { higgsfieldModel: "kling-3.0" }, toolServer(account, tools, generated), handTimers().globals);
+  t.after(popup.close);
+  const { $ } = popup;
+  const READY = "分鏡好了：確認段數和費用說明後按「開始生成」。要改內容可以展開「分鏡」。";
+  const CUT = "一次最多 20 段：文字比較長，後面的部分沒有排進分鏡（可以分次貼上）。";
+  /** Plan `text` with `model` chosen; resolves to the requests it took and the prompts of the plan that came of it. */
+  const planWith = async (model, text) => {
+    $("higgsfieldModel").value = model;
+    await $("higgsfieldModel").fire("change");
+    $("mainText").value = text;
+    const from = popup.requests.length;
+    await $("makeVideo").fire("click");
+    await popup.settle();
+    return { asked: popup.requests.slice(from), prompts: popup.storage.chapterDraft.scenes.map((scene) => scene.prompt) };
+  };
+  const text = chapterOf(30); // 6058 characters: 21 scenes and more at 240 a scene
+
+  // The model of the settings takes 2000 characters: the server is asked for the list, and the plan for scenes of 2000 − 185.
+  const kling = await planWith("kling-3.0", text);
+  assert.deepEqual(kling.asked.slice(0, 2), [
+    { method: "GET", path: "/mcp/models", body: undefined },
+    { method: "POST", path: "/split-lazy", body: { text, maxScenes: 21, charsPerScene: 1815 } },
+  ]);
+  assert.equal($("planHeader").textContent, "4 段・費用以 Higgsfield 帳單為準");
+  assert.deepEqual(kling.prompts.map((prompt) => prompt.length), [1999, 1994, 1994, 782], "full to the limit, never over it; the last holds what is left");
+  assert.equal($("chapterStatus").textContent, `${READY}每段依模型的 prompt 上限（2000 字）盡量排滿，最多 1815 字原文。`, "nothing was cut off: the whole text is in the plan");
+  for (const n of [1, 15, 30]) {
+    assert.ok(kling.prompts.join("\n").includes(`第${n}幕。`), `第${n}幕`);
+  }
+  // The clip length is not what changed: 5 s in the field, and 5 s in what is quoted for the plan.
+  assert.equal($("duration").value, "5");
+  assert.deepEqual(kling.asked.find((request) => request.path === "/quote").body, { scenes: kling.prompts.map((prompt) => ({ prompt, durationSec: 5 })), account: { model: "kling-3.0" } });
+
+  // A model that reports no limit: nothing about size goes out, and the plan is the one of before — 20 scenes, the rest left out.
+  const wan = await planWith("wan-3.0", text);
+  assert.deepEqual(wan.asked[1], { method: "POST", path: "/split-lazy", body: { text, maxScenes: 21 } });
+  assert.equal($("planHeader").textContent, "20 段・費用以 Higgsfield 帳單為準");
+  assert.equal($("chapterStatus").textContent, `${READY}${CUT}`);
+  assert.deepEqual(wan.prompts, lazyScenes(text).map((scene) => scene.prompt));
+  assert.ok(kling.prompts.length < wan.prompts.length / 4 && Math.min(...kling.prompts.slice(0, -1).map((prompt) => prompt.length)) > 4 * Math.max(...wan.prompts.map((prompt) => prompt.length)), "fewer scenes, each several times fuller");
+
+  // A wider limit, a single scene; auto, the smallest limit any listed model reports.
+  const cinema = await planWith("cinema-studio-4.0", text);
+  assert.deepEqual(cinema.asked[1].body, { text, maxScenes: 21, charsPerScene: 9815 });
+  assert.equal($("planHeader").textContent, "1 段・費用以 Higgsfield 帳單為準");
+  const auto = await planWith("auto", text);
+  assert.deepEqual(auto.asked[1].body, { text, maxScenes: 21, charsPerScene: 1815 });
+  assert.deepEqual(auto.prompts, kling.prompts);
+
+  // The list is read anew for each plan: a model that now reports 800 gets scenes of 615 — and a text too long
+  // even so still stops at 20 scenes and still says so.
+  tools.models = [...tools.models, { id: "short-prompt", purpose: "", promptMax: 800 }];
+  const short = await planWith("short-prompt", text);
+  assert.deepEqual(short.asked[1].body, { text, maxScenes: 21, charsPerScene: 615 });
+  assert.equal($("planHeader").textContent, "10 段・費用以 Higgsfield 帳單為準");
+  assert.ok(short.prompts.every((prompt) => prompt.length <= 800));
+  const long = chapterOf(80);
+  const cut = await planWith("short-prompt", long);
+  assert.deepEqual(cut.asked[1].body, { text: long, maxScenes: 21, charsPerScene: 615 });
+  assert.equal($("planHeader").textContent, "20 段・費用以 Higgsfield 帳單為準");
+  assert.equal(cut.prompts.length, 20);
+  assert.equal($("chapterStatus").textContent, `${READY}每段依模型的 prompt 上限（800 字）盡量排滿，最多 615 字原文。${CUT}`);
+  assert.deepEqual(cut.prompts, lazySplit(long, { maxScenes: 21, charsPerScene: 615 }).scenes.slice(0, 20).map((scene) => scene.prompt));
+
+  // The settings say what the chosen model's limit means for a plan — and nothing about one for a model that reports none.
+  await $("openSettings").fire("click");
+  await popup.settle();
+  assert.equal($("higgsfieldModelNote").textContent, "已載入 4 個影片模型。這個模型的 prompt 上限是 800 字：分鏡每段會盡量排滿 615 字（已扣掉固定的鏡頭描述）。");
+  $("higgsfieldModel").value = "wan-3.0";
+  await $("higgsfieldModel").fire("change");
+  assert.equal($("higgsfieldModelNote").textContent, "已載入 4 個影片模型。");
+  $("higgsfieldModel").value = "kling-3.0";
+  await $("higgsfieldModel").fire("change");
+  assert.equal($("higgsfieldModelNote").textContent, "已載入 4 個影片模型。這個模型的 prompt 上限是 2000 字：分鏡每段會盡量排滿 1815 字（已扣掉固定的鏡頭描述）。");
+  await $("closeSettings").fire("click");
+  await popup.settle();
+
+  // Logged out: the server refuses the list (401), so there is no limit to go by, whatever was read before.
+  account.authenticated = false;
+  const loggedOut = await planWith("kling-3.0", text);
+  assert.deepEqual(loggedOut.asked.slice(0, 2), [
+    { method: "GET", path: "/mcp/models", body: undefined },
+    { method: "POST", path: "/split-lazy", body: { text, maxScenes: 21 } },
+  ]);
+  assert.equal($("chapterStatus").textContent, `${READY}${CUT}`);
+  assert.deepEqual(loggedOut.prompts, wan.prompts);
+
+  // Planning generated nothing, and every body that named a size named a whole number the server takes.
+  assert.deepEqual(generated, []);
+  assert.deepEqual(strayRequests(popup), []);
+  for (const { path, body } of popup.requests) {
+    if (path === "/split-lazy" && Object.hasOwn(body, "charsPerScene")) {
+      assert.ok(Number.isInteger(body.charsPerScene) && body.charsPerScene >= SERVER_LAZY_RANGE.min && body.charsPerScene <= SERVER_LAZY_RANGE.max, String(body.charsPerScene));
+    }
+  }
 });
 
 test("these tests never used the real fetch", () => {

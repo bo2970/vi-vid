@@ -176,6 +176,14 @@ export const SPLIT_MODES = [SPLIT_LAZY, SPLIT_LLM];
 export const LAZY_PLAN_SCENES = 20;
 /** Characters of text per lazy scene — the server's default, repeated here for what the popup says about it. */
 export const LAZY_CHARS_PER_SCENE = 240;
+/** What the server takes as `charsPerScene` — its range, repeated here so that nothing it would refuse is sent. */
+export const LAZY_CHARS_PER_SCENE_RANGE = { min: 40, max: 52000 };
+/**
+ * How much longer a lazy scene's prompt is than its text: the server appends a blank line and a
+ * fixed shot description to every scene (its `LAZY_PROMPT_OVERHEAD`, repeated here). A scene
+ * that must fit a model's prompt limit may hold that many characters fewer.
+ */
+export const LAZY_PROMPT_OVERHEAD = 185;
 
 /**
  * (Not used by the popup since brief 018: it always plans through `/split-lazy`.)
@@ -193,15 +201,35 @@ export function splitModeFor(saved) {
 }
 
 /**
- * The body of `POST /split-lazy`: the text and a scene count — nothing else. No LLM settings
- * are read here, so no key can go out with it, whatever is stored. One scene more than a plan
- * holds is asked for: if it comes back, the text went on past the plan (`splitLazy`).
+ * Characters of text per scene for a model whose prompt may be `promptMax` characters long:
+ * what is left of the limit once the shot description is appended (`LAZY_PROMPT_OVERHEAD`), so
+ * the finished prompt is never over it — rounded down, and never more than the server takes.
+ * `undefined` when there is no usable limit: none reported, not a number, or one so small that
+ * no scene fits beside the shot description. The server then keeps its own default.
  */
-export function buildLazySplitBody(mainText) {
+export function sceneCharsFor(promptMax) {
+  if (typeof promptMax !== "number" || !Number.isFinite(promptMax)) {
+    return undefined;
+  }
+  const chars = Math.floor(promptMax) - LAZY_PROMPT_OVERHEAD;
+  const { min, max } = LAZY_CHARS_PER_SCENE_RANGE;
+  return chars < min ? undefined : Math.min(chars, max);
+}
+
+/**
+ * The body of `POST /split-lazy`: the text and a scene count — and, when the model that will
+ * generate reports the longest prompt it takes (`promptMax`, from `promptMaxFor`), how much text
+ * a scene may hold to fill it (`charsPerScene`, from `sceneCharsFor`). Without such a limit the
+ * field is not there at all and the server cuts as it always did. No LLM settings are read
+ * here, so no key can go out with it, whatever is stored. One scene more than a plan holds is
+ * asked for: if it comes back, the text went on past the plan (`splitLazy`).
+ */
+export function buildLazySplitBody(mainText, promptMax = undefined) {
   if (text(mainText).trim() === "") {
     throw new Error("請先抓取或貼上文字");
   }
-  return { text: text(mainText), maxScenes: LAZY_PLAN_SCENES + 1 };
+  const charsPerScene = sceneCharsFor(promptMax);
+  return { text: text(mainText), maxScenes: LAZY_PLAN_SCENES + 1, ...(charsPerScene === undefined ? {} : { charsPerScene }) };
 }
 
 /** Consecutive failed polls that are tolerated; one more and `pollUntilDone` gives up. */
@@ -920,9 +948,15 @@ export function accountChoice(fields) {
   return Object.keys(account).length === 0 ? undefined : account;
 }
 
+/** A prompt limit as a model reports one: a number of characters, 1 or more. */
+function isPromptMax(value) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 1;
+}
+
 /**
  * `GET {baseUrl}/mcp/models`. Resolves to the video models the logged-in account can generate
  * with, `[{ id, purpose }]` — what the server read from Higgsfield, held to ids that are ids.
+ * A model that reports the longest prompt it takes also has `promptMax` (characters, whole).
  * Rejects (with `.status`: 401 without a login, 404 from a server that has no such route).
  */
 export async function accountModels(baseUrl, fetchImpl = fetch) {
@@ -934,10 +968,37 @@ export async function accountModels(baseUrl, fetchImpl = fetch) {
   for (const entry of answer.models) {
     const id = typeof entry?.id === "string" ? entry.id.trim() : "";
     if (isModelId(id) && !models.some((model) => model.id === id)) {
-      models.push({ id, purpose: typeof entry.purpose === "string" ? entry.purpose.trim() : "" });
+      models.push({
+        id,
+        purpose: typeof entry.purpose === "string" ? entry.purpose.trim() : "",
+        ...(isPromptMax(entry.promptMax) ? { promptMax: Math.floor(entry.promptMax) } : {}),
+      });
     }
   }
   return models;
+}
+
+/**
+ * The longest prompt the model that will generate takes, from the account's own list
+ * (`accountModels`) — or `undefined` when nothing says so, and then nothing is assumed.
+ * - A model that was chosen: its own `promptMax`. A model that is not in the list has none.
+ * - `auto` (or nothing chosen): Higgsfield picks the model, so there is no one model to ask.
+ *   If the list has an entry for the default itself (`auto`), its limit; otherwise the smallest
+ *   limit any listed model reports — a prompt that fits it fits whichever of them is picked.
+ */
+export function promptMaxFor(models, chosen) {
+  const listed = (Array.isArray(models) ? models : []).filter((model) => isModelId(model?.id));
+  const limit = (model) => (isPromptMax(model?.promptMax) ? Math.floor(model.promptMax) : undefined);
+  const id = text(chosen).trim();
+  if (id !== "" && id !== ACCOUNT_MODEL_AUTO) {
+    return limit(listed.find((model) => model.id === id));
+  }
+  const ofDefault = limit(listed.find((model) => model.id === ACCOUNT_MODEL_AUTO));
+  if (ofDefault !== undefined) {
+    return ofDefault;
+  }
+  const limits = listed.map(limit).filter((value) => value !== undefined);
+  return limits.length === 0 ? undefined : Math.min(...limits);
 }
 
 /**
@@ -1143,6 +1204,40 @@ export function hostPattern(serverUrl) {
     return "";
   }
   return `http://${url.hostname}/*`;
+}
+
+/**
+ * What the side panel may do with the tab beside it (brief 022) — `tab` is what
+ * `chrome.tabs.query({ active: true, currentWindow: true })` found, `ownUrl` this extension's
+ * own base URL (`chrome.runtime.getURL("")`):
+ * - `{ kind: "page", tabId, pattern }` — a web page. `pattern` is the host permission to ask
+ *   Chrome for before a script is run in it: that one origin's, nothing wider.
+ * - `{ kind: "blocked" }` — a tab no script can be run in: `chrome://`, `file://`, another
+ *   extension's page, `about:blank`, anything that is not `http(s)://`.
+ * - `{ kind: "none" }` — no tab to speak of: none was found, it has no id or no address, or it
+ *   is a page of this extension itself (app.html opened as a tab of its own). Only then is the
+ *   tab an earlier version noted worth a try.
+ */
+export function pageTarget(tab, ownUrl = "") {
+  const address = text(tab?.url).trim();
+  if (typeof tab?.id !== "number" || address === "") {
+    return { kind: "none" };
+  }
+  const own = text(ownUrl).trim();
+  if (own !== "" && address.startsWith(own)) {
+    return { kind: "none" };
+  }
+  let url;
+  try {
+    url = new URL(address);
+  } catch {
+    return { kind: "blocked" };
+  }
+  // A `*` in the host would turn the request into a wildcard: one literal host, or nothing.
+  if ((url.protocol !== "http:" && url.protocol !== "https:") || url.hostname === "" || url.hostname.includes("*")) {
+    return { kind: "blocked" };
+  }
+  return { kind: "page", tabId: tab.id, pattern: `${url.protocol}//${url.hostname}/*` };
 }
 
 /** The first `limit` characters of `value`, never ending on half a surrogate pair. */

@@ -1,14 +1,17 @@
 // The wiring of both documents: DOM and chrome.* only. The rules live in api.js and grab.js.
 //
-// app.html — the full page, a tab of its own. One flow, two cards sharing one text: ① 抓出文本 →
-// ② 製作影片. One provider, Higgsfield: the account, its model and character reference image, the
-// API credential and the two knobs of a clip live in the settings view, which is this same
-// document with the main view hidden — so nothing typed or running is lost by opening it
-// (`app.html#settings` opens on it). A generation uses the account login when the server holds
-// one, and the credential otherwise. A tab stays open, so a long generation is followed to its end.
+// app.html — the side panel (brief 022): the toolbar icon opens it beside the page being read,
+// and it stays there while that page is scrolled, changed or switched away from. One flow, two
+// cards sharing one text: ① 抓出文本 → ② 製作影片. One provider, Higgsfield: the account, its
+// model and character reference image, the API credential and the two knobs of a clip live in
+// the settings view, which is this same document with the main view hidden — so nothing typed
+// or running is lost by opening it (`app.html#settings` opens on it; Chrome's options entry
+// still opens that in a tab). A generation uses the account login when the server holds one,
+// and the credential otherwise. The panel stays open, so a long generation is followed to its end.
 //
-// popup.html — the launcher: whether the server answers, whether it holds a login, and two
-// buttons that open the full page. It generates nothing and holds nothing that runs.
+// popup.html — the launcher of before the side panel: whether the server answers, whether it
+// holds a login, and two buttons that open app.html in a tab. The manifest no longer points at
+// it; the file and its code stay where they were.
 import {
   ACCOUNT_MODEL_AUTO,
   AUTH_POLL_MS,
@@ -46,11 +49,14 @@ import {
   logout,
   maskKey,
   modelOptions,
+  pageTarget,
   pollUntilDone,
+  promptMaxFor,
   quoteCredits,
   regenerateScene,
   remoteHost,
   removeCharacter,
+  sceneCharsFor,
   splitLazy,
   startLogin,
   stitchBatch,
@@ -85,12 +91,13 @@ const KEY_ID = "higgsfieldKey";
 /** The model a generation by login asks for: `auto`, or one of the account's own list. */
 const MODEL_ID = "higgsfieldModel";
 /**
- * The tab the launcher was last opened on — the page being read. Kept in `chrome.storage.local`
- * as a tab id and nothing else: the full page is a tab of its own, so "the active tab" is no
- * longer the page to grab from.
+ * The tab the launcher was last opened on, kept in `chrome.storage.local` as a tab id and
+ * nothing else. Since the side panel (brief 022) the page to grab from is the tab beside the
+ * panel, found by asking Chrome; this is only what is tried when there is no such tab —
+ * app.html opened as a tab of its own, where the active tab is app.html itself.
  */
 const SOURCE_TAB_KEY = "sourceTab";
-/** Which document this is: popup.html says `data-page="launcher"`; app.html, the full page, says nothing. */
+/** Which document this is: popup.html says `data-page="launcher"`; app.html, the side panel, says nothing. */
 const LAUNCHER = document.body?.dataset?.page === "launcher";
 
 const $ = (id) => document.getElementById(id);
@@ -323,6 +330,51 @@ function showCharacter(status) {
   }
 }
 
+/**
+ * The account's model list as it was last read (`refreshTools`, `planPromptMax`) — where the
+ * prompt limit of the chosen model comes from. `undefined` when there is none to go by: no
+ * login, a server without the route, a list that could not be read.
+ */
+let accountModelList;
+
+/** The longest prompt the chosen model takes (`auto`: see `promptMaxFor`), or `undefined` when the list does not say. */
+function chosenPromptMax() {
+  return promptMaxFor(accountModelList, $(MODEL_ID).value || ACCOUNT_MODEL_AUTO);
+}
+
+/** Under the model select: how many models were loaded, whether the chosen one is among them, and — when it says — how long its prompt may be. */
+function showModelNote() {
+  const models = accountModelList;
+  if (!models) {
+    return;
+  }
+  const chosen = $(MODEL_ID).value || ACCOUNT_MODEL_AUTO;
+  const listed = chosen === ACCOUNT_MODEL_AUTO || models.some((model) => model.id === chosen);
+  const promptMax = chosenPromptMax();
+  const chars = sceneCharsFor(promptMax);
+  const cap = chars === undefined ? "" : `這個模型的 prompt 上限是 ${promptMax} 字：分鏡每段會盡量排滿 ${chars} 字（已扣掉固定的鏡頭描述）。`;
+  show(
+    $(`${MODEL_ID}Note`),
+    listed ? `已載入 ${models.length} 個影片模型。${cap}` : `已載入 ${models.length} 個影片模型；目前選的 ${chosen} 不在清單裡，生成時會被拒絕：請重新選擇。`,
+    !listed,
+  );
+}
+
+/**
+ * The prompt limit to plan by, asked for when a plan is made: the server is asked for the
+ * account's models (it keeps the list, so Higgsfield is not asked again each time) and the
+ * chosen model's limit is read from it. Without a login the server refuses and there is no
+ * limit — the plan is cut as it always was. The settings need not have been opened for this.
+ */
+async function planPromptMax() {
+  try {
+    accountModelList = await accountModels(serverUrl());
+  } catch {
+    accountModelList = undefined; // not logged in, an older server, no server: nothing to go by
+  }
+  return chosenPromptMax();
+}
+
 /** Logged in (`look` is the account look that found it so): load the account's models, and what it holds of a character image. */
 async function refreshTools(look) {
   const base = serverUrl();
@@ -333,14 +385,15 @@ async function refreshTools(look) {
     if (look !== accountLook) {
       return;
     }
-    const chosen = $(MODEL_ID).value || ACCOUNT_MODEL_AUTO;
     showModels(models);
-    const listed = chosen === ACCOUNT_MODEL_AUTO || models.some((model) => model.id === chosen);
-    show(note, listed ? `已載入 ${models.length} 個影片模型。` : `已載入 ${models.length} 個影片模型；目前選的 ${chosen} 不在清單裡，生成時會被拒絕：請重新選擇。`, !listed);
+    // Remembered: the chosen model's prompt limit is what the next scene plan is sized by.
+    accountModelList = models;
+    showModelNote();
   } catch (err) {
     if (look !== accountLook) {
       return;
     }
+    accountModelList = undefined;
     show(note, err?.status === 404 ? "這個 server 還不支援選擇模型（請更新 server）" : `讀不到模型清單：${message(err)}`, true);
   }
   try {
@@ -357,6 +410,7 @@ async function refreshTools(look) {
 
 /** Not logged in: the server holds no model list and no character image for anyone. */
 function forgetTools() {
+  accountModelList = undefined;
   show($(`${MODEL_ID}Note`), "登入後，開啟設定時會載入這個帳號可以用的影片模型。");
   $("characterFile").disabled = true;
   showCharacter({ present: false });
@@ -507,12 +561,12 @@ async function checkHealth() {
 }
 
 /**
- * A server that is not this machine needs Chrome's leave. The manifest asks for other hosts
- * only as an optional permission; this requests it for the one host in the Server URL — and
- * has to run inside a click, which is why 檢查連線 does it. Resolves to whether it was granted.
+ * Ask Chrome for one host: `pattern` is a host permission the manifest lists only as optional,
+ * or `""` when there is nothing to ask. Chrome answers at once when the host was allowed
+ * before, and asks the user otherwise — which it only does inside a click. Resolves to whether
+ * the host may be reached.
  */
-async function allowServerHost() {
-  const pattern = hostPattern(serverUrl());
+async function allowHost(pattern) {
   if (pattern === "" || !chrome.permissions?.request) {
     return true;
   }
@@ -523,17 +577,74 @@ async function allowServerHost() {
   }
 }
 
+/**
+ * A server that is not this machine needs Chrome's leave. The manifest asks for other hosts
+ * only as an optional permission; this requests it for the one host in the Server URL — and
+ * has to run inside a click, which is why 檢查連線 does it. Resolves to whether it was granted.
+ */
+function allowServerHost() {
+  return allowHost(hostPattern(serverUrl()));
+}
+
 // ---- ① 抓出文本 ------------------------------------------------------------------------------
 
 const NO_SOURCE_TAB = "找不到要抓取的頁面：請切到那個頁面，按一下工具列的 ViVid 圖示，再回到這裡抓取";
 
+const PAGE_NOT_ALLOWED = "Chrome 沒有允許 ViVid 讀取這個網站：請再按一次抓取，並在 Chrome 的詢問視窗按「允許」";
+
+/** The tab beside the panel, as Chrome last described it: the page to grab from. `undefined` until it is known, or when there is none. */
+let pageTab;
+/** Bumped by every look for that tab, so an answer that comes back late does not overwrite a newer one. */
+let pageLook = 0;
+
 /**
- * Run `grabPageText(limit)` in the page being read. Resolves to the text; throws when there is none.
- * This page is a tab of its own, so the page to grab from is the one the launcher was last opened
- * on (`SOURCE_TAB_KEY`): opening it there is what lets Chrome hand that tab to the extension, until
- * the tab moves on to another page or is closed.
+ * Ask Chrome which tab is the active one of this window — for the side panel, the page it sits
+ * beside. The one place the tabs are asked about; resolves to that tab, or `undefined`.
  */
-async function grabFromTab(limit) {
+async function findPageTab() {
+  const look = (pageLook += 1);
+  let tab;
+  try {
+    [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  } catch {
+    tab = undefined;
+  }
+  if (look === pageLook) {
+    pageTab = tab;
+  }
+  return tab;
+}
+
+/** Keep `pageTab` current while the panel is open: another tab was switched to, or the tab went to another page. */
+function followPageTab() {
+  findPageTab();
+  chrome.tabs.onActivated?.addListener(() => findPageTab());
+  chrome.tabs.onUpdated?.addListener((_tabId, change) => {
+    if (change?.url !== undefined || change?.status === "complete") {
+      findPageTab();
+    }
+  });
+}
+
+/**
+ * The id of the tab to run the grab in. The tab beside the panel when it is a web page — after
+ * Chrome was asked for that page's host, which the panel has no other leave for (`activeTab`
+ * is only granted to a click on the icon itself). A tab no script can be run in is no page to
+ * grab from. With no such tab at all — app.html in a tab of its own — the tab an earlier
+ * version noted (`SOURCE_TAB_KEY`) is tried instead.
+ */
+async function grabTabId() {
+  // The tab as it was last seen comes first: asking for a host has to happen inside the click.
+  const target = pageTarget(pageTab ?? (await findPageTab()), chrome.runtime.getURL(""));
+  if (target.kind === "page") {
+    if (!(await allowHost(target.pattern))) {
+      throw new Error(PAGE_NOT_ALLOWED);
+    }
+    return target.tabId;
+  }
+  if (target.kind === "blocked") {
+    throw new Error(NO_SOURCE_TAB);
+  }
   let tabId;
   try {
     ({ [SOURCE_TAB_KEY]: tabId } = await chrome.storage.local.get([SOURCE_TAB_KEY]));
@@ -543,6 +654,12 @@ async function grabFromTab(limit) {
   if (typeof tabId !== "number") {
     throw new Error(NO_SOURCE_TAB);
   }
+  return tabId;
+}
+
+/** Run `grabPageText(limit)` in the page being read (`grabTabId`). Resolves to the text; throws when there is none. */
+async function grabFromTab(limit) {
+  const tabId = await grabTabId();
   let results;
   try {
     results = await chrome.scripting.executeScript({ target: { tabId }, func: grabPageText, args: [limit] });
@@ -1009,7 +1126,10 @@ async function makePlan() {
     throw new Error(`文字有 ${text.length} 字，超過上限 ${MAX_SPLIT_CHARS} 字`);
   }
   show($("chapterStatus"), "產生分鏡中…");
-  const plan = await splitLazy(serverUrl(), buildLazySplitBody(text));
+  // The chosen model's own prompt limit, when it reports one: each scene is filled up to it.
+  const promptMax = await planPromptMax();
+  const body = buildLazySplitBody(text, promptMax);
+  const plan = await splitLazy(serverUrl(), body);
   const scenes = [];
   for (const scene of plan.scenes) {
     if (scene && typeof scene.prompt === "string" && scene.prompt.trim() !== "") {
@@ -1031,7 +1151,8 @@ async function makePlan() {
   renderPlan();
   // A plan stops at its last scene: text that went on after it is in no scene, and the user is told.
   const cut = plan.truncated === true ? `一次最多 ${LAZY_PLAN_SCENES} 段：文字比較長，後面的部分沒有排進分鏡（可以分次貼上）。` : "";
-  show($("chapterStatus"), `分鏡好了：確認段數和費用說明後按「開始生成」。要改內容可以展開「分鏡」。${cut}`);
+  const sized = body.charsPerScene === undefined ? "" : `每段依模型的 prompt 上限（${promptMax} 字）盡量排滿，最多 ${body.charsPerScene} 字原文。`;
+  show($("chapterStatus"), `分鏡好了：確認段數和費用說明後按「開始生成」。要改內容可以展開「分鏡」。${sized}${cut}`);
 }
 
 /** 開始生成: one `POST /batches` for the whole plan, then watch it through to the stitched video. */
@@ -1318,7 +1439,7 @@ function refreshMain() {
   updateChapter();
 }
 
-/** app.html: wire the two cards and the settings, bring back what was saved, pick up what was running. */
+/** app.html, the side panel: wire the two cards and the settings, bring back what was saved, pick up what was running. */
 async function startApp() {
   for (const key of PERSISTED) {
     const input = $(key);
@@ -1350,7 +1471,9 @@ async function startApp() {
   $("characterRemove").addEventListener("click", removeCharacterFile);
   $(KEY_ID).addEventListener("input", updateKeys);
   $(`${KEY_ID}Clear`).addEventListener("click", clearKey);
+  $(MODEL_ID).addEventListener("change", showModelNote);
 
+  followPageTab();
   $("mainText").addEventListener("input", textChanged);
   $("grabFull").addEventListener("click", () => grab($("grabFull"), FULL_GRAB_CHARS));
   $("grab").addEventListener("click", () => grab($("grab"), SINGLE_CHARS));
@@ -1379,20 +1502,18 @@ async function startApp() {
 }
 
 /**
- * popup.html: the launcher. It says whether the server answers and whether it holds a login,
- * and opens the full page — on the two cards, or (⚙) on the settings. It also notes which tab
- * it was opened on: that is the page the full page grabs text from.
+ * popup.html: the launcher (no longer what the toolbar icon opens — brief 022). It says whether
+ * the server answers and whether it holds a login, and opens app.html in a tab — on the two
+ * cards, or (⚙) on the settings. It also notes which tab it was opened on: what app.html, in a
+ * tab of its own, falls back to when it grabs text.
  */
 async function startLauncher() {
   $("openApp").addEventListener("click", () => openTab(chrome.runtime.getURL("app.html")));
   $("openSettings").addEventListener("click", () => openTab(chrome.runtime.getURL("app.html#settings")));
-  try {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (typeof tab?.id === "number") {
-      storeSet(SOURCE_TAB_KEY, tab.id);
-    }
-  } catch {
-    // No tab to note: the full page says what to do when it is asked to grab.
+  // No tab to note: app.html says what to do when it is asked to grab.
+  const tab = await findPageTab();
+  if (typeof tab?.id === "number") {
+    storeSet(SOURCE_TAB_KEY, tab.id);
   }
   let base = DEFAULT_SERVER_URL;
   try {

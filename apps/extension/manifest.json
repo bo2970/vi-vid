@@ -4,13 +4,19 @@
   "version": "0.0.1",
   "description": "Turn the text you are reading into a video.",
   "action": {
-    "default_popup": "popup.html"
+    "default_title": "ViVid"
+  },
+  "side_panel": {
+    "default_path": "app.html"
+  },
+  "background": {
+    "service_worker": "background.js"
   },
   "options_ui": {
     "page": "app.html#settings",
     "open_in_tab": true
   },
-  "permissions": ["storage", "activeTab", "scripting"],
+  "permissions": ["storage", "activeTab", "scripting", "sidePanel", "tabs"],
   "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],
-  "optional_host_permissions": ["http://*/*"]
+  "optional_host_permissions": ["http://*/*", "https://*/*"]
 }
