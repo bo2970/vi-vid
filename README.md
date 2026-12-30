@@ -103,7 +103,12 @@ The full-chapter pipeline — split the text into scenes, generate one clip per 
 - `POST /split-lazy` `{text, maxScenes?, charsPerScene?}` → the same `{style, scenes: [{title, prompt}]}`,
   made **without an LLM**: no key is read, nothing is called, nothing leaves the server. The
   text is cut into chunks of at most `charsPerScene` characters (default 240 — about one
-  5-second clip of Chinese prose; 40–2000 allowed) and each chunk is one scene. `maxScenes` is
+  5-second clip of Chinese prose; 40–52 000 allowed, the ceiling being the longest prompt any
+  model in Higgsfield's published docs takes) and each chunk is one scene. Since brief 022 a
+  chunk is **filled before the next one opens**, so a larger `charsPerScene` means fewer,
+  fuller scenes; a caller that must keep a whole prompt under a limit asks for
+  `limit − 185` (`LAZY_PROMPT_OVERHEAD`: the blank line and the shot description appended to
+  every scene). `maxScenes` is
   any positive integer, but a plan never has more than **24** scenes; text after the last
   scene is in no scene. `style` is always `""`. `400` for empty or blank text, text that is
   nothing but markup, or numbers out of range. See "Scene plans" below.
@@ -173,8 +178,11 @@ below). Served like generation by login: to the extension, the server's own page
 on this machine; `403` to anyone else, `401 {"error": "請先登入 Higgsfield"}` without a login,
 `502` with Higgsfield's reason when a tool refuses:
 
-- `GET /mcp/models` → `{default: "auto", models: [{id, purpose}]}`: the account's video models
-  (`models_explore`), read once per login and again after 5 minutes at most.
+- `GET /mcp/models` → `{default: "auto", models: [{id, purpose, promptMax?}]}`: the account's
+  video models (`models_explore`), read once per login and again after 5 minutes at most.
+  `promptMax` (brief 022) is the longest prompt the model takes, in characters — the `max` of
+  the entry named `prompt` in that model's `parameters[]`; a model that reports none has no
+  such field. Same list, same cache: no extra call to Higgsfield.
 - `POST /quote` `{scenes, account?}` → `{credits, scenes}`: what generating these scenes would
   cost, in Higgsfield credits (`estimate_video_cost`). Submits nothing.
 - `GET /credits` → `{credits}`: what the account has left (`balance`).
@@ -212,16 +220,21 @@ ffmpeg skip themselves when it is missing.
 
 ## `apps/extension`
 
-A Chrome MV3 extension (plain `.js`, no build step). Since brief 020 the toolbar popup
-(`popup.html`) is a **launcher**: it says whether the server answers and whether it holds a
-Higgsfield login, and has two buttons — 「開啟完整介面」 and ⚙. Both open **the full page**
-(`app.html`, a tab of its own; ⚙ opens it on the settings, `app.html#settings`, which is also
-the extension's options page). A generation runs in that tab, so closing the popup does not
-interrupt it. Where the text below says "the popup", it now means that page: one flow of two
-steps that share one text, with everything else behind the gear:
+A Chrome MV3 extension (plain `.js`, no build step). Since brief 022 the toolbar icon opens
+ViVid in **Chrome's side panel** (`app.html`), beside the page you are reading — click the
+icon again to close it. The panel stays open while you scroll, change chapter or switch tabs,
+and a generation is followed to its end for as long as it is open. ⚙ in the panel swaps to
+the settings (the same document; `app.html#settings`, also the extension's options page,
+opens on them in a tab). There is no toolbar popup any more: `popup.html`, the launcher of
+brief 020, is still a file of the extension but nothing points at it. Where the text below
+says "the popup", it means the panel: one flow of two steps that share one text, with
+everything else behind the gear — see "The side panel, and scenes sized by the model" below.
 
-1. **抓出文本** — the page that is grabbed is the one you were on when you last clicked the
-   ViVid toolbar icon (the full page is a tab itself, so it cannot mean "the current tab").
+1. **抓出文本** — the page that is grabbed is the tab beside the panel: the active tab of the
+   window, looked up again whenever you switch tabs or the tab goes to another address. The
+   first grab from a site makes Chrome ask whether ViVid may read that site (that one host;
+   nothing is granted up front). Chrome's own pages (`chrome://…`), files and other
+   extensions' pages cannot be read — the panel says 「找不到要抓取的頁面」.
    "抓取全章" puts the page's text into the box (the selection if there is one,
    else the article, else the best text container, else the page body — cut at 50 000
    characters); "抓取頁面文字" takes the first 2000 only. Paragraph breaks are kept. Or paste
@@ -289,7 +302,7 @@ Setting it up:
 2. Open `chrome://extensions`, switch on **Developer mode**, click **Load unpacked** and pick
    the `apps/extension` folder. (Updating: replace the files in that same folder and reload —
    an unpacked extension's id, and with it everything it stored, follows the folder path.)
-3. Click the ViVid toolbar button, then the gear. **設定** holds, in this order:
+3. Click the ViVid toolbar button (the side panel opens), then the gear. **設定** holds, in this order:
    - the server URL and "檢查連線" (the check also runs every time the popup opens; the main
      view only shows a red bar when it fails);
    - **Higgsfield 帳號** — the status (`尚未登入` / `已登入`), **用 Higgsfield 登入** and **登出**.
@@ -352,13 +365,15 @@ What it does — `apps/server/src/lazy-split.ts`, mechanical on purpose:
   break), `<script>` / `<style>` blocks and comments with their content, character references
   (`&nbsp;`, `&#x3002;`), zero-width and control characters, stray spacing. The words are not
   touched.
-- **Cuts** the text into chunks of at most 240 characters. A chunk ends at a paragraph break
-  (a blank line) when it can; inside a paragraph, after a sentence (`。！？!?`, a full stop
-  that ends a sentence, or a line break); a sentence is only cut when it is longer than a
-  whole chunk — then after a comma if there is one in reach, else at the limit. A chunk that
-  would be tiny (under 40 characters — a heading, a one-word line of dialogue) is merged into
-  the text that follows; it stands alone only when the very next sentence does not fit beside
-  it, or when it is the end of the text.
+- **Cuts** the text into chunks of at most `charsPerScene` characters — 240 unless the caller
+  says otherwise; the panel asks for the chosen model's prompt limit less the shot description
+  when Higgsfield reports one (brief 022, below). **A chunk is filled before the next one
+  opens**: it takes whole paragraphs while they fit, then single sentences, and closes only
+  when the very next sentence would not fit — always after a sentence (`。！？!?`, a full stop
+  that ends a sentence, or a line break). A paragraph break is such a boundary and no more: it
+  does not close a chunk that has room. So a short text is one scene, a short tail joins the
+  scene before it, and nothing is padded out to a count. A sentence is only cut when it is
+  longer than a whole chunk — then after a comma if there is one in reach, else at the limit.
 - **Makes one scene per chunk**: the prompt is the chunk as written, a blank line, and one
   fixed sentence — a cinematic 5-second shot, one take, slow camera move, natural light, no
   subtitles or on-screen text. The title is the start of the chunk's first line. **The source
@@ -370,8 +385,12 @@ What that means in practice:
   a recurring character, and inner monologue becomes a prompt like any other line. (The LLM
   split, `/split`, does those things; it is retained in the server and not offered by the
   popup.) Every prompt can be edited before "開始生成".
-- **Length.** The popup makes plans of at most **20 scenes** — what one batch takes — so about
-  the first 4 800 characters at most, usually less because chunks end on sentence boundaries.
+- **Length.** The popup makes plans of at most **20 scenes** — what one batch takes. How much
+  text that is depends on the scene size: about the first 4 800 characters at 240 a scene
+  (no login, or a model that reports no prompt limit), and 20 × (limit − 185) when the chosen
+  model reports one — a whole chapter in a handful of scenes for a model that takes 2 000
+  characters or more. The clip length is not changed by any of this: it stays the 每段秒數 of
+  the settings (5 s by default), so a fuller scene is more text behind the same seconds.
   When the text goes on after the 20th scene the popup says so
   (`一次最多 20 段：…後面的部分沒有排進分鏡`); paste the rest as a second run. The
   route itself allows 24 (`maxScenes`), which is more than `POST /batches` accepts in one
@@ -663,7 +682,8 @@ and give every clip the same character image.**
 
 **Using it**
 
-1. Click the ViVid icon on the page you are reading, then 「開啟完整介面」.
+1. Click the ViVid icon on the page you are reading: the side panel opens beside it (brief 022;
+   until then the icon opened a launcher with a 「開啟完整介面」 button).
 2. ⚙ → log in (brief 017). Under the account, two things appear:
    - **模型** — `auto`, or one of the account's video models with what it is for.
    - **角色參考圖** — choose one image (`image/*`, at most 10 MB). 「生成時使用角色參考圖」
@@ -726,6 +746,60 @@ For developers: `HiggsfieldMcpProvider` gained `submitBatch(requests)`, `listMod
 `estimateCredits(request)`, `balance()` and `uploadImage(bytes, contentType)` — none of them
 part of the `VideoProvider` contract (`types.ts` is unchanged). `createServer({
 modelListTtlMs })` sets how long the model list is trusted (tests use `0`).
+
+## The side panel, and scenes sized by the model (brief 022)
+
+**The icon opens ViVid beside the page — like Claude in Chrome — and a scene holds as much
+text as the chosen Higgsfield model's prompt takes.**
+
+> **Not run in a real Chrome, and not against the real service.** The tests drive `popup.js`
+> and `background.js` on stand-ins for the DOM and `chrome.*`; no browser was opened, no
+> `models_explore` was called and no credit was spent. Whether the icon really opens the
+> panel, whether Chrome's permission prompt appears from the panel's click, how the page looks
+> at panel width, and what `promptMax` each real model reports are for the orchestrator's
+> browser check — see the run report (`docs/briefs/022-side-panel-fuller-scenes-report.md`).
+
+**The panel**
+
+- `manifest.json`: `side_panel.default_path` is `app.html`; the action has no `default_popup`;
+  the permissions gain `sidePanel` and `tabs`; `background.js` is the service worker. All the
+  worker does is `chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true })` — when
+  it starts, on install and on browser start. No request, no storage, no message.
+- `app.html` is the same document it was as the full page — same ids, same storage keys, same
+  `popup.js` — with one `@media (max-width: 480px)` block: one column, rows that wrap, fields
+  that cannot be wider than the panel, a taller text area. Opened in a tab (the options
+  entry) it is laid out as before.
+- **Which page is read.** The panel asks Chrome for the active tab of its window
+  (`chrome.tabs.query({active: true, currentWindow: true})`) when it loads and on
+  `tabs.onActivated` / `tabs.onUpdated`. `activeTab` is not relied on — Chrome grants it only
+  for a click on the icon itself, not for a click inside the panel. Instead, before
+  `chrome.scripting.executeScript`, the panel requests the optional host permission for that
+  tab's own host (`https://novel.example/*` — never a wildcard), which is why
+  `optional_host_permissions` now lists `https://*/*` beside `http://*/*`. Chrome asks the
+  user once per site; refused, nothing is run and the panel says
+  「Chrome 沒有允許 ViVid 讀取這個網站…」. A tab that cannot be scripted (`chrome://`, `file://`,
+  another extension) gives the old 「找不到要抓取的頁面」 message.
+- The tab the launcher used to note (`sourceTab`) is a fallback only: it is read when there is
+  no page beside the panel at all — `app.html` opened in a tab of its own.
+
+**Scene size**
+
+- When a plan is made the panel asks the server for the account's models (`GET /mcp/models`,
+  answered from the server's 5-minute cache) and takes the chosen model's `promptMax`.
+  `POST /split-lazy` then carries `charsPerScene: promptMax − 185` — 185 being the blank line
+  and the shot description the server appends to every scene, so the finished prompt is never
+  over the model's limit. Nothing is typed and nothing is hardcoded: a model that takes 2 000
+  characters gets scenes of 1 815, one that takes 10 000 gets 9 815, one that takes 800 gets 615.
+- **`auto`** has no one model — Higgsfield picks. The panel then uses the **smallest** limit
+  any listed model reports, so the prompt fits whichever is picked (or the limit of an entry
+  named `auto`, if the list has one).
+- **No limit, no change.** Not logged in, a server without the route, a model that reports no
+  `max` for its prompt: `charsPerScene` is not sent at all and the server keeps its 240.
+- The settings say what applies under the model select
+  (`這個模型的 prompt 上限是 2000 字：分鏡每段會盡量排滿 1815 字…`), and so does the plan
+  (`每段依模型的 prompt 上限（2000 字）盡量排滿…`).
+- Unchanged: 每段秒數 (5 s by default), the 20-scene plan and its
+  `一次最多 20 段…` warning, `/batches`, credits, 重生 and 全部重生.
 
 ## Zero keys: everything on one DGX Spark
 

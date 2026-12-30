@@ -3,6 +3,57 @@
 Product and design calls for ViVid, newest first. The owner makes these calls; agents record
 them here so briefs can cite them.
 
+## 2026-12-30 — ViVid lives in Chrome's side panel; a scene is sized by the model's own prompt limit (brief 022)
+
+Owner decisions, verbatim: 「我說的分頁是 group 那種（像是 claude in chrome 插件的效果）」 — the
+**side panel**, beside the page; the full tab of brief 020 was a misreading and is replaced.
+And 「一定是切20段嗎？應該是看內容判斷要幾段吧？盡量每段都塞滿上限連貫性比較好？」, corrected
+mid-run to: it is about the **generation input character cap, not seconds**, and
+「要看higgsfield的上限吧」 — read the cap from Higgsfield, do not hardcode the 2000 of his
+example. Frozen in the brief:
+
+- **Side panel.** `side_panel.default_path: app.html`, permissions `sidePanel` and `tabs`, no
+  `action.default_popup`, a service worker whose only job is
+  `setPanelBehavior({openPanelOnActionClick: true})`. `app.html` keeps its ids and storage
+  keys and gets narrow-panel CSS. `popup.html` stays as an unreferenced file. No tab-group code.
+- **The page to read is the active tab, by host permission — not `activeTab`.** The panel
+  queries the active tab (on load, `tabs.onActivated`, `tabs.onUpdated`) and requests the
+  optional host permission for that tab's origin before scripting it. `sourceTab` is a
+  fallback only.
+- **The cap comes from `models_explore`.** `promptMax` = the `max` of the model's `prompt`
+  parameter; `GET /mcp/models` passes it on; the panel sends
+  `charsPerScene = promptMax − (what is appended to every scene)`. No metadata or no login →
+  nothing is sent and the server keeps 240. `charsPerScene` may now be up to 52 000.
+- **Scenes are filled before the next one opens** (`chunkText`); short text is not padded.
+- **Unchanged on purpose:** the clip length (5 s default), the 20-scene plan and its warning,
+  one `POST /batches`, credits, bulk retry. No automatic multi-batch.
+
+Calls the coding agent made where the brief was silent or could not be followed to the letter
+(for the owner to confirm or overturn — details in the brief 022 run report):
+
+- **`auto` uses the smallest listed limit.** The brief says "`auto` → the default's", but the
+  server's default *is* `auto` — Higgsfield picks the model, so there is no one limit to read.
+  The panel takes the smallest `promptMax` any listed model reports (a prompt that fits it
+  fits whichever is picked), or the limit of a list entry named `auto` if there is one. With
+  an 800-character model in the account's list, `auto` therefore plans 615-character scenes;
+  picking a model by name is how to get its own, larger limit.
+- **185 is subtracted, not 183.** The brief says `promptMax − LAZY_SHOT_SUFFIX.length`; the
+  server also puts a blank line (2 characters) between the text and the suffix, so sizing by
+  the suffix alone leaves a full prompt 2 over the cap (pinned by a server test). The panel
+  subtracts `LAZY_PROMPT_OVERHEAD` (185).
+- **The limit is read when a plan is made, not only when the settings are opened.** One
+  `GET /mcp/models` goes out before each `POST /split-lazy` (the server answers from its
+  5-minute cache), so a plan made without ever opening the settings is still sized — and the
+  first plan after a logout is not sized by a stale list.
+- **`https://*/*` joined the optional host permissions.** Requesting a page's own host needs
+  it listed as optional; before, only `http://*/*` was (for a remote server). Nothing is
+  granted up front: `host_permissions` is still this machine only.
+- **`activeTab` stays in the manifest** although the panel does not use it: the brief did not
+  ask for its removal and the unreferenced launcher code was written against it.
+- **A paragraph break no longer closes a scene that has room.** A consequence of "fill before
+  the next opens": a short heading (`第2幕。`) can end the scene before it instead of opening
+  its own. Flagged as a follow-up in the report rather than changed.
+
 ## 2026-12-30 — The popup is a launcher; the full page holds the flow and the login's tools (brief 020)
 
 Owner decision, verbatim: 「一次做完吧」 — the full-page shell and the Higgsfield tool controls
