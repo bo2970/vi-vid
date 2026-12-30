@@ -2,11 +2,14 @@
 
 ## Owner decision
 
-「要不要試試不要多管閒事去分鏡，直接全文送進higgsfield…」 → chose **Higgsfield Studio full
-flow**: full text into a Studio project; Higgsfield writes the scenes and the character bible;
-the owner finishes generation in Higgsfield's Studio UI. This is an additional mode, not a removal
-of the existing WebGPU/local paths — the owner can pick either. Our 1.5B model keeps failing to
-extract all characters, so Studio owns that job from now on in this mode.
+「複雜的UI也都去掉吧…什麼本機LLM的…用不到的都砍」 → **Studio is the only product UI path.**
+Keep the plumbing in code (tests, adapters, routes); remove the controls from the panel: the engine
+selector, the whole WebGPU path, the local-LLM fields/notes, the model dropdown, credits/quote
+display, the global character-reference upload, 快速單支, the editable scene plan, duration/
+resolution, 重生/全部重生, our batch progress and stitch/download player. The user grabs text,
+hands it to Studio, reviews its characters/episodes, opens Studio to generate and downloads there.
+Settings keep only Server URL and Higgsfield login/logout (plus health status). This is an
+additional mode in code but the only one on screen.
 
 Live tool facts (owner's `/mcp/tools` artifact; never guess):
 - `list_workspaces()` → workspaces with `is_selected`.
@@ -37,11 +40,15 @@ Live tool facts (owner's `/mcp/tools` artifact; never guess):
     what it will create, then apply only with `confirm:true`; no auto-apply, no auto-purchase.
   All three store no text on disk; project ids stay in memory with the login and are cleared on
   logout/relogin.
-- **UI**: a third choice in the existing engine selector: 「Higgsfield Studio（全文）」. In this
-  mode 製作影片 calls `/studio/start` with the full text, shows progress and the resulting
-  character list + episode list for review, a 「在 Studio 開啟」 link (`studioUrl`), and an
-  explicit 「套用分鏡」 button that calls `/studio/apply`. Generation itself is finished in
-  Higgsfield's Studio UI — say so plainly in the copy. Existing WebGPU/local paths stay usable.
+- **UI (simplified)**: `app.html` has only ① 抓出文本, ② 製作影片 with one button
+  「交給 Higgsfield Studio（全文）」, the Studio progress/status line, the returned character and
+  episode lists for review, 「在 Studio 開啟」 (`studioUrl`) and an explicit 「套用分鏡」 button
+  that calls `/studio/apply`. Generation and download happen in Higgsfield's Studio UI — say so
+  plainly in the copy. There is no engine selector, no WebGPU/local-LLM controls, no model or
+  credits display, no global character image field, no 快速單支, no editable scene list, no
+  duration/resolution, no 重生, no batch progress/player. Settings keep Server URL and login.
+  Keep the underlying code/tests for the removed paths intact but unreachable from the panel;
+  do not delete routes or adapter methods just because their UI is gone.
 - **Scope boundary**: do NOT try to drive Studio's internal scene-generation UI through
   `use_higgsfield` in this brief — that tool's action/page vocabulary needs a live account to
   discover. Record it in the report as the next milestone. Do not change `/batches`, credits,
@@ -63,8 +70,9 @@ Live tool facts (owner's `/mcp/tools` artifact; never guess):
   2. Tests with the project's hermetic MCP fakes: exact tool names/argument shapes above;
      selected workspace only; full text written unchanged; idempotency key stable on retry;
      breakdown polled to ready/failed with characters/episodes parsed; apply requires confirm and
-     uses `apply_preview` first; routes refuse non-account callers and clear on logout; selector
-     shows the third mode and does not call the WebGPU/split paths in Studio mode.
+     uses `apply_preview` first; routes refuse non-account callers and clear on logout;     the panel has no `#splitEngine` / `#llmBaseUrl` / `#characterFile` / `#quickSingle` / `#startBatch` controls
+     remain in `app.html`; 製作影片 posts the full text to `/studio/start` and never calls
+     `/split`, `/split-lazy` or the WebGPU host; apply needs confirm.
   3. Orchestrator: browser check of the panel with a stubbed server, no live Studio call.
   4. README + decisions + report with EXPECTED vs SAW and unverifiable fields (real Studio
      breakdown, real generation, credits).
