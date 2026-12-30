@@ -344,6 +344,37 @@ let accountTimer;
 let accountLook = 0;
 /** While a login is under way in another tab: when the settings stop looking for it to finish. */
 let accountWaitUntil = 0;
+/** The OAuth window we opened (negative id = a tab, when the windows API is not there). */
+let loginWindowId = 0;
+
+/** OAuth needs a browser page, but it need not leave one for the owner to close: a small popup
+ *  window is removed as soon as `/auth/status` reports the login landed. */
+async function openLogin(url) {
+  if (typeof chrome.windows?.create === "function") {
+    const window = await chrome.windows.create({ url, type: "popup", width: 520, height: 760, focused: true });
+    loginWindowId = typeof window?.id === "number" ? window.id : 0;
+    return;
+  }
+  const tab = await chrome.tabs.create({ url });
+  loginWindowId = typeof tab?.id === "number" ? -tab.id - 1 : 0;
+}
+
+async function closeLoginWindow() {
+  const id = loginWindowId;
+  loginWindowId = 0;
+  if (id === 0) {
+    return;
+  }
+  try {
+    if (id < 0) {
+      await chrome.tabs.remove(-id - 1);
+    } else if (typeof chrome.windows?.remove === "function") {
+      await chrome.windows.remove(id);
+    }
+  } catch {
+    // The owner closed it already — the login itself is unaffected.
+  }
+}
 
 /**
  * Show whether the server holds a Higgsfield login. While one is being made in another tab,
@@ -373,7 +404,10 @@ async function refreshAccount() {
     return;
   }
   const waiting = !status.authenticated && Date.now() < accountWaitUntil;
-  show(out, waiting ? "等待登入完成…（請在新分頁完成 Higgsfield 的授權）" : describeAccount(status));
+  show(out, waiting ? "等待登入完成…（請在彈出的視窗完成 Higgsfield 授權，完成後會自動關閉）" : describeAccount(status));
+  if (status.authenticated) {
+    await closeLoginWindow();
+  }
   $("accountLogin").hidden = status.authenticated;
   $("accountLogout").hidden = !status.authenticated;
   if (status.authenticated) {
@@ -550,9 +584,9 @@ async function loginAccount() {
       show(out, problem, true);
       return;
     }
-    await openTab(url);
+    await openLogin(url);
     accountWaitUntil = Date.now() + AUTH_WAIT_MS;
-    show(out, "等待登入完成…（請在新分頁完成 Higgsfield 的授權）");
+    show(out, "等待登入完成…（請在彈出的視窗完成 Higgsfield 授權，完成後會自動關閉）");
     accountTimer = setTimeout(refreshAccount, AUTH_POLL_MS);
   } catch (err) {
     show(out, `無法開始登入：${message(err)}`, true);

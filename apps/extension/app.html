@@ -127,7 +127,7 @@
       <button id="accountLogin" type="button">用 Higgsfield 登入</button>
       <button id="accountLogout" type="button" hidden>登出</button>
     </div>
-    <div id="accountNote" class="note">登入會在新分頁開啟 Higgsfield 的授權頁；完成後回到這裡，狀態會變成「已登入」。已登入時，按「交給 Higgsfield Studio（全文）」就會用這個帳號建立 Studio 專案。登入資料（token）只放在 Server URL 那台 server 的記憶體裡：不會進到瀏覽器，也不會寫進磁碟，server 重新啟動後要重新登入；登出、重新登入或 server 重新啟動後，server 也不再記得之前建立的 Studio 專案（專案本身還在 Higgsfield）。只支援和瀏覽器同一台機器上的 server（http://127.0.0.1:8787）。</div>
+    <div id="accountNote" class="note">登入會在彈出的小視窗開啟 Higgsfield 的授權頁；授權完成後視窗會自動關閉，這裡的狀態會變成「已登入」，不用手動切回或關閉。已登入時，按「交給 Higgsfield Studio（全文）」就會用這個帳號建立 Studio 專案。登入資料（token）只放在 Server URL 那台 server 的記憶體裡：不會進到瀏覽器，也不會寫進磁碟，server 重新啟動後要重新登入；登出、重新登入或 server 重新啟動後，server 也不再記得之前建立的 Studio 專案（專案本身還在 Higgsfield）。只支援和瀏覽器同一台機器上的 server（http://127.0.0.1:8787）。</div>
   </div>
 </div>
 <script type="module" src="popup.js"></script>

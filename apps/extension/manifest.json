@@ -16,7 +16,7 @@
     "page": "app.html#settings",
     "open_in_tab": true
   },
-  "permissions": ["storage", "activeTab", "scripting", "sidePanel", "tabs", "offscreen"],
+  "permissions": ["storage", "activeTab", "scripting", "sidePanel", "tabs", "windows", "offscreen"],
   "content_security_policy": {
     "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';"
   },

@@ -1156,7 +1156,7 @@ test("the manifest grants only this machine up front; any other host is optional
   assert.deepEqual(MANIFEST.optional_host_permissions, ["http://*/*", "https://*/*"]);
   // Brief 022: the side panel, and `tabs` — the address of the tab beside it, which is what the host is asked by.
   // Brief 026: and `offscreen` — the document the browser's storyboard model runs in. It grants no host.
-  assert.deepEqual(MANIFEST.permissions, ["storage", "activeTab", "scripting", "sidePanel", "tabs", "offscreen"]);
+  assert.deepEqual(MANIFEST.permissions, ["storage", "activeTab", "scripting", "sidePanel", "tabs", "windows", "offscreen"]);
   assert.equal(MANIFEST.manifest_version, 3);
   assert.equal(JSON.stringify(MANIFEST).includes("<all_urls>"), false);
   assert.equal(Object.hasOwn(MANIFEST, "content_scripts"), false);
@@ -2943,12 +2943,16 @@ test("the settings have a Higgsfield 帳號 block — 狀態, 用 Higgsfield 登
 
   // The wiring: one place opens a tab; the popup knows no authorization host of its own. What that place is
   // handed is the URL the server gave for a login — or, since brief 020, one of the extension's own two pages.
-  assert.equal(POPUP_JS.split("chrome.tabs.create(").length - 1, 1);
+  // One tab opener for Studio/extension pages; login has its own popup-window opener (with a tab fallback).
+  assert.equal(POPUP_JS.split("chrome.tabs.create(").length - 1, 2);
   assert.match(POPUP_JS, /await chrome\.tabs\.create\(\{ url \}\);/);
   assert.match(POPUP_JS, /async function openTab\(url\) \{\n  await chrome\.tabs\.create\(\{ url \}\);\n\}/);
+  assert.match(POPUP_JS, /chrome\.windows\.create\(\{ url, type: "popup", width: 520, height: 760, focused: true \}\)/);
+  assert.match(POPUP_JS, /await openLogin\(url\);/);
+  assert.match(POPUP_JS, /await closeLoginWindow\(\);/);
   assert.deepEqual(
     [...POPUP_JS.matchAll(/openTab\(([^)]*\)?)\)/g)].map(([, argument]) => argument),
-    ["url", "url", "studio.studioUrl", 'chrome.runtime.getURL("app.html")', 'chrome.runtime.getURL("app.html#settings")'],
+    ["url", "studio.studioUrl", 'chrome.runtime.getURL("app.html")', 'chrome.runtime.getURL("app.html#settings")'],
     "the definition, the login's URL, since brief 027 the project's address in Studio, and the two pages of the launcher",
   );
   // That third one is only handed over when it is a plain https address.
@@ -2960,7 +2964,7 @@ test("the settings have a Higgsfield 帳號 block — 狀態, 用 Higgsfield 登
     assert.equal(/access_token|refresh_token|code_verifier|client_secret/i.test(source), false);
   }
   // Opening a tab needs no permission of its own. (The two after `scripting` are the side panel's: brief 022. The last is brief 026's.)
-  assert.deepEqual(MANIFEST.permissions, ["storage", "activeTab", "scripting", "sidePanel", "tabs", "offscreen"]);
+  assert.deepEqual(MANIFEST.permissions, ["storage", "activeTab", "scripting", "sidePanel", "tabs", "windows", "offscreen"]);
   assert.deepEqual(MANIFEST.host_permissions, ["http://127.0.0.1/*", "http://localhost/*"]);
   // Brief 018: Higgsfield is not one option among several — no other is offered.
   assert.equal(DEFAULT_PROVIDER, "higgsfield");
@@ -3723,7 +3727,7 @@ test("brief 022, the manifest: the icon opens the side panel — app.html — an
   assert.equal(JSON.stringify(MANIFEST).includes("popup.html"), false, "nothing in the manifest points at the launcher");
   assert.deepEqual(MANIFEST.side_panel, { default_path: "app.html" });
   assert.deepEqual(MANIFEST.options_ui, { page: "app.html#settings", open_in_tab: true });
-  assert.deepEqual(MANIFEST.permissions, ["storage", "activeTab", "scripting", "sidePanel", "tabs", "offscreen"], "the side panel, and the address of the tab beside it (and, brief 026, the engine's offscreen document)");
+  assert.deepEqual(MANIFEST.permissions, ["storage", "activeTab", "scripting", "sidePanel", "tabs", "windows", "offscreen"], "the side panel, and the address of the tab beside it (and, brief 026, the engine's offscreen document)");
   assert.deepEqual(MANIFEST.host_permissions, ["http://127.0.0.1/*", "http://localhost/*"]);
   assert.deepEqual(MANIFEST.background, { service_worker: "background.js" });
   assert.equal(Object.hasOwn(MANIFEST, "options_page"), false);
