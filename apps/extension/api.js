@@ -664,8 +664,9 @@ export function createStoryboardHost({ gpu, loadFactory, send }) {
       ],
       temperature: WEBGPU_TEMPERATURE,
       max_tokens: budget.replyTokens,
-      // The engine holds the answer to JSON as it is written: what a small model gets wrong most often.
-      response_format: { type: "json_object" },
+      // No `response_format: {type:"json_object"}` here: WebLLM's grammar matcher throws
+      // "Cannot pass non-string to std::string" with some q4f16 models. The system prompt asks
+      // for JSON and the tolerant parser below accepts fences and prose around the object.
       stream: true,
     });
     let content = "";

@@ -344,10 +344,12 @@ test("brief 026, the engine: one storyboard — the pinned model, the ported pro
       ],
       temperature: 0.4,
       max_tokens: 1300,
-      response_format: { type: "json_object" },
       stream: true,
     },
   ]);
+  // No JSON grammar: WebLLM's matcher throws "Cannot pass non-string to std::string" on some
+  // q4f16 models. The prompt asks for JSON and the tolerant parser handles the rest.
+  assert.equal(engine.calls.requests[0].response_format, undefined);
   // What the panel was told, in order — every note addressed to it, about this request.
   assert.ok(notes.every((note) => note.target === STORYBOARD_PANEL && note.type === STORYBOARD_PROGRESS && note.id === "r1"));
   assert.deepEqual(notes.map(({ phase, progress, chars }) => [phase, progress ?? chars]), [
