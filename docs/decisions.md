@@ -3,6 +3,65 @@
 Product and design calls for ViVid, newest first. The owner makes these calls; agents record
 them here so briefs can cite them.
 
+## 2026-12-30 — The storyboard is written by a local LLM, with a character bible; the mechanical cut leaves the UI (brief 024)
+
+Owner decisions, verbatim: 「不要再機械式的分鏡了…各個分段兜在一起的時候人物都會變化」, and for
+「分析腳本找出人物」 he chose **本機 LLM（免 key）**. Two phases; this is the first. Frozen in the
+brief:
+
+- **A local LLM writes the plan.** "製作影片" sends `POST /split` with
+  `{ text, llm: { baseUrl, model, apiKey: "" }, mature }` — the route and its prompt already
+  existed (`style` + one self-contained prompt per scene, each repeating the descriptors of
+  the characters in it). **The server is not changed.** No new provider, endpoint, key field
+  or dependency.
+- **「分鏡：本機 LLM」 in the settings**: `#llmBaseUrl` and `#llmModel`, defaults
+  `http://127.0.0.1:11434/v1` and a small local instruct model, with a note that the endpoint
+  must be on this machine (loopback only, no key) and the model already running.
+- **The character bible is reviewed first.** `plan.style` is shown above the scene list as
+  「角色設定（每鏡會重複這些描述）」 before anything is generated. The scene count is the
+  LLM's (3–12), not 20.
+- **懶人／機械切段 is no longer an option in the UI.** The helpers and `POST /split-lazy` stay
+  in the code, unused by the product path.
+- **No silent fallback.** Endpoint down, non-loopback URL, bad JSON, timeout: a concrete
+  error in `#chapterStatus` and a pointer to the settings block. Never `/split-lazy` instead.
+- **Phase 1 spends nothing**: no image generation, no Higgsfield credit for the plan.
+  Character reference images are phase 2 (brief 025), after the owner has seen the bible.
+- **Unchanged on purpose:** `/batches`, credits, the Higgsfield routes, the side panel's
+  chrome, `LAZY_*`, per-scene duration (brief 023), bulk retry.
+
+Calls the coding agent made where the brief was silent or could not be followed to the letter
+(for the owner to confirm or overturn — details in the brief 024 run report):
+
+- **`llmBaseUrl` and `llmModel` were un-retired.** The brief says the two ids "are already in
+  `PERSISTED`"; they were in `RETIRED_KEYS` — deleted from storage on every open since brief
+  018. They are now in `SETTINGS_FIELDS` and out of `RETIRED_KEYS`. `llmApiKey` and
+  `llmMature` stay retired: a key left by an old install is still deleted and never sent.
+- **A stored address that is not this machine is shown and refused, not replaced.** An
+  install that kept a cloud `llmBaseUrl` from before brief 018 gets it back in the field as
+  typed; "製作影片" then fails with 「分鏡的 LLM 必須在這台機器上…」 and sends nothing. Silently
+  swapping in the default would hide what the field says.
+- **The default model is `qwen2.5:7b-instruct`** — "a small local instruct model" was all the
+  brief said. It is a guess; nothing checked that it is on the owner's machine. The 35B
+  default of the Spark track (`LOCAL_LLM_MODEL`) was not used: it is not small.
+- **`mature` is always `"adapt"`**, with no switch. The brief shows `mature` in the body and
+  names no value; "adapt" is the server's default and what Higgsfield's moderation tolerates.
+- **`apiKey: ""` is sent, literally** — the frozen decision's wording. The contract's "no
+  apiKey" is read as "no key": the server treats the empty string as keyless and sends the LLM
+  no `Authorization` header.
+- **The scenes are no longer sized by the model's prompt limit** (brief 022). That sizing was
+  an argument of the mechanical cut; the LLM writes prompts of its own length and nothing
+  checks them against `promptMax`. The model note keeps the limit and drops the sentence
+  about filling scenes to it. No `/mcp/models` request is made when a plan is made.
+- **`style` is display-only.** It is kept with the draft and shown again on reopening; it is
+  not appended to prompts and not sent to Higgsfield — each prompt already carries the
+  descriptions, and appending it would be the coding agent rewriting the LLM's prompts.
+- **A failed re-plan keeps the plan that was there.** The error replaces the status line; the
+  scenes and the bible are untouched.
+- **Two pointers, not one.** A failure of the LLM (an HTTP status from `/split`, or a refused
+  address) points at 「分鏡：本機 LLM」; a ViVid server that does not answer, or answers `200`
+  with no scenes, points at the Server URL — sending the owner to the LLM fields for a dead
+  ViVid server would be wrong. Both end with 「ViVid 不會改用機械切段。」
+
 ## 2026-12-30 — ViVid lives in Chrome's side panel; a scene is sized by the model's own prompt limit (brief 022)
 
 Owner decisions, verbatim: 「我說的分頁是 group 那種（像是 claude in chrome 插件的效果）」 — the

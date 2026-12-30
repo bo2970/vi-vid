@@ -45,7 +45,9 @@ ComfyUI adapters, the server routes that go with them (`provider: "fal" | "pika"
 `/generate` and `/batches`, `/split`, `/models`) and all their tests are **retained in the
 code and hidden from the product UI** — the swappable-provider architecture is intact, and
 they remain reachable through the server's HTTP API and its test page (`GET /`). Bringing one
-back to the popup is a UI change, not a rebuild.
+back to the popup is a UI change, not a rebuild. (Since brief 024 the panel does use `/split`
+again — with a text LLM on this machine, to write the storyboard. That is a text model, not a
+video provider: Higgsfield is still the only thing that generates a clip.)
 
 ## `apps/server`
 
@@ -240,10 +242,14 @@ everything else behind the gear — see "The side panel, and scenes sized by the
    else the article, else the best text container, else the page body — cut at 50 000
    characters); "抓取頁面文字" takes the first 2000 only. Paragraph breaks are kept. Or paste
    / edit the text yourself.
-2. **製作影片** — the whole chapter by default: "製作影片" makes a scene plan — the server cuts
-   the text itself (`POST /split-lazy`: no LLM, no key) — then shows
-   `N 段・費用以 Higgsfield 帳單為準` next to "開始生成". Nothing is spent on video before that
-   button. "分鏡（可編輯）" below it opens the plan: edit any prompt, "刪除" a scene. "開始生成"
+2. **製作影片** — the whole chapter by default: "製作影片" makes a storyboard — a text LLM
+   **on this machine** reads the text and writes one visual prompt per scene, repeating each
+   character's description in every scene it appears in (`POST /split`: no key, nothing
+   spent; brief 024, see "Storyboard from a local LLM" below). While it works the status line
+   reads `產生分鏡中…`. Then **角色設定（每鏡會重複這些描述）** shows what the LLM settled on —
+   the overall look and each recurring character — above
+   `N 段・費用以 Higgsfield 帳單為準` and "開始生成". Read it first. Nothing is spent on video
+   before that button. "分鏡（可編輯）" below it opens the plan: edit any prompt, "刪除" a scene. "開始生成"
    submits the batch to Higgsfield, and when every scene has finished the clips that succeeded
    are stitched and the video appears with "下載影片" (`vivid-batch-{id}.mp4`). Each finished
    scene has "片段" (its own clip) and "重生" (generate it again from its prompt, then
@@ -266,8 +272,9 @@ everything else behind the gear — see "The side panel, and scenes sized by the
   ("重新生成全部" is the other thing: a **new** batch of every scene.)
 - **Edit first.** A prompt refused for `ip_detected` (a protected character or work was
   recognised) will usually be refused again if it is sent unchanged — open "分鏡（可編輯）",
-  rewrite those scenes, then press 全部重生. ViVid does not rewrite a prompt for you (there is
-  no LLM in this build); the note under the button says the same.
+  rewrite those scenes, then press 全部重生. ViVid does not rewrite a refused prompt for you
+  (the local LLM writes the storyboard once; it is not asked again on a retry); the note
+  under the button says the same.
 - A scene that could not be sent — its prompt is empty, or the server refused the request
   (e.g. `HTTP 429` when the account's queue is full) — stays failed, says
   `重生沒有送出：…` under its own prompt, and does not stop the others. The status line ends
@@ -278,10 +285,12 @@ everything else behind the gear — see "The side panel, and scenes sized by the
 - Every retry is a new generation at Higgsfield and is billed as one if it succeeds; a
   rejected one is not charged (per Higgsfield's docs, as for any scene).
 
-**Higgsfield only (brief 018).** The popup has one path. There is no provider select, no model
-field, no pika/fal key, no local-model or text-LLM setting and no "全本機模式" button; every
-`/generate` and `/batches` request it sends names `provider: "higgsfield"` and
-`alibaba/wan-3.0/text-to-video`, and it never asks `/split` or `/models`.
+**Higgsfield only (brief 018).** The popup has one path for video. There is no provider select,
+no pika/fal key, no local video model and no "全本機模式" button; every
+`/generate` and `/batches` request it sends names `provider: "higgsfield"`, and it never asks
+`/models` or `/split-lazy`. (Brief 018 also removed every text-LLM setting; brief 024 brought
+two of them back — the address and the model of a **local** LLM that writes the storyboard.
+No LLM key field came back, and none is sent.)
 **Logged in, no key needed (brief 019):** right before each generation the popup asks the
 server whether it holds a Higgsfield login (`GET /auth/status`). If it does, the request goes
 out with no `apiKey` field at all and the server generates with the account — a credential
@@ -289,10 +298,14 @@ that is still saved is not sent (to use it, log out). If it does not, the saved 
 sent as before. With neither, nothing is sent: the settings open on
 `請先登入 Higgsfield，或輸入 API key（keyId:secret）`. The other providers
 are still in the code (see "Providers") but cannot be reached from the popup. An install that
-was left on another provider, on local generation or on the LLM split opens like a fresh one:
+was left on another provider, on local generation or on a cloud LLM opens like a fresh one:
 those saved settings are not read, and the popup deletes them from `chrome.storage.local` the
-next time it opens — `provider`, `model`, `splitMode`, `llmBaseUrl`, `llmModel`, `llmMature`
-and the two keys nothing reads any more, `apiKey` (pika / fal) and `llmApiKey`. The server URL,
+next time it opens — `provider`, `model`, `splitMode`, `llmMature`
+and the two keys nothing reads any more, `apiKey` (pika / fal) and `llmApiKey`.
+`llmBaseUrl` and `llmModel` are settings again since brief 024 and are no longer deleted: an
+install that still holds an address from before brief 018 gets it back in the field as it
+was typed, and if that address is not on this machine the storyboard is refused with a
+message saying so — fix the field. The server URL,
 the Higgsfield credential, the text and the scene plan are kept; a saved clip length or
 resolution is kept when Wan 3.0 takes it (2–30 s; 480p / 720p / 1080p) and otherwise falls
 back to the default.
@@ -314,9 +327,13 @@ Setting it up:
      the server holds no login. The key id and the key secret joined by a colon, in one field,
      kept under its own storage key (`higgsfieldKey`). A stored credential shows as
      `已儲存 ••••` plus its last four characters, with "清除". It is the only key the popup has;
-   - a note on how scenes are cut and what happens to 18+ text (it goes to Higgsfield as
-     written; a clip its moderation refuses is not billed; ViVid does not rewrite it) — see
-     "Scene plans" below;
+   - **分鏡：本機 LLM** — **Base URL** (`http://127.0.0.1:11434/v1` unless you change it) and
+     **Model** (`qwen2.5:7b-instruct` unless you change it) of the text LLM that writes the
+     storyboard, with a note: it must be on this machine, it takes no key, the model has to
+     be pulled and running already, and a failure is shown as an error — never replaced by
+     another way of cutting. Below it, what happens to 18+ text (the LLM implies or skips
+     it; Higgsfield's moderation may still refuse a clip, which is not billed) — see
+     "Storyboard from a local LLM" below;
    - under "進階（秒數與解析度）": **每段秒數（自動）**, a read-only display — a clip's
      length is measured from its scene's text (brief 023, see "Clip length follows the text"
      below) — and the resolution (480p / 720p / 1080p), which is still yours to choose.
@@ -350,14 +367,24 @@ network you trust.
 
 Update the popup and the server together. `POST /translate`, which the three-card popup of
 2026-12-15 used for its middle card, is gone (`404`); the rest of that popup still works
-against this server. The Higgsfield-only popup needs a server with `/split-lazy` and the
+against this server. The panel needs a server with `/split` that takes a keyless LLM on
+this machine (brief 014 or later) and the
 `higgsfield` provider (brief 016 or later); it no longer lists the server's providers in
 "檢查連線" — a healthy server answers `連線正常`.
 
 ## Scene plans (懶人分鏡): no LLM and no key
 
-Since brief 018 this is the only way the popup makes a scene plan (brief 016 added it as the
-default; the LLM split, `POST /split`, is still a server route but no longer a popup setting).
+> **Not reachable from the panel since brief 024 (2026-12-30).** The owner's call: 「不要再
+> 機械式的分鏡了」 — cut this way, every scene describes its people from scratch and they
+> change from clip to clip. The panel's plan is now a storyboard written by a local LLM (see
+> "Storyboard from a local LLM" below), and it does **not** fall back to this route when
+> that fails. `POST /split-lazy`, `apps/server/src/lazy-split.ts`, the helpers in
+> `apps/extension/api.js` (`splitLazy`, `buildLazySplitBody`, `sceneCharsFor`, `LAZY_*`) and
+> all their tests are retained; the route answers over HTTP as before. What follows describes
+> the route, and — where it says "the popup" — the panel of briefs 016–023.
+
+From brief 018 to brief 023 this was the only way the popup made a scene plan (brief 016 added
+it as the default).
 Paste or grab a chapter, press "製作影片", and the plan is there: the only key you ever enter
 is the Higgsfield credential. Nothing about a text LLM is asked for, shown, stored or sent.
 
@@ -787,7 +814,12 @@ text as the chosen Higgsfield model's prompt takes.**
 - The tab the launcher used to note (`sourceTab`) is a fallback only: it is read when there is
   no page beside the panel at all — `app.html` opened in a tab of its own.
 
-**Scene size**
+**Scene size** — *superseded by brief 024: the panel no longer cuts scenes itself, so it no
+longer sizes them. It sends no `charsPerScene`, does not ask `/mcp/models` when a plan is
+made, and the model note under the select now only reports the limit
+(`這個模型的 prompt 上限是 2000 字。`). The LLM's prompts are **not** checked against that
+limit — see the follow-ups of the brief 024 report. The bullets below are how briefs 022–023
+worked; `sceneCharsFor` and `charsPerScene` are still in the code.*
 
 - When a plan is made the panel asks the server for the account's models (`GET /mcp/models`,
   answered from the server's 5-minute cache) and takes the chosen model's `promptMax`.
@@ -849,6 +881,11 @@ per 48 characters of the prompt, rounded up, never under 2 s or over 30 s.**
   there is a plan, by that plan's own range: 「目前的分鏡：每段 5–9 秒」. Nothing typed there
   is read, saved or sent. The element keeps its id (`duration`), and what an earlier version
   stored under that key is left in `chrome.storage.local`, unread. 解析度 is unchanged.
+- **With a storyboard (brief 024)** the rule is the same and what it measures is the LLM's
+  prompt for the scene. Those prompts repeat the character descriptions, so they are rarely
+  short: a 400-character prompt is a 9 s clip, anything from 1 393 characters a 30 s one.
+  The lines below about "the default scene size" and "a scene filled to a model's prompt
+  limit" describe the mechanical cut of briefs 016–023.
 - **Cost.** Longer clips are more seconds billed. At the default scene size a clip goes from
   5 s to 9 s; a scene filled to a model's prompt limit (brief 022) is a 30 s clip whenever
   that limit is 1 393 characters or more (17 s for an 800-character model). The
@@ -856,11 +893,97 @@ per 48 characters of the prompt, rounded up, never under 2 s or over 30 s.**
   The server asks Higgsfield for one estimate per distinct clip length, so a quote for a
   plan of mixed lengths is several requests where it was one.
 
+## Storyboard from a local LLM, with a character bible (brief 024)
+
+**"製作影片" no longer cuts the text mechanically. A text LLM on this machine reads the whole
+text, decides who is in it and what they look like, and writes one visual prompt per scene
+that repeats those descriptions — so the same person looks the same from clip to clip. You
+see that character bible before anything is generated.**
+
+> **Not run in a real Chrome, and not against a real LLM.** The tests drive `popup.js` on a
+> stand-in for the DOM with a stubbed `/split`; no browser was opened, no local model was
+> asked anything, and no credit was spent. **Whether your model returns a usable plan, how
+> consistent its descriptions really are and how long it takes are not known** — see the run
+> report (`docs/briefs/024-local-llm-storyboard-report.md`). The default model id in
+> particular is a guess at something small; nobody checked that it is on your machine.
+
+This is phase 1 of two. It spends nothing: no image is generated and no Higgsfield credit is
+used to make the plan. Character reference images are brief 025.
+
+**Setting it up**
+
+1. Run an OpenAI-compatible LLM server **on the machine the ViVid server runs on**. With
+   Ollama: `ollama pull qwen2.5:7b-instruct` (or any instruct model you prefer), and leave
+   Ollama running. Its endpoint is `http://127.0.0.1:11434/v1`.
+2. ⚙ → **分鏡：本機 LLM**: **Base URL** and **Model**. Out of the box they read
+   `http://127.0.0.1:11434/v1` and `qwen2.5:7b-instruct`; type whatever id your server knows
+   (`ollama list`). Both are saved as you type (storage keys `llmBaseUrl`, `llmModel`). An
+   emptied field means the default. There is no key field.
+
+"On this machine" is the server's rule as much as the panel's: the **ViVid server** calls the
+LLM, so the address is resolved there. With the Server URL on another machine, `127.0.0.1`
+means that machine.
+
+**What happens on "製作影片"**
+
+- One request: `POST /split` with
+  `{ text, llm: { baseUrl, model, apiKey: "" }, mature: "adapt" }`. No `Authorization` header
+  reaches the LLM (the server sends none for an empty key on a loopback address). No
+  `/split-lazy`, no `/mcp/models`, no `charsPerScene`.
+- The server's system prompt (`apps/server/src/llm.ts`, unchanged) asks for JSON
+  `{ style, scenes: [{ title, prompt }] }`: `style` is the overall look and the recurring
+  characters; every prompt is self-contained and **repeats the descriptors of each character
+  in it**; 3 to 12 scenes (about one per 1 200 characters).
+- The panel waits — up to 10 minutes on the server's side for a local LLM
+  (`LLM_TIMEOUT_SEC`); a model that has to load first takes a while.
+- **角色設定（每鏡會重複這些描述）** then shows `style`, word for word, above the confirm
+  step. The status line says to read it. If the LLM returned no `style`, the block is not
+  shown and the status line says so and asks you to check the scenes by hand.
+- From there everything is as before, on the LLM's prompts: `N 段`, the credits quote, the
+  editable plan, "開始生成" (one `POST /batches`), a clip length per scene measured from its
+  prompt (brief 023), 重生 and 全部重生. `style` is for you to read — it is kept with the
+  draft and shown again when the panel reopens, but it is not sent to Higgsfield; what
+  reaches the video model is each scene's prompt, which already carries the descriptions.
+- **To change a character**, edit the prompts in "分鏡（可編輯）" (every scene that shows
+  them), or change the text and press "製作影片" again. The bible itself is not editable.
+
+**When it fails, it says so — and stops.** Nothing is cut mechanically instead, no request
+goes to `/split-lazy`, and a plan you already had stays as it was. `#chapterStatus` shows
+`錯誤：沒有產生分鏡：` plus the reason, a pointer, and `ViVid 不會改用機械切段。`:
+
+| what went wrong | the reason shown | the pointer |
+|---|---|---|
+| Base URL is not on this machine (or not a URL) | `分鏡的 LLM 必須在這台機器上：…（目前填的是 api.example.com）` — nothing is sent | 「設定」裡的「分鏡：本機 LLM」 |
+| LLM server not running | `LLM request failed: …` (`502`) | same |
+| model not pulled / unknown id | `LLM request failed: HTTP 404 …` (`502`) | same |
+| took too long | `LLM request timed out after 600 s` (`502`) | same |
+| reply is not a usable plan | `LLM reply has no usable scene plan` (`502`) | same |
+| local video generation is using the memory | the server's `409` message | same |
+| the ViVid server itself does not answer, or answers without a plan | the transport error / `沒有產生任何分鏡` | 「設定」: Server URL |
+
+**18+ text.** `mature` is always `"adapt"`: the LLM is told to imply or skip sex, nudity and
+graphic violence. There is no switch for it in the panel (the server's `"off"` is still
+there over HTTP). Higgsfield's moderation can still refuse a clip; that scene ends `failed`,
+is not billed, and can be rewritten and retried.
+
+**Limits of this version** — all in the report's follow-ups:
+
+- **The LLM's prompts are not fitted to the video model's prompt limit.** A prompt that
+  repeats three characters' descriptions can be long; one over the chosen model's `promptMax`
+  is for Higgsfield to accept or refuse.
+- **3–12 is asked for, not enforced.** If a model returns more than 20 scenes, `POST /batches`
+  refuses the plan (`scenes must be an array of 1 to 20 scenes`) — delete scenes and retry.
+- **Long chapters need a context to match.** The server accepts 100 000 characters; a small
+  model with a small context window may read only part of the text and say nothing about it.
+- **Consistency is as good as the model.** ViVid shows the bible and the prompts; it does not
+  check that each prompt really repeats the descriptions.
+
 ## Zero keys: everything on one DGX Spark
 
 > **Not reachable from the popup since brief 018 (2026-12-29).** The extension is
 > Higgsfield-only: "全本機模式", the local provider, "本機影片模型" and the text-LLM settings
-> were removed from it. Everything on the server side of this section is retained in the code
+> were removed from it (brief 024 brought back two: the Base URL and Model of a local LLM,
+> under "分鏡：本機 LLM" — see the section above). Everything on the server side of this section is retained in the code
 > and works through the HTTP API — the `comfy` provider, `/split` with a local LLM, `/models`,
 > the LLM unload before a local batch, the installer. The steps below that happen **in the
 > popup** (2, 3 and 4, and the popup lines under "When something goes wrong") describe the
