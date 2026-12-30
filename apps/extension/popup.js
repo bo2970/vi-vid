@@ -54,6 +54,7 @@ import {
   STUDIO_MAX_CHARS,
   STUDIO_NEEDS_LOGIN,
   STUDIO_POLL_MS,
+  STUDIO_RETIRED_KEYS,
   STUDIO_WAIT_MS,
   accountModels,
   authStatus,
@@ -2235,6 +2236,9 @@ async function startStudio() {
       $(key).value = saved[key];
     }
   }
+  // What a removed feature left in storage goes with it, as it did on the panel of before — and
+  // with it the API credential, which this panel neither uses nor has a field to show or clear.
+  chrome.storage.local.remove(STUDIO_RETIRED_KEYS).catch(() => {});
   restoreStudio(saved[STUDIO_KEY]);
   refreshStudioMain();
   checkHealth();

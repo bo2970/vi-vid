@@ -2124,6 +2124,15 @@ export const STUDIO_WAIT_MS = 15 * 60 * 1000;
  * no model, no engine, no clip length (the settings of the panels before it stay in storage, unread).
  */
 export const STUDIO_FIELDS = ["serverUrl", "mainText"];
+/**
+ * What the Studio panel deletes from `chrome.storage.local` on opening: every key an earlier
+ * version retired (`RETIRED_KEYS` — among them the keys pika, fal and a cloud LLM once had), and
+ * the Higgsfield API credential. The Studio path goes by the login alone, and the panel has no
+ * field left to show that credential or clear it: a secret in plain text is not left behind where
+ * nothing can reach it. (The settings that are no secret — an engine, an LLM's address, a
+ * resolution, a plan — are left as they are, unread.)
+ */
+export const STUDIO_RETIRED_KEYS = [...RETIRED_KEYS, "higgsfieldKey"];
 /** The longest project name the panel makes from a text. */
 export const STUDIO_NAME_CHARS = 60;
 /** Said in the settings when 交給 Higgsfield Studio is pressed without a login. */

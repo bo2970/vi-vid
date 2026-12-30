@@ -6849,6 +6849,7 @@ import {
   STUDIO_NAME_CHARS,
   STUDIO_NEEDS_LOGIN,
   STUDIO_POLL_MS,
+  STUDIO_RETIRED_KEYS,
   STUDIO_WAIT_MS,
   describeStudioEpisode,
   describeStudioPreview,
@@ -7060,7 +7061,7 @@ test("brief 027, the wiring: the Studio panel's part of popup.js names none of t
   assert.ok(STUDIO_JS.length > 2000 && STUDIO_JS.includes("async function startStudio()"));
   // The Studio part calls nothing of the storyboard, the batch, the single clip, the quote, the model list or the character images.
   assert.equal(
-    /splitText|splitEngineFor|webgpuStoryboard|browserPlan|serverPlan|makePlan|ensureStoryboardHost|chrome\.offscreen|sendMessage|createBatch|startBatch|regenerate|stitchBatch|getBatch|generate\(|startSingle|quoteCredits|creditBalance|accountModels|characterStatus|uploadCharacter|makeCharacterImage|heldCharacterImages|buildBodyFor|generationAuth|credentialNow|composePrompt|durationForChars|KEY_ID|MODEL_ID|PERSISTED|RETIRED_KEYS|chapter\.|single\./.test(
+    /splitText|splitEngineFor|webgpuStoryboard|browserPlan|serverPlan|makePlan|ensureStoryboardHost|chrome\.offscreen|sendMessage|createBatch|startBatch|regenerate|stitchBatch|getBatch|generate\(|startSingle|quoteCredits|creditBalance|accountModels|characterStatus|uploadCharacter|makeCharacterImage|heldCharacterImages|buildBodyFor|generationAuth|credentialNow|composePrompt|durationForChars|KEY_ID|MODEL_ID|PERSISTED|chapter\.|single\./.test(
       STUDIO_JS,
     ),
     false,
@@ -7081,6 +7082,12 @@ test("brief 027, the wiring: the Studio panel's part of popup.js names none of t
     assert.equal(PANEL_HTML.split(`id="${key}"`).length - 1, 1, key);
   }
   assert.match(STUDIO_JS, /storeSet\(STUDIO_KEY, \{ projectId: studio\.projectId, base: studio\.base, breakdownId: studio\.breakdownId, studioUrl: studio\.studioUrl \}\);/);
+  // What it deletes on opening: every key an earlier version retired — as the panel of before did — and the API credential,
+  // which has no field here to show or clear it. Nothing that it keeps is among them.
+  assert.deepEqual(STUDIO_RETIRED_KEYS, [...RETIRED_KEYS, "higgsfieldKey"]);
+  assert.deepEqual(STUDIO_RETIRED_KEYS.filter((key) => STUDIO_FIELDS.includes(key) || PANEL_IDS.includes(key)), []);
+  assert.match(STUDIO_JS, /chrome\.storage\.local\.remove\(STUDIO_RETIRED_KEYS\)/);
+  assert.equal(STUDIO_JS.split("chrome.storage.local.remove(").length - 1, 1);
   // The wiring of the page of before is still in the file, for a document that names no page; neither document that ships is one.
   assert.match(POPUP_JS, /async function startApp\(\) \{/);
   assert.match(PANEL_HTML, /<body data-page="studio">/);
@@ -7215,7 +7222,7 @@ test("brief 027, what the panel says: the status line, an episode, and the previ
   assert.equal(STUDIO_WAIT_MS, 15 * 60 * 1000);
 });
 
-test("brief 027, the panel opens: it asks the server whether it is there and nothing else — what the panels before it left in storage is not read, not shown and not sent", async (t) => {
+test("brief 027, the panel opens: it asks the server whether it is there and nothing else — what the panels before it left in storage is not read, not shown and not sent, and the keys among it are deleted", async (t) => {
   const account = { authenticated: true };
   // An install that used every panel before this one: a credential, the engine and the LLM of the storyboard, a plan with a batch, a single clip.
   const stored = {
@@ -7232,6 +7239,10 @@ test("brief 027, the panel opens: it asks the server whether it is there and not
     notes: "ink-wash",
     chapterDraft: { scenes: [{ title: "One", prompt: "a scene", id: "s1" }], batchId: "batch-1", base: BASE },
     singleJob: { id: "job-1", base: BASE, started: 1 },
+    // And what versions before brief 018 kept: the key pika and fal shared, a cloud LLM's key, a provider.
+    apiKey: KEY,
+    llmApiKey: "sk-llm-test-not-a-real-key",
+    provider: "comfy",
   };
   const popup = await openPanel("studio-open", stored, studioServer(account));
   t.after(popup.close);
@@ -7251,12 +7262,17 @@ test("brief 027, the panel opens: it asks the server whether it is there and not
     assert.equal($(id).hidden, true, id);
   }
   assert.equal($("studioStatus").textContent, "");
-  // Storage is as it was: nothing of the panels before is deleted by opening this one (see the report), and nothing was added.
-  assert.deepEqual(popup.storage, stored);
-  // The credential is on no element of the page.
+  // The keys are gone from storage: the three in plain text — this panel has no field to show or clear one — and the retired
+  // provider with them. Everything else is as it was (unread), and nothing was added.
+  const { higgsfieldKey, apiKey, llmApiKey, provider, ...rest } = stored;
+  assert.deepEqual([higgsfieldKey, apiKey, llmApiKey, provider], [HF_CREDENTIAL, KEY, "sk-llm-test-not-a-real-key", "comfy"]);
+  assert.deepEqual(popup.storage, rest);
+  assert.equal(JSON.stringify(popup.storage).includes("SECRET") || JSON.stringify(popup.storage).includes("sk-"), false);
+  // No key is on any element of the page, and none went out with a request.
   for (const id of PANEL_IDS) {
-    assert.equal(String($(id).value ?? "").includes("SECRET") || $(id).textContent.includes("SECRET"), false, id);
+    assert.equal(/SECRET|sk-/.test(String($(id).value ?? "") + $(id).textContent), false, id);
   }
+  assert.equal(/SECRET|sk-/.test(JSON.stringify(popup.requests)), false);
 
   // The settings: the address and the login — opening them asks about the login, and about nothing of the login's tools.
   await $("openSettings").fire("click");
