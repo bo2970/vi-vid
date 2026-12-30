@@ -32,6 +32,7 @@ import {
   STORYBOARD_REQUEST,
   STORYBOARD_WAITING,
   WEBGPU_CONTEXT_WINDOWS,
+  WEBGPU_ENRICH_SYSTEM,
   WEBGPU_MODEL,
   WEBGPU_NOTE,
   WEBGPU_REPAIR_SYSTEM,
@@ -451,6 +452,14 @@ test("brief 026, the engine: a model that does not load, an answer that is no pl
   assert.deepEqual(await host.ask(TEXT), { ok: true, plan: PARSED });
   assert.equal(repaired.calls.requests.length, 2);
   assert.equal(repaired.calls.loaded, 1);
+  // A plan that parsed but ignored the schema (Chinese summary, no bible) gets one rewrite turn.
+  const thin = { style: "", characters: [], scenes: [{ title: "等待", prompt: "診間的燈光很柔和。" }] };
+  const shaped = fakeWebLlm({
+    reply: (request) => (request.messages?.[0]?.content?.includes(WEBGPU_ENRICH_SYSTEM) ? JSON.stringify(PLAN) : JSON.stringify(thin)),
+  });
+  assert.deepEqual(await hostWith(shaped).ask(TEXT), { ok: true, plan: PARSED });
+  assert.equal(shaped.calls.requests.length, 2);
+  assert.equal(shaped.calls.loaded, 1);
   assert.deepEqual(await hostWith(fakeWebLlm({ reply: () => JSON.stringify(PLAN).slice(0, 200), finish: "length" })).ask(TEXT), { ok: false, code: "no-plan", error: "模型的回覆寫到長度上限就停了，分鏡不完整" });
   // A complete plan that happens to end at the limit is still a plan.
   assert.deepEqual(await hostWith(fakeWebLlm({ finish: "length" })).ask(TEXT), { ok: true, plan: PARSED });

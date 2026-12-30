@@ -324,6 +324,25 @@ export const WEBGPU_REPAIR_SYSTEM =
   "Keep the storyboard it describes; do not refuse, do not explain, no code fences. " +
   "Use exactly these keys: style (string), characters (array of {name, description}), " +
   "scenes (array of {title, prompt, characters}):";
+/** A shape pass for a plan that parsed but ignored the schema — common with a 1.5B model. */
+export const WEBGPU_ENRICH_SYSTEM =
+  "Rewrite the storyboard JSON below as a film-ready plan. Return ONLY JSON with keys " +
+  "style, characters, scenes. `style` must be a non-empty paragraph naming every recurring " +
+  "character's exact look. `characters` must list EVERY recurring person (at most 8) as " +
+  "{name, description}, each description a concrete look (hair, clothes, age, distinguishing " +
+  "detail), and no two people may share a name. Each scene's `prompt` must be ONE concrete " +
+  "visual shot written in the SAME language as the source text: who is present, what they do, " +
+  "the place, the light and the camera. Repeat the exact character descriptions for everyone " +
+  "seen in the scene, and list their names in `characters`. Never write dialogue, never just " +
+  "summarize the plot, no code fences:";
+
+/** A parsed plan needs another pass when the character bible the image flow needs is missing. */
+export function storyboardNeedsEnrichment(plan) {
+  if (typeof plan?.style !== "string" || plan.style.trim() === "") {
+    return true;
+  }
+  return !Array.isArray(plan.characters) || plan.characters.length === 0;
+}
 
 /** Characters written between two "still writing" notes to the panel. */
 const WRITE_PROGRESS_CHARS = 80;
@@ -724,8 +743,9 @@ export function createStoryboardHost({ gpu, loadFactory, send }) {
         }
       }
     }
+    let plan;
     try {
-      return parseStoryboard(reply.content);
+      plan = parseStoryboard(reply.content);
     } catch (first) {
       if (reply.finish === "length") {
         throw engineFailure("no-plan", "模型的回覆寫到長度上限就停了，分鏡不完整");
@@ -740,14 +760,36 @@ export function createStoryboardHost({ gpu, loadFactory, send }) {
             user: reply.content.slice(0, 3000),
             replyTokens: budget.replyTokens,
           });
-          return parseStoryboard(fixed.content);
+          plan = parseStoryboard(fixed.content);
         } catch {
           // The repair did not help; fall through to the diagnostic error below.
         }
       }
-      const excerpt = reply.content.replace(/\s+/g, " ").trim().slice(0, 240);
-      throw engineFailure("no-plan", `${engineReason(first)}${excerpt === "" ? "" : `；模型回覆片段：${excerpt}`}`);
+      if (plan === undefined) {
+        const excerpt = reply.content.replace(/\s+/g, " ").trim().slice(0, 240);
+        throw engineFailure("no-plan", `${engineReason(first)}${excerpt === "" ? "" : `；模型回覆片段：${excerpt}`}`);
+      }
     }
+    // A plan can parse yet ignore the schema: empty style/characters, or Chinese prose where
+    // visual prompts were asked for. One more short turn rewrites the same beats into the shape
+    // the character-image flow needs. Keep the original if the rewrite does not improve it.
+    if (storyboardNeedsEnrichment(plan)) {
+      try {
+        tell(id, { phase: "write", chars: reply.content.length });
+        const enriched = await write(activeEngine, id, {
+          system: WEBGPU_ENRICH_SYSTEM,
+          user: JSON.stringify(plan).slice(0, 3000),
+          replyTokens: budget.replyTokens,
+        });
+        const better = parseStoryboard(enriched.content);
+        if (!storyboardNeedsEnrichment(better)) {
+          plan = better;
+        }
+      } catch {
+        // The first plan stays: a Chinese summary is still a usable, editable storyboard.
+      }
+    }
+    return plan;
   }
 
   async function run(message) {
