@@ -351,10 +351,10 @@ const WRITE_PROGRESS_CHARS = 80;
 const MAX_ENGINE_MESSAGE = 300;
 
 const MIN_SCENES = 3;
-const MAX_SCENES = 12;
+const MAX_SCENES = 20;
 const CHARS_PER_SCENE = 1200;
 
-/** The scene count asked for: one per ~1200 characters, between 3 and 12 — the server's rule (`defaultSceneCount`; a test keeps the two in step). */
+/** The scene count asked for: one per ~1200 characters, between 3 and 20 — the browser asks for the whole text (the server's `/split` still tops out at 12). */
 export function storyboardSceneCount(textLength) {
   return Math.min(MAX_SCENES, Math.max(MIN_SCENES, Math.round(textLength / CHARS_PER_SCENE)));
 }
@@ -370,7 +370,7 @@ export function storyboardSceneCount(textLength) {
 export function webgpuSystemPrompt() {
   return `You are a storyboard artist who turns prose into short cinematic video scenes.
 Read the text and produce a scene plan for a short video adaptation. Rules:
-- 3 to 12 scenes, following the requested count.
+- 3 to 20 scenes, following the requested count: about one scene per 1200 characters, covering the whole text.
 - Each scene: a short title (3-6 words) and ONE vivid English visual prompt, 1-2 sentences, describing
   people, action, setting, light and mood. Camera language welcome. No dialogue lines, no on-screen text.
 - Keep recurring characters consistent: describe each one's key look once in "style", and
@@ -780,7 +780,7 @@ export function createStoryboardHost({ gpu, loadFactory, send }) {
         tell(id, { phase: "write", chars: reply.content.length });
         const enriched = await write(activeEngine, id, {
           system: WEBGPU_ENRICH_SYSTEM,
-          user: `原文：\n${mainText.slice(0, 6000)}\n\n分鏡 JSON：\n${JSON.stringify(plan).slice(0, 3000)}`,
+          user: `原文：\n${mainText}\n\n分鏡 JSON：\n${JSON.stringify(plan).slice(0, 3000)}`,
           replyTokens: budget.replyTokens,
         });
         const better = parseStoryboard(enriched.content);

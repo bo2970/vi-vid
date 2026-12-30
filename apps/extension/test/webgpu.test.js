@@ -121,8 +121,16 @@ test("brief 026, the prompt: the server's own rules word for word — the charac
   const server = splitSystemPrompt("adapt").split("\n");
   const browser = webgpuSystemPrompt().split("\n");
   assert.equal(browser.length, server.length);
-  // Every line but the last is the server's, in the server's order.
-  assert.deepEqual(browser.slice(0, -1), server.slice(0, -1));
+  // Two lines differ from the server's: the browser covers up to 20 scenes (the batch cap) and its
+  // example shows the extra `characters`/`source` fields. Every other line stays word for word.
+  const sceneRule = server.findIndex((line) => line.includes("3 to 12 scenes"));
+  assert.ok(sceneRule >= 0);
+  assert.match(browser[sceneRule], /3 to 20 scenes/);
+  assert.match(browser[sceneRule], /covering the whole text/);
+  assert.deepEqual(
+    browser.filter((_, at) => at !== sceneRule && at !== browser.length - 1),
+    server.filter((_, at) => at !== sceneRule && at !== server.length - 1),
+  );
   // The last: the same example, with the scene's `characters` array shown (the server's leaves it to a rule).
   assert.equal(server.at(-1), ' "scenes": [{"title": "...", "prompt": "..."}, ...]}');
   assert.equal(browser.at(-1), ' "scenes": [{"title": "...", "prompt": "...", "characters": ["<name>", ...], "source": "<a short verbatim excerpt from the text>"}, ...]}');
@@ -132,7 +140,7 @@ test("brief 026, the prompt: the server's own rules word for word — the charac
   assert.match(prompt, /repeat those key descriptors in every scene prompt where they appear/);
   assert.match(prompt, /list the recurring characters \(at most 8\) in "characters": a short unique name and a one-sentence\n  look for each/);
   assert.match(prompt, /Give every scene a "characters" array too: the names, exactly as listed, of those seen in it/);
-  assert.match(prompt, /3 to 12 scenes/);
+  assert.match(prompt, /3 to 20 scenes/);
   // 18+ is adapted, always: the server's rule, whole. There is no mode without it.
   assert.ok(prompt.includes(MATURE_RULE));
   assert.equal(webgpuSystemPrompt.length, 0, "no argument a mode could come in by");
@@ -145,13 +153,17 @@ test("brief 026, the prompt: the server's own rules word for word — the charac
   assert.equal(WEBGPU_TEMPERATURE, SPLIT_TEMPERATURE);
 });
 
-test("brief 026, the user message and the scene count are the server's: the text, then about one scene per 1200 characters, 3 to 12", () => {
+test("brief 026, the user message and the scene count: the whole text, one scene per 1200 characters, up to 20 (the batch cap)", () => {
   for (const length of [0, 1, 599, 1799, 1800, 3000, 4200, 9000, 14399, 14400, 50000, 100000]) {
-    assert.equal(storyboardSceneCount(length), defaultSceneCount(length), String(length));
+    const expected = Math.min(20, Math.max(3, Math.round(length / 1200)));
+    assert.equal(storyboardSceneCount(length), expected, String(length));
+    if (length <= 14400) {
+      assert.equal(storyboardSceneCount(length), defaultSceneCount(length), String(length));
+    }
     const text = "字".repeat(length);
-    assert.equal(webgpuUserMessage(text), splitUserMessage(text), String(length));
+    assert.equal(webgpuUserMessage(text), `${text}\n\nProduce about ${expected} scenes.`, String(length));
   }
-  assert.deepEqual([0, 1800, 4200, 6000, 14400, 100000].map(storyboardSceneCount), [3, 3, 4, 5, 12, 12]);
+  assert.deepEqual([0, 1800, 4200, 6000, 14400, 100000].map(storyboardSceneCount), [3, 3, 4, 5, 12, 20]);
   assert.equal(webgpuUserMessage(TEXT), `${TEXT}\n\nProduce about 3 scenes.`);
   assert.equal(webgpuUserMessage(undefined), "\n\nProduce about 3 scenes.");
 });
@@ -247,12 +259,13 @@ test("brief 026, the context window: a text is counted on the high side and load
   assert.equal(short.tokens, system + estimateTokens(short.user) + short.replyTokens + 64);
   assert.equal(budgetOf(14400).replyTokens, 700 + 200 * 12);
   // The window: the first that holds all of it.
-  assert.deepEqual([600, 1500, 3000, 5000, 6000, 12000, 13000, 29000].map((length) => budgetOf(length).window), [4096, 4096, 8192, 8192, 16384, 16384, 32768, 32768]);
-  for (const length of [600, 3000, 12000, 29000]) {
+  assert.deepEqual([600, 1500, 3000, 5000, 6000, 12000, 13000, 29000].map((length) => budgetOf(length).window), [4096, 4096, 8192, 8192, 16384, 16384, 32768, undefined]);
+  for (const length of [600, 3000, 12000, 20000]) {
     const { tokens, window } = budgetOf(length);
     assert.ok(tokens <= window, `${length}: ${tokens} tokens fit in ${window}`);
     assert.ok(window === 4096 || tokens > window / 2, `${length}: and not in the window before it`);
   }
+  assert.equal(budgetOf(29000).window, undefined, "a chapter past the largest window is too long, not silently cut");
   // Past the largest there is none: the text is too long for this model, and that is said (the host's test).
   assert.equal(budgetOf(30000).window, undefined);
   assert.equal(budgetOf(100000).window, undefined);
