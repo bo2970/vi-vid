@@ -839,7 +839,8 @@ test("the popup has no provider choice and nothing of pika, fal or local generat
   // quotes, in its credits), and nothing else — no note for a local estimate.
   const confirm = APP_HTML.match(/<div id="confirm" hidden>([\s\S]*?)<\/div>\s*<details id="planDetails"/);
   assert.ok(confirm);
-  assert.deepEqual([...confirm[1].matchAll(/ id="([^"]+)"/g)].map(([, id]) => id), ["planHeader", "creditsNote", "startBatch"]);
+  // (Brief 021 puts 全部重生 and its one note next to 開始生成: still an exact list, two ids longer.)
+  assert.deepEqual([...confirm[1].matchAll(/ id="([^"]+)"/g)].map(([, id]) => id), ["planHeader", "creditsNote", "startBatch", "regenerateAll", "regenerateAllNote"]);
   // What it says is whose bill it is — the one string, from api.js. No price is computed, so none can be zero.
   assert.match(POPUP_JS, /\$\("planHeader"\)\.textContent = chapter\.planned \? `\$\{chapter\.scenes\.length\} 段・\$\{HIGGSFIELD_COST_NOTE\}` : "";/);
   assert.equal(POPUP_JS.split('$("planHeader").textContent').length - 1, 1, "the header is written in one place");
@@ -3655,6 +3656,351 @@ test("brief 020, the wiring: what the login is told goes through accountFields i
   // The credits line is written by refreshCredits alone, from what describeCredits says: no figure is computed in the page.
   assert.equal(POPUP_JS.split('$("creditsNote")').length - 1, 1);
   assert.equal(/costUsd \*|credits \*|\* credits/.test(POPUP_JS), false);
+});
+
+// ---- 全部重生 (brief 021): every failed scene again, in one click -----------------------------------------
+
+const IP_REJECTED = "rejected by Higgsfield: protected intellectual property was detected (ip_detected)";
+const NSFW_REJECTED = "rejected by Higgsfield's content moderation (nsfw)";
+
+/** A plan as storage keeps it once its batch is on the server: `Scene n`, a prompt, the id `sn`, batch `batch-r`. */
+const savedBatch = (count) => ({
+  scenes: Array.from({ length: count }, (_, i) => ({ title: `Scene ${i + 1}`, prompt: `Prompt ${i + 1}, as first written.`, id: `s${i + 1}` })),
+  batchId: "batch-r",
+  base: BASE,
+});
+const done = (id) => ({ id, status: "succeeded", costUsd: 0.4 });
+const failed = (id, error = IP_REJECTED) => ({ id, status: "failed", error });
+
+/**
+ * The routes of one batch, `batch-r`, on a stubbed ViVid server: `state.scenes` is what the server holds,
+ * and a test changes it as Higgsfield would. A scene sent again becomes `queued` — unless `refuse`
+ * names it, and then nothing is replaced (the server's 502). `seen` is called while such a request
+ * is being answered: what the page shows in the middle of the loop.
+ */
+function retryRoutes(state, { refuse = {}, seen = () => {} } = {}) {
+  return ({ method, path }) => {
+    if (method === "GET" && path === "/batches/batch-r") {
+      return [200, { id: "batch-r", scenes: state.scenes.map((scene) => ({ ...scene })), stitched: state.stitched === true }];
+    }
+    const again = /^\/batches\/batch-r\/scenes\/([^/]+)$/.exec(path);
+    if (method === "POST" && again) {
+      seen(again[1]);
+      const scene = state.scenes.find((candidate) => candidate.id === again[1]);
+      if (!scene) {
+        return [404, { error: "unknown scene" }];
+      }
+      if (refuse[scene.id]) {
+        return [502, { error: refuse[scene.id] }];
+      }
+      scene.status = "queued";
+      delete scene.error;
+      delete scene.costUsd;
+      state.stitched = false;
+      return [200, { id: scene.id, status: "queued" }];
+    }
+    if (method === "POST" && path === "/batches/batch-r/stitch") {
+      state.stitched = true;
+      return [200, { ok: true, scenes: state.scenes.filter((scene) => scene.status === "succeeded").length, bytes: 1 }];
+    }
+    return undefined;
+  };
+}
+
+/** Scene `n` of the plan on screen: its textarea, its status line, its own 重生 button. */
+function sceneRow(popup, n) {
+  const [head, prompt, status] = popup.$("plan").children[n - 1].children;
+  return { prompt, status, action: head.children[1] };
+}
+
+/** Everything the page says: the text of every declared element, and of every scene row with what its textarea holds. */
+function pageText(popup) {
+  const said = [...APP_HTML.matchAll(/ id="([^"]+)"/g)].map(([, id]) => popup.$(id).textContent);
+  const walk = (node) => {
+    said.push(String(node.textContent ?? ""), String(node.value ?? ""), String(node.href ?? ""), String(node.src ?? ""));
+    (node.children ?? []).forEach(walk);
+  };
+  for (const id of ["plan", "chapterResult"]) {
+    popup.$(id).children.forEach(walk);
+  }
+  return said.join("\n");
+}
+
+/** A `console` that keeps what it is told, for a popup that must not log a secret. */
+function keptConsole() {
+  const logged = [];
+  const keep = (...args) => void logged.push(args.map(String).join(" "));
+  return { logged, globals: { console: { log: keep, info: keep, warn: keep, error: keep, debug: keep } } };
+}
+
+test("brief 021, the markup and the wiring: 全部重生 sits next to 開始生成 with its note about ip_detected, starts one batch operation, and watches once — after the loop", () => {
+  // Hidden until there is something to retry; the note is written in the markup, in full.
+  const placed = APP_HTML.match(/<button id="startBatch" type="button" class="primary">開始生成<\/button>\s*<button id="regenerateAll" type="button" hidden>全部重生<\/button>\s*<div id="regenerateAllNote" class="note" hidden>([^<]+)<\/div>/);
+  assert.ok(placed, "the button and its note follow 開始生成, inside the confirm step of card 2");
+  const note = placed[1];
+  assert.match(note, /ip_detected/);
+  assert.match(note, /原樣重送通常會再被擋/);
+  assert.match(note, /請先展開「分鏡」改寫那一段，再按「全部重生」/);
+  assert.match(note, /成功的片段不動/);
+  assert.match(note, /ViVid 不會替你改寫/, "no automatic rewriting: there is no LLM in this build");
+  // popup.js shows and hides the note; it never writes it.
+  assert.equal(POPUP_JS.split('$("regenerateAllNote")').length - 1, 1);
+  assert.match(POPUP_JS, /\$\("regenerateAllNote"\)\.hidden = failed === 0;/);
+  // The label carries the count, and the button is disabled while an operation runs.
+  assert.match(POPUP_JS, /retry\.hidden = failed === 0;\n\s*retry\.disabled = chapter\.busy;\n\s*retry\.textContent = `全部重生（\$\{failed\}）`;/);
+  // One operation at a time, through batchOp — like 開始生成, which still starts from its one place.
+  assert.equal(POPUP_JS.split("batchOp(regenerateAll)").length - 1, 1);
+  assert.equal(POPUP_JS.split("batchOp(startBatch)").length - 1, 1);
+  // The existing client call, in two places — one scene's 重生, and the loop: no new route, no new call.
+  assert.equal(POPUP_JS.split("await regenerateScene(base, id, scene.id, { prompt").length - 1, 2);
+  assert.equal(POPUP_JS.split("regenerateScene(").length - 1, 2);
+  assert.equal(API_JS_SOURCE.includes("regenerateAll"), false, "api.js is as it was");
+
+  const body = POPUP_JS.slice(POPUP_JS.indexOf("async function regenerateAll() {")).split("\n}\n")[0];
+  assert.ok(body.startsWith("async function regenerateAll() {\n  syncPrompts();\n"), "what the textareas say now is taken first");
+  const loopStart = body.indexOf("  for (const [index, scene] of failed.entries()) {");
+  const loopEnd = body.indexOf("\n  }\n", loopStart);
+  assert.ok(loopStart > 0 && loopEnd > loopStart);
+  const loop = body.slice(loopStart, loopEnd);
+  assert.equal(loop.includes("watchBatch"), false, "never once per scene");
+  assert.equal(body.split("await watchBatch();").length - 1, 1);
+  assert.ok(body.indexOf("await watchBatch();") > loopEnd, "once, after the loop");
+  assert.equal(loop.split('$("chapterResult").replaceChildren();').length - 1, 1);
+  assert.match(loop, /if \(sent === 0\) \{\n[^\n]*\n\s*\$\("chapterResult"\)\.replaceChildren\(\);/, "the old cut is cleared once: with the first clip the server replaced");
+});
+
+test("brief 021, popup: 全部重生 is hidden without a failed scene, counts the failed ones that have an id, and is disabled while the batch is busy", async (t) => {
+  const timers = handTimers();
+  const account = { authenticated: true };
+  const state = { scenes: [], stitched: false };
+  const routes = retryRoutes(state);
+  const created = [];
+  const server = accountServer(account, (request) => {
+    if (request.method === "POST" && request.path === "/batches") {
+      created.push(request.body);
+      // Four scenes were sent; the server answers for three: one refused at once, one done, one still waiting.
+      state.scenes = [failed("s1"), done("s2"), { id: "s3", status: "queued" }];
+      return [201, { id: "batch-r", scenes: state.scenes.map((scene) => ({ ...scene })) }];
+    }
+    return routes(request);
+  });
+  const popup = await openPopup("retry-visible", {}, server, timers.globals);
+  t.after(popup.close);
+  const { $ } = popup;
+  const retry = () => ({ hidden: $("regenerateAll").hidden, disabled: $("regenerateAll").disabled, label: $("regenerateAll").textContent, note: $("regenerateAllNote").hidden });
+
+  // Nothing planned, then a plan that waits to be started: no batch, so nothing to retry.
+  assert.deepEqual([$("regenerateAll").hidden, $("regenerateAllNote").hidden], [true, true]);
+  $("mainText").value = chapterOf(4);
+  await $("makeVideo").fire("click");
+  await popup.settle();
+  assert.equal($("planHeader").textContent, "4 段・費用以 Higgsfield 帳單為準");
+  assert.equal($("confirm").hidden, false);
+  assert.deepEqual([$("regenerateAll").hidden, $("regenerateAllNote").hidden], [true, true]);
+
+  // 開始生成. One scene failed at once and has an id: it is counted. The scene the server did not
+  // answer for is failed too, but has no id — there is nothing to send it again by. Still generating: disabled.
+  const clicked = $("startBatch").fire("click");
+  await popup.settle();
+  assert.equal(created.length, 1);
+  assert.equal(sceneRow(popup, 4).status.textContent, "failed：server did not return this scene");
+  assert.deepEqual(retry(), { hidden: false, disabled: true, label: "全部重生（1）", note: false });
+  assert.equal($("startBatch").disabled, true);
+  assert.equal($("chapterStatus").textContent, "生成中… 3/4 段完成");
+
+  // The waiting scene fails as well: the label follows, and with the batch at rest the button is free.
+  Object.assign(state.scenes[2], failed("s3", NSFW_REJECTED));
+  await timers.fire();
+  await clicked;
+  await popup.settle();
+  assert.deepEqual(retry(), { hidden: false, disabled: false, label: "全部重生（2）", note: false });
+  assert.equal($("chapterStatus").textContent, "完成：已合併 1/4 段");
+
+  // 全部重生 sends those two — not the one that succeeded, not the one without an id.
+  const before = popup.requests.length;
+  const again = $("regenerateAll").fire("click");
+  await popup.settle();
+  assert.deepEqual(popup.requests.slice(before).map(line), ["POST /batches/batch-r/scenes/s1", "POST /batches/batch-r/scenes/s3"]);
+  assert.deepEqual(retry(), { hidden: true, disabled: true, label: "全部重生（0）", note: true });
+
+  // Both come out well: nothing is left to retry (the scene without an id is 重新生成全部's to redo).
+  Object.assign(state.scenes[0], done("s1"), { error: undefined });
+  Object.assign(state.scenes[2], done("s3"), { error: undefined });
+  await timers.fire();
+  await again;
+  await popup.settle();
+  assert.equal($("chapterStatus").textContent, "完成：已合併 3/4 段");
+  assert.deepEqual(retry(), { hidden: true, disabled: false, label: "全部重生（0）", note: true });
+  assert.equal(created.length, 1, "the batch is the one it was");
+  assert.equal(timers.pending.size, 0);
+});
+
+test("brief 021, popup: one click sends every failed scene again with what its textarea says now, in order — successes untouched, the batch kept, watched once", async (t) => {
+  const timers = handTimers();
+  const kept = keptConsole();
+  const state = { scenes: [done("s1"), failed("s2"), done("s3"), failed("s4", NSFW_REJECTED), failed("s5")], stitched: true };
+  const during = [];
+  let popup;
+  const seen = (sceneId) =>
+    during.push({
+      scene: sceneId,
+      label: popup.$("regenerateAll").textContent,
+      disabled: [popup.$("regenerateAll").disabled, popup.$("startBatch").disabled, sceneRow(popup, 1).action.disabled],
+      progress: popup.$("chapterStatus").textContent,
+    });
+  popup = await openPopup("retry-all", { higgsfieldKey: HF_CREDENTIAL, chapterDraft: savedBatch(5) }, serverWith(retryRoutes(state, { seen })), { ...timers.globals, ...kept.globals });
+  t.after(popup.close);
+  const { $ } = popup;
+
+  // The batch as the server has it: stitched, two clips good, three refused. Nothing is waited for.
+  assert.equal($("chapterStatus").textContent, "完成：已合併 2/5 段");
+  assert.equal($("chapterResult").children.length, 2, "the cut of before: the player and its link");
+  assert.equal(timers.pending.size, 0);
+  assert.deepEqual([$("regenerateAll").hidden, $("regenerateAll").disabled, $("regenerateAll").textContent], [false, false, "全部重生（3）"]);
+  assert.equal($("regenerateAllNote").hidden, false);
+  assert.equal(sceneRow(popup, 2).status.textContent, `failed：${IP_REJECTED}`);
+
+  // The owner rewrites one rejected prompt — and, as it happens, the prompt of a clip that succeeded.
+  const rewritten = "A lantern keeper of my own invention walks into heavy rain.";
+  sceneRow(popup, 2).prompt.value = rewritten;
+  sceneRow(popup, 1).prompt.value = "Edited, but this clip is already good.";
+
+  const before = popup.requests.length;
+  const clicked = $("regenerateAll").fire("click");
+  await popup.settle();
+  // One request per failed scene, in the order of the plan, each with the current text and nothing else.
+  assert.deepEqual(popup.requests.slice(before), [
+    { method: "POST", path: "/batches/batch-r/scenes/s2", body: { prompt: rewritten } },
+    { method: "POST", path: "/batches/batch-r/scenes/s4", body: { prompt: "Prompt 4, as first written." } },
+    { method: "POST", path: "/batches/batch-r/scenes/s5", body: { prompt: "Prompt 5, as first written." } },
+  ]);
+  // While they went out: progress k/N, every button of the batch held, and the label counting down.
+  assert.deepEqual(during, [
+    { scene: "s2", label: "全部重生（3）", disabled: [true, true, true], progress: "重生 1/3…" },
+    { scene: "s4", label: "全部重生（2）", disabled: [true, true, true], progress: "重生 2/3…" },
+    { scene: "s5", label: "全部重生（1）", disabled: [true, true, true], progress: "重生 3/3…" },
+  ]);
+  // Only then is the batch watched, and once: one timer waits, and the server has not been asked for the batch yet.
+  assert.deepEqual([...timers.pending.values()].map((timer) => timer.ms), [3000]);
+  assert.equal($("chapterStatus").textContent, "生成中… 2/5 段完成");
+  assert.equal($("chapterResult").children.length, 0, "the old cut is gone: the server dropped it");
+  assert.deepEqual([$("regenerateAll").hidden, $("regenerateAll").disabled], [true, true]);
+  assert.deepEqual([1, 2, 3, 4, 5].map((n) => sceneRow(popup, n).status.textContent), ["succeeded $0.4", "queued", "succeeded $0.4", "queued", "queued"]);
+  // A second click while it runs does nothing.
+  await $("regenerateAll").fire("click");
+  await popup.settle();
+  assert.equal(popup.requests.length, before + 3);
+  // The plan that is saved: the same batch, the same ids, the prompts as they are now.
+  assert.deepEqual(popup.storage.chapterDraft, {
+    ...savedBatch(5),
+    scenes: savedBatch(5).scenes.map((scene, i) => ({ ...scene, prompt: ["Edited, but this clip is already good.", rewritten][i] ?? scene.prompt })),
+  });
+
+  // Higgsfield: two of them pass, one is refused again.
+  Object.assign(state.scenes[1], done("s2"));
+  Object.assign(state.scenes[3], failed("s4", NSFW_REJECTED));
+  Object.assign(state.scenes[4], done("s5"));
+  await timers.fire();
+  await clicked;
+  await popup.settle();
+  assert.deepEqual(popup.requests.slice(before + 3).map(line), ["GET /batches/batch-r", "POST /batches/batch-r/stitch"]);
+  assert.equal($("chapterStatus").textContent, "完成：已合併 4/5 段");
+  assert.equal($("chapterResult").children.length, 2, "the new cut");
+  assert.deepEqual([$("regenerateAll").hidden, $("regenerateAll").disabled, $("regenerateAll").textContent], [false, false, "全部重生（1）"]);
+  assert.equal(sceneRow(popup, 4).status.textContent, `failed：${NSFW_REJECTED}`);
+  assert.equal(timers.pending.size, 0);
+
+  // Again: now it is that one scene only.
+  const second = $("regenerateAll").fire("click");
+  await popup.settle();
+  assert.deepEqual(popup.requests.slice(before + 5), [{ method: "POST", path: "/batches/batch-r/scenes/s4", body: { prompt: "Prompt 4, as first written." } }]);
+  assert.equal(during.at(-1).progress, "重生 1/1…");
+  Object.assign(state.scenes[3], done("s4"), { error: undefined });
+  await timers.fire();
+  await second;
+  await popup.settle();
+  assert.equal($("chapterStatus").textContent, "完成：已合併 5/5 段");
+  assert.deepEqual([$("regenerateAll").hidden, $("regenerateAllNote").hidden], [true, true]);
+
+  // From opening to here: no new batch, nothing deleted, each failed attempt sent once — s1 and s3 never.
+  const sent = popup.requests.map(line);
+  assert.deepEqual(sent.filter((entry) => entry.startsWith("POST /batches/batch-r/scenes/")).sort(), ["s2", "s4", "s4", "s5"].map((id) => `POST /batches/batch-r/scenes/${id}`));
+  assert.equal(sent.some((entry) => entry === "POST /batches" || entry.startsWith("DELETE") || entry.startsWith("POST /generate")), false);
+  assert.equal(popup.storage.chapterDraft.batchId, "batch-r");
+  assert.deepEqual(strayRequests(popup), []);
+  // The saved credential went nowhere: not into a request, not onto the page, not into a log.
+  for (const request of popup.requests) {
+    assert.equal(/apiKey|keyId|secret|token|authorization/i.test(JSON.stringify(request.body ?? {})), false, line(request));
+    assert.equal(JSON.stringify(request).includes("SECRET"), false, line(request));
+  }
+  for (const text of [pageText(popup), kept.logged.join("\n")]) {
+    assert.equal(text.includes(HF_CREDENTIAL) || text.includes("SECRET") || text.includes(HF_CREDENTIAL.split(":")[0]), false);
+    assert.equal(/access_token|refresh_token|Bearer /i.test(text), false);
+  }
+});
+
+test("brief 021, popup: a scene that cannot be sent again — refused by the server, or with an empty prompt — says so under its own prompt and does not stop the others", async (t) => {
+  const timers = handTimers();
+  const state = { scenes: [done("s1"), failed("s2"), done("s3"), failed("s4"), failed("s5", NSFW_REJECTED)], stitched: true };
+  const refuse = { s2: "HTTP 429: the account's queue is full" };
+  const popup = await openPopup("retry-refused", { higgsfieldKey: HF_CREDENTIAL, chapterDraft: savedBatch(5) }, serverWith(retryRoutes(state, { refuse })), timers.globals);
+  t.after(popup.close);
+  const { $ } = popup;
+  assert.equal($("regenerateAll").textContent, "全部重生（3）");
+  assert.equal($("planDetails").open, false);
+  sceneRow(popup, 5).prompt.value = "   ";
+
+  const before = popup.requests.length;
+  const clicked = $("regenerateAll").fire("click");
+  await popup.settle();
+  // The first is refused; the second still goes; the third has nothing to send, and is not sent.
+  assert.deepEqual(popup.requests.slice(before), [
+    { method: "POST", path: "/batches/batch-r/scenes/s2", body: { prompt: "Prompt 2, as first written." } },
+    { method: "POST", path: "/batches/batch-r/scenes/s4", body: { prompt: "Prompt 4, as first written." } },
+  ]);
+  const unsent2 = `failed：${IP_REJECTED}\n重生沒有送出：HTTP 429: the account's queue is full`;
+  const unsent5 = `failed：${NSFW_REJECTED}\n重生沒有送出：prompt 是空的`;
+  assert.deepEqual([2, 4, 5].map((n) => sceneRow(popup, n).status.textContent), [unsent2, "queued", unsent5]);
+  assert.equal($("planDetails").open, true, "the reasons are in the scene list: it is opened");
+  assert.equal($("chapterResult").children.length, 0);
+  assert.equal($("regenerateAll").textContent, "全部重生（2）");
+  assert.deepEqual([...timers.pending.values()].map((timer) => timer.ms), [3000], "the batch is watched all the same, once");
+
+  // The one that went comes out well. The two that did not go are as failed as before, and still say why.
+  Object.assign(state.scenes[3], done("s4"));
+  await timers.fire();
+  await clicked;
+  await popup.settle();
+  assert.equal($("chapterStatus").textContent, "完成：已合併 3/5 段\n2 段重生沒有送出：原因寫在各段下面");
+  assert.deepEqual([2, 4, 5].map((n) => sceneRow(popup, n).status.textContent), [unsent2, "succeeded $0.4", unsent5]);
+  assert.deepEqual([$("regenerateAll").hidden, $("regenerateAll").disabled, $("regenerateAll").textContent], [false, false, "全部重生（2）"]);
+
+  // One scene's own 重生 is what it was: that scene, its textarea, then the batch is watched. What the bulk
+  // retry noted belongs to that retry: it is gone once another operation starts.
+  delete refuse.s2;
+  sceneRow(popup, 2).prompt.value = "A rewritten second scene.";
+  const single = sceneRow(popup, 2).action.fire("click");
+  await popup.settle();
+  assert.deepEqual(popup.requests.slice(before + 4), [{ method: "POST", path: "/batches/batch-r/scenes/s2", body: { prompt: "A rewritten second scene." } }]);
+  assert.deepEqual([2, 5].map((n) => sceneRow(popup, n).status.textContent), ["queued", `failed：${NSFW_REJECTED}`]);
+  Object.assign(state.scenes[1], done("s2"));
+  await timers.fire();
+  await single;
+  await popup.settle();
+  assert.equal($("chapterStatus").textContent, "完成：已合併 4/5 段");
+  // The scene with the empty prompt is still failed, and still counted: fill it in and it goes.
+  assert.equal($("regenerateAll").textContent, "全部重生（1）");
+  sceneRow(popup, 5).prompt.value = "A fifth scene, written anew.";
+  const last = $("regenerateAll").fire("click");
+  await popup.settle();
+  assert.deepEqual(popup.requests.at(-1), { method: "POST", path: "/batches/batch-r/scenes/s5", body: { prompt: "A fifth scene, written anew." } });
+  Object.assign(state.scenes[4], done("s5"), { error: undefined });
+  await timers.fire();
+  await last;
+  await popup.settle();
+  assert.equal($("chapterStatus").textContent, "完成：已合併 5/5 段", "nothing was left unsent this time: nothing more is said");
+  assert.equal($("regenerateAll").hidden, true);
+  assert.equal(JSON.stringify(popup.requests).includes("SECRET"), false);
 });
 
 test("these tests never used the real fetch", () => {

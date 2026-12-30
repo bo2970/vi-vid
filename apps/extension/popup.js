@@ -885,7 +885,9 @@ function updateChapter() {
     // 重生 is for a scene that has finished, one way or the other.
     action.disabled = chapter.busy || !isTerminal(scene) || !scene.id;
     if (scene.status === "failed") {
-      show(status, `failed：${scene.error || "no error reported"}`, true);
+      // What 全部重生 could not send for this scene, until the next operation starts.
+      const unsent = scene.unsent?.run === chapter.run ? `\n重生沒有送出：${scene.unsent.why}` : "";
+      show(status, `failed：${scene.error || "no error reported"}${unsent}`, true);
     } else if (scene.status === "succeeded") {
       show(status, typeof scene.costUsd === "number" ? `succeeded $${scene.costUsd}` : "succeeded");
       // The scene's own clip: still there when stitching is not possible.
@@ -905,6 +907,13 @@ function updateChapter() {
   const start = $("startBatch");
   start.disabled = chapter.busy;
   start.textContent = generating ? "重新生成全部" : "開始生成";
+  // 全部重生 is there while the batch has a failed scene to send again, and says how many.
+  const failed = failedScenes().length;
+  const retry = $("regenerateAll");
+  retry.hidden = failed === 0;
+  retry.disabled = chapter.busy;
+  retry.textContent = `全部重生（${failed}）`;
+  $("regenerateAllNote").hidden = failed === 0;
   updateMode();
 }
 
@@ -1099,6 +1108,59 @@ async function regenerate(scene) {
   saveChapter();
   updateChapter();
   await watchBatch();
+}
+
+/** What 全部重生 takes: the scenes of the batch that ended as failed and that the server knows by an id. */
+function failedScenes() {
+  return chapter.batchId === "" ? [] : chapter.scenes.filter((scene) => scene.status === "failed" && Boolean(scene.id));
+}
+
+/**
+ * 全部重生: every failed scene again, in order, each with what its textarea says now. The scenes
+ * that succeeded are not touched and the batch stays the one it was. A scene that cannot be sent
+ * — an empty prompt, a request the server refuses — stays failed and says why under its own
+ * prompt; the others still go. The batch is watched once, after the last of them.
+ */
+async function regenerateAll() {
+  syncPrompts();
+  const { base, batchId: id, run } = chapter;
+  const failed = failedScenes();
+  if (failed.length === 0) {
+    return;
+  }
+  const status = $("chapterStatus");
+  let sent = 0;
+  for (const [index, scene] of failed.entries()) {
+    show(status, `重生 ${index + 1}/${failed.length}…`);
+    try {
+      if (scene.prompt.trim() === "") {
+        throw new Error("prompt 是空的");
+      }
+      const fresh = await regenerateScene(base, id, scene.id, { prompt: scene.prompt });
+      scene.status = typeof fresh.status === "string" ? fresh.status : "queued";
+      scene.error = fresh.error;
+      scene.costUsd = undefined;
+      scene.unsent = undefined;
+      if (sent === 0) {
+        // The server dropped its stitched video along with the first clip it replaced.
+        $("chapterResult").replaceChildren();
+      }
+      sent += 1;
+    } catch (err) {
+      // Nothing was replaced on the server: the scene is as failed as it was.
+      scene.unsent = { run, why: message(err) };
+    }
+    updateChapter();
+  }
+  saveChapter();
+  const unsent = failed.length - sent;
+  if (unsent > 0) {
+    $("planDetails").open = true;
+  }
+  await watchBatch();
+  if (unsent > 0) {
+    show(status, `${status.textContent}\n${unsent} 段重生沒有送出：原因寫在各段下面`, true);
+  }
 }
 
 /** Take the server's view of the batch into the plan, matching scenes by id. */
@@ -1296,6 +1358,7 @@ async function startApp() {
   $("quickSingle").addEventListener("change", updateMode);
   $("makeVideo").addEventListener("click", () => (isSingle() ? singleOp(startSingle) : chapterOp(makePlan)));
   $("startBatch").addEventListener("click", () => batchOp(startBatch));
+  $("regenerateAll").addEventListener("click", () => batchOp(regenerateAll));
 
   const saved = await restore();
   // What a removed feature left in storage goes with it: the settings of the providers and the

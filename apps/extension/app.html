@@ -41,6 +41,7 @@
   #confirm { margin-top: 10px; padding: 8px; border-radius: 6px; background: #f2f6ff; }
   #planHeader { font-weight: 600; }
   #confirm .primary { margin-top: 6px; }
+  #regenerateAll { margin-top: 6px; width: 100%; padding: 6px; }
   .scene { margin-top: 10px; padding-top: 8px; border-top: 1px dashed #ddd; }
   .scene-head { display: flex; gap: 6px; align-items: baseline; justify-content: space-between; }
   .scene-title { font-weight: 600; overflow-wrap: anywhere; }
@@ -103,6 +104,8 @@
         <div id="planHeader"></div>
         <div id="creditsNote" class="note"></div>
         <button id="startBatch" type="button" class="primary">開始生成</button>
+        <button id="regenerateAll" type="button" hidden>全部重生</button>
+        <div id="regenerateAllNote" class="note" hidden>只重送失敗的段落，成功的片段不動。被 ip_detected（偵測到受保護的角色或作品）擋下的 prompt，原樣重送通常會再被擋：請先展開「分鏡」改寫那一段，再按「全部重生」。ViVid 不會替你改寫。</div>
       </div>
       <details id="planDetails" hidden>
         <summary>分鏡（可編輯）</summary>
