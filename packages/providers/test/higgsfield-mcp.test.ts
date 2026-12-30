@@ -1427,6 +1427,348 @@ test("importImage: media_import_url with { url, type: \"image\", filename } — 
   assert.equal(fake.calls("generate_image").length + fake.calls("generate_video").length, 0, "importing generates nothing");
 });
 
+// ---- Brief 027: a Studio project and its script breakdown -------------------------------------------
+//
+// The tool names and argument shapes are the ones of the owner's live `/mcp/tools` list, as brief
+// 027 records them. What the tools answer beyond the fields the brief names is not known here: the
+// fake answers with those fields, and nothing below says the real server answers the same.
+
+import { HIGGSFIELD_MCP_MAX_PROJECT_NAME_CHARS, HIGGSFIELD_MCP_MAX_SCRIPT_CHARS, HIGGSFIELD_MCP_STUDIO_SURFACE } from "../src/higgsfield-mcp.ts";
+
+const WORKSPACES = [
+  { id: "ws-other", name: "Team", is_selected: false },
+  { id: "ws-mine", name: "Personal", is_selected: true },
+  { id: "ws-third", name: "Old" },
+];
+const IDEMPOTENCY_KEY = "idem-3f0c9a51-27b4";
+const CREATED = { project_id: "proj-1", workspace_id: "ws-mine", studio_url: "https://higgsfield.example.test/studio/proj-1", default_folder_id: "folder-1" };
+const refusal = (words: string): ToolResult => ({ isError: true, content: [{ type: "text", text: `${words} (${TOKEN})` }] });
+
+test("brief 027, selectedWorkspace: list_workspaces with no arguments — the one workspace that is is_selected, and never another", async (t) => {
+  let answer: ToolAnswer = structured({ workspaces: WORKSPACES });
+  const fake = await withTools(t, { list_workspaces: () => answer });
+  const p = provider(fake);
+
+  assert.equal(await p.selectedWorkspace(), "ws-mine");
+  assert.deepEqual(fake.calls("list_workspaces"), [{}]);
+  // The id under the tool's other name for it; the list under another wrapper, or as the answer's text.
+  answer = structured({ items: [{ workspace_id: "ws-b", is_selected: true }, { workspace_id: "ws-a", is_selected: false }] });
+  assert.equal(await p.selectedWorkspace(), "ws-b");
+  answer = { content: [{ type: "text", text: JSON.stringify([{ id: "ws-a" }, { id: "ws-c", is_selected: true }]) }] };
+  assert.equal(await p.selectedWorkspace(), "ws-c");
+
+  // None selected — or only "selected" by something that is not `true`: the first one is not taken in its stead.
+  for (const workspaces of [[], [{ id: "ws-a" }], [{ id: "ws-a", is_selected: false }, { id: "ws-b", is_selected: "true" }, { id: "ws-c", is_selected: 1 }]]) {
+    answer = structured({ workspaces });
+    await assert.rejects(
+      p.selectedWorkspace(),
+      (err: Error) => err.message === `higgsfield-mcp: no workspace is selected in the Higgsfield account (list_workspaces marks none of its ${workspaces.length} as is_selected) — select one at Higgsfield, then try again`,
+      JSON.stringify(workspaces),
+    );
+  }
+  // More than one: which to use is not guessed.
+  answer = structured({ workspaces: [{ id: "ws-a", is_selected: true }, { id: "ws-b", is_selected: true }] });
+  await assert.rejects(p.selectedWorkspace(), /^Error: higgsfield-mcp: list_workspaces marks 2 workspaces as is_selected — which one to use is not guessed$/);
+  // Selected, but with nothing that is an id: its field names are said, no id is made up.
+  for (const [workspace, fields] of [
+    [{ is_selected: true, name: "Personal" }, "is_selected, name"],
+    [{ is_selected: true, id: "" }, "is_selected, id"],
+    [{ is_selected: true, id: 7 }, "is_selected, id"],
+    [{ is_selected: true, id: "https://higgsfield.example.test/ws" }, "is_selected, id"],
+  ] as [Record<string, unknown>, string][]) {
+    answer = structured({ workspaces: [workspace] });
+    await assert.rejects(p.selectedWorkspace(), (err: Error) => err.message === `higgsfield-mcp: the selected workspace has no usable id (it has: ${fields})`, fields);
+  }
+  // No list at all, and a refusal: both said without the token.
+  answer = structured({ note: `nothing here (${TOKEN})` });
+  await assert.rejects(p.selectedWorkspace(), (err: Error) => err.message === 'higgsfield-mcp: unexpected list_workspaces answer (no list of workspaces): {"note":"nothing here ([redacted])"}');
+  answer = refusal("workspaces are not for you");
+  await assert.rejects(p.selectedWorkspace(), (err: Error) => err.message === "higgsfield-mcp: list_workspaces was refused: workspaces are not for you ([redacted])");
+  // Asking never made anything.
+  assert.deepEqual([...new Set(fake.rpc("tools/call").map((request) => request.body.params.name))], ["list_workspaces"]);
+});
+
+test("brief 027, createStudioProject: create_project with { name, workspace_id, idempotency_key, surface: \"cinematic_studio\" } — and its answer as { projectId, workspaceId, studioUrl, defaultFolderId }", async (t) => {
+  let answer: ToolAnswer = structured(CREATED);
+  const fake = await withTools(t, { create_project: () => answer });
+  const p = provider(fake);
+  assert.equal(HIGGSFIELD_MCP_STUDIO_SURFACE, "cinematic_studio");
+
+  assert.deepEqual(await p.createStudioProject("  第一章　風起  ", "ws-mine", IDEMPOTENCY_KEY), {
+    projectId: "proj-1",
+    workspaceId: "ws-mine",
+    studioUrl: "https://higgsfield.example.test/studio/proj-1",
+    defaultFolderId: "folder-1",
+  });
+  // Exactly these four arguments, the name trimmed; sent once.
+  assert.deepEqual(fake.calls("create_project"), [{ name: "第一章　風起", workspace_id: "ws-mine", idempotency_key: IDEMPOTENCY_KEY, surface: "cinematic_studio" }]);
+
+  // Without a workspace of its own the answer is in the one that was asked for; without a folder there is none.
+  answer = structured({ project_id: "proj-2" });
+  assert.deepEqual(await p.createStudioProject("B", "ws-mine", IDEMPOTENCY_KEY), { projectId: "proj-2", workspaceId: "ws-mine", studioUrl: "" });
+  // The address is opened in a tab: only a plain https one is passed on — anything else is no address, and the project is still the project.
+  for (const studio_url of ["http://higgsfield.example.test/studio/p", "javascript:alert(1)", "https://user:pass@higgsfield.example.test/p", "file:///etc/passwd", "not a url", 7, null]) {
+    answer = structured({ ...CREATED, studio_url });
+    assert.equal((await p.createStudioProject("B", "ws-mine", IDEMPOTENCY_KEY)).studioUrl, "", JSON.stringify(studio_url));
+  }
+
+  // No project id — or one that is not an id: a throw that says a project may exist. No id is made up.
+  for (const output of [{}, { project_id: "" }, { project_id: 12 }, { studio_url: CREATED.studio_url }, { project_id: "https://higgsfield.example.test/p" }]) {
+    answer = structured(output);
+    await assert.rejects(
+      p.createStudioProject("B", "ws-mine", IDEMPOTENCY_KEY),
+      (err: Error) => err.message === `higgsfield-mcp: unexpected create_project answer (no project_id): ${JSON.stringify(output)} — a project may or may not have been created: check Higgsfield Studio before trying again.`,
+      JSON.stringify(output),
+    );
+  }
+  answer = structured({ error: { message: `workspace is full (${TOKEN})` } });
+  await assert.rejects(p.createStudioProject("B", "ws-mine", IDEMPOTENCY_KEY), (err: Error) => err.message === "higgsfield-mcp: create_project failed: workspace is full ([redacted])");
+  answer = refusal("no projects on this plan");
+  await assert.rejects(p.createStudioProject("B", "ws-mine", IDEMPOTENCY_KEY), (err: Error) => err.message === "higgsfield-mcp: create_project was refused: no projects on this plan ([redacted])");
+
+  // What cannot be a project is refused before anything is sent.
+  const asked = fake.requests.length;
+  assert.equal(HIGGSFIELD_MCP_MAX_PROJECT_NAME_CHARS, 120);
+  for (const name of ["", "   ", "x".repeat(121), undefined, 7]) {
+    await assert.rejects(p.createStudioProject(name as unknown as string, "ws-mine", IDEMPOTENCY_KEY), /^Error: higgsfield-mcp: the project name must be a non-empty string of at most 120 characters$/, JSON.stringify(name));
+  }
+  for (const workspace of ["", "ws mine", "https://x.example/ws", undefined]) {
+    await assert.rejects(p.createStudioProject("B", workspace as unknown as string, IDEMPOTENCY_KEY), /^Error: higgsfield-mcp: the workspace id is not a usable id$/, JSON.stringify(workspace));
+  }
+  for (const key of ["", "short", "has a space in it", undefined]) {
+    await assert.rejects(p.createStudioProject("B", "ws-mine", key as unknown as string), /^Error: higgsfield-mcp: the idempotency key must be a plain id of at least 8 characters$/, JSON.stringify(key));
+  }
+  assert.equal(fake.requests.length, asked);
+  assert.equal(await p.createStudioProject("x".repeat(120), "ws-mine", IDEMPOTENCY_KEY).then(() => "sent", () => "refused"), "refused", "the tool's refusal still stands");
+  assert.equal(fake.calls("create_project").at(-1).name.length, 120);
+});
+
+test("brief 027, createStudioProject: a call that got no answer is sent again once, with the same idempotency key — a refusal is not, and neither is anything else", async (t) => {
+  // 1. No answer in time: the same arguments again, and the second answer is the project.
+  let hang = 1;
+  const slow = await fakeMcp(t, {
+    intercept: (seen, res) => {
+      if (seen.body?.method !== "tools/call") {
+        return false;
+      }
+      if (hang > 0) {
+        hang -= 1;
+        return true; // read, and never answered
+      }
+      json(res, 200, { jsonrpc: "2.0", id: seen.body.id, result: structured(CREATED) });
+      return true;
+    },
+  });
+  const hurried = provider(slow, { submitTimeoutMs: 5 });
+  assert.equal((await hurried.createStudioProject("A", "ws-mine", IDEMPOTENCY_KEY)).projectId, "proj-1");
+  const sent = slow.calls("create_project");
+  assert.equal(sent.length, 2);
+  assert.deepEqual(sent[1], sent[0], "the retry is the same call");
+  assert.deepEqual(sent.map((args) => args.idempotency_key), [IDEMPOTENCY_KEY, IDEMPOTENCY_KEY]);
+
+  // Never an answer: two tries, then a throw that says a project may exist — not a loop, and no third key.
+  hang = Number.POSITIVE_INFINITY;
+  await assert.rejects(
+    hurried.createStudioProject("A", "ws-mine", "idem-second-attempt"),
+    /^Error: higgsfield-mcp: tools\/call create_project got no answer \(no answer within 0 s — if a firewall prompt for node is waiting, answer it and try again\) — it may or may not have been carried out: check the project in Higgsfield Studio before trying again$/,
+  );
+  assert.deepEqual(slow.calls("create_project").slice(2).map((args) => args.idempotency_key), ["idem-second-attempt", "idem-second-attempt"]);
+
+  // 2. A 5xx says nothing of whether the project was made: again, once, with the same key.
+  const flaky = await withTools(t, { create_project: (_args, nth) => (nth === 1 ? { http: 503 } : structured(CREATED)) });
+  assert.equal((await provider(flaky).createStudioProject("A", "ws-mine", IDEMPOTENCY_KEY)).projectId, "proj-1");
+  assert.deepEqual(flaky.calls("create_project").map((args) => args.idempotency_key), [IDEMPOTENCY_KEY, IDEMPOTENCY_KEY]);
+  const down = await withTools(t, { create_project: () => ({ http: 502 }) });
+  await assert.rejects(provider(down).createStudioProject("A", "ws-mine", IDEMPOTENCY_KEY), (err: Error) => err.message === "higgsfield-mcp: tools/call create_project → HTTP 502: upstream said no ([redacted])");
+  assert.equal(down.calls("create_project").length, 2);
+
+  // 3. What is an answer is not asked again: a refusal by the tool, by JSON-RPC, by HTTP 4xx.
+  for (const answer of [refusal("no"), { rpcError: { code: -32000, message: "bad arguments" } }, { http: 400 }, { http: 429 }] as ToolAnswer[]) {
+    const fake = await withTools(t, { create_project: () => answer });
+    await assert.rejects(provider(fake).createStudioProject("A", "ws-mine", IDEMPOTENCY_KEY), (err: Error) => !err.message.includes(TOKEN), JSON.stringify(answer));
+    assert.equal(fake.calls("create_project").length, 1, JSON.stringify(answer));
+  }
+
+  // 4. The other calls are sent once whatever happens: only create_project has a key to go by.
+  const other = await withTools(t, { update_project_script: () => ({ http: 503 }), get_project_script: () => ({ http: 503 }), list_workspaces: () => ({ http: 503 }) });
+  const once = provider(other);
+  await assert.rejects(once.writeProjectScript("ws-mine", "proj-1", "text"), (err: Error) => err.message === "higgsfield-mcp: tools/call update_project_script → HTTP 503: upstream said no ([redacted])");
+  await assert.rejects(once.startBreakdown("ws-mine", "proj-1"), /HTTP 503/);
+  await assert.rejects(once.applyBreakdown("ws-mine", "proj-1", "bd-1"), /HTTP 503/);
+  await assert.rejects(once.projectBreakdown("ws-mine", "proj-1"), /HTTP 503/);
+  await assert.rejects(once.selectedWorkspace(), /HTTP 503/);
+  assert.equal(other.calls("update_project_script").length, 3);
+  assert.equal(other.calls("get_project_script").length, 1);
+  assert.equal(other.calls("list_workspaces").length, 1);
+});
+
+test("brief 027, writeProjectScript: update_project_script with action { type: \"write\", content } — the whole text, unchanged, in one call", async (t) => {
+  let answer: ToolAnswer = structured({ script: { length: 1 }, links: {} });
+  const fake = await withTools(t, { update_project_script: () => answer });
+  const p = provider(fake);
+  assert.equal(HIGGSFIELD_MCP_MAX_SCRIPT_CHARS, 500_000);
+
+  // Paragraphs, leading and trailing white space, quotes, CJK, an emoji: what is sent is what was given.
+  const chapter = "\n\n  第一章　風起\r\n\r\n「你來了。」林說。\n\tHe said: \"wait\" — and left. 🌧️\n\n";
+  await p.writeProjectScript("ws-mine", "proj-1", chapter);
+  // The longest text the tool takes goes in one call too.
+  const longest = "風".repeat(HIGGSFIELD_MCP_MAX_SCRIPT_CHARS - 1) + "\n";
+  await p.writeProjectScript("ws-mine", "proj-1", longest);
+  const sent = fake.calls("update_project_script");
+  assert.deepEqual(sent[0], { workspace_id: "ws-mine", project_id: "proj-1", action: { type: "write", content: chapter } });
+  assert.equal(sent.length, 2, "one call per text: nothing is cut into parts");
+  assert.equal(sent[1].action.content === longest, true, "all 500 000 characters, as they were");
+  assert.deepEqual(Object.keys(sent[1].action), ["type", "content"]);
+
+  // Refused, or answered with an error: a throw with the reason, without the token.
+  answer = refusal("script too long for this plan");
+  await assert.rejects(p.writeProjectScript("ws-mine", "proj-1", chapter), (err: Error) => err.message === "higgsfield-mcp: update_project_script (write) was refused: script too long for this plan ([redacted])");
+  answer = structured({ error: `project is locked (${TOKEN})` });
+  await assert.rejects(p.writeProjectScript("ws-mine", "proj-1", chapter), (err: Error) => err.message === "higgsfield-mcp: update_project_script (write) failed: project is locked ([redacted])");
+
+  // Nothing to write, too much to write, or no project to write to: refused before anything is sent.
+  const asked = fake.requests.length;
+  for (const empty of ["", "  \n\t ", undefined, 7]) {
+    await assert.rejects(p.writeProjectScript("ws-mine", "proj-1", empty as unknown as string), /^Error: higgsfield-mcp: the script must be a non-empty string$/, JSON.stringify(empty));
+  }
+  await assert.rejects(p.writeProjectScript("ws-mine", "proj-1", "風".repeat(HIGGSFIELD_MCP_MAX_SCRIPT_CHARS + 1)), /^Error: higgsfield-mcp: the script is longer than 500000 characters \(it has 500001\)$/);
+  for (const [workspace, project] of [["", "proj-1"], ["ws-mine", ""], ["ws mine", "proj-1"], ["ws-mine", "https://x.example/p"]]) {
+    await assert.rejects(p.writeProjectScript(workspace, project, chapter), /^Error: higgsfield-mcp: the workspace id or the project id is not a usable id$/);
+  }
+  assert.equal(fake.requests.length, asked);
+});
+
+test("brief 027, startBreakdown and projectBreakdown: action { type: \"start_breakdown\" }, then get_project_script with view \"breakdown\" until it is ready or failed — characters and episodes as Higgsfield wrote them", async (t) => {
+  let started: ToolAnswer = structured({ breakdown: { id: "bd-1", status: "pending" } });
+  let state: Record<string, unknown> = { breakdown: { id: "bd-1", status: "pending" } };
+  const fake = await withTools(t, { update_project_script: () => started, get_project_script: () => structured({ script: { length: 9 }, ...state, links: {} }) });
+  const p = provider(fake);
+
+  assert.equal(await p.startBreakdown("ws-mine", "proj-1"), "bd-1");
+  assert.deepEqual(fake.calls("update_project_script"), [{ workspace_id: "ws-mine", project_id: "proj-1", action: { type: "start_breakdown" } }]);
+  // The id under the tool's other name for it — and an answer that names none is `""`, not a made-up id.
+  started = structured({ breakdown_id: "bd-2" });
+  assert.equal(await p.startBreakdown("ws-mine", "proj-1"), "bd-2");
+  for (const output of [{}, { ok: true }, { breakdown: {} }, { breakdown: { id: 7 } }, { breakdown_id: "" }, { id: "proj-1" }]) {
+    started = structured(output);
+    assert.equal(await p.startBreakdown("ws-mine", "proj-1"), "", JSON.stringify(output));
+  }
+  started = refusal("the script is empty");
+  await assert.rejects(p.startBreakdown("ws-mine", "proj-1"), (err: Error) => err.message === "higgsfield-mcp: update_project_script (start_breakdown) was refused: the script is empty ([redacted])");
+
+  // Still being made: the tool's own word, nothing listed.
+  assert.deepEqual(await p.projectBreakdown("ws-mine", "proj-1"), { id: "bd-1", status: "pending", characters: [], episodes: [] });
+  assert.deepEqual(await p.projectBreakdown("ws-mine", "proj-1", "bd-1"), { id: "bd-1", status: "pending", characters: [], episodes: [] });
+  // The breakdown id goes along only when one is asked about.
+  assert.deepEqual(fake.calls("get_project_script"), [
+    { workspace_id: "ws-mine", project_id: "proj-1", view: "breakdown" },
+    { workspace_id: "ws-mine", project_id: "proj-1", view: "breakdown", breakdown_id: "bd-1" },
+  ]);
+  state = { breakdown: { id: "bd-1", status: "Processing" } };
+  assert.equal((await p.projectBreakdown("ws-mine", "proj-1")).status, "processing");
+
+  // Ready: the characters and the episodes, in the tool's order.
+  state = {
+    breakdown: {
+      id: "bd-1",
+      status: "ready",
+      characters: [
+        { name: "林", description: "三十多歲的瘦高男子，\n灰色羊毛大衣。" },
+        { name: "  Mei  ", description: "" },
+        { name: "", description: "nobody" },
+        { description: "no name either" },
+        "Old Chen",
+        { name: `Spy ${TOKEN}`, description: `knows ${TOKEN}` },
+        7,
+      ],
+      episodes: [
+        { key: "ep-1", ordinal: 1, title: "風起", scenes: [{ id: "s1" }] },
+        { key: "ep-2", ordinal: 2, title: "" },
+        { key: 3, title: "No number" },
+        { ordinal: 9 },
+        { title: "Title only", ordinal: "9" },
+      ],
+      extra: "kept out",
+    },
+  };
+  assert.deepEqual(await p.projectBreakdown("ws-mine", "proj-1", "bd-1"), {
+    id: "bd-1",
+    status: "ready",
+    characters: [
+      { name: "林", description: "三十多歲的瘦高男子， 灰色羊毛大衣。" },
+      { name: "Mei" },
+      { name: "Old Chen" },
+      { name: "Spy [redacted]", description: "knows [redacted]" },
+    ],
+    episodes: [
+      { key: "ep-1", ordinal: 1, title: "風起" },
+      { key: "ep-2", ordinal: 2, title: "" },
+      // No number of its own: its place in the tool's list (the third).
+      { key: "3", ordinal: 3, title: "No number" },
+      // A number that is a string is not one: its place again (the fifth).
+      { key: "", ordinal: 5, title: "Title only" },
+    ],
+  });
+
+  // Failed: with the reason when the tool gives one — never a throw, the status is the answer.
+  state = { breakdown: { id: "bd-1", status: "failed", error: { message: `the script has no dialogue (${TOKEN})` } } };
+  assert.deepEqual(await p.projectBreakdown("ws-mine", "proj-1"), { id: "bd-1", status: "failed", characters: [], episodes: [], error: "the script has no dialogue ([redacted])" });
+  state = { breakdown: { id: "bd-1", status: "failed" } };
+  assert.deepEqual(await p.projectBreakdown("ws-mine", "proj-1"), { id: "bd-1", status: "failed", characters: [], episodes: [] });
+
+  // No breakdown in the answer (none was started, or it is not there yet): no status is made up for it.
+  state = {};
+  assert.deepEqual(await p.projectBreakdown("ws-mine", "proj-1"), { id: "", status: "", characters: [], episodes: [] });
+  assert.deepEqual(await p.projectBreakdown("ws-mine", "proj-1", "bd-1"), { id: "bd-1", status: "", characters: [], episodes: [] });
+  // A status that is not a word is not passed on.
+  state = { breakdown: { id: "bd-1", status: "<b>ready</b>" } };
+  assert.equal((await p.projectBreakdown("ws-mine", "proj-1")).status, "");
+
+  // Asking is one get_project_script each time: it starts nothing and applies nothing.
+  const gets = fake.calls("get_project_script");
+  assert.equal(gets.every((args) => args.view === "breakdown"), true);
+  assert.equal(fake.calls("update_project_script").every((args) => args.action.type === "start_breakdown"), true);
+  await assert.rejects(p.projectBreakdown("ws-mine", "proj-1", "not an id"), /^Error: higgsfield-mcp: the workspace id, the project id or the breakdown id is not a usable id$/);
+  assert.equal(fake.calls("get_project_script").length, gets.length);
+});
+
+test("brief 027, applyPreview and applyBreakdown: view \"apply_preview\" shows what apply would create; action { type: \"apply\", breakdown_id } applies — and neither calls the other", async (t) => {
+  let preview: ToolAnswer = structured({ script: { content: "the whole chapter again" }, apply_preview: { characters: [{ name: "林" }], episodes: [{ key: "ep-1", scenes: 4 }], note: `seen by ${TOKEN}` }, links: { studio: "https://higgsfield.example.test/studio/proj-1" } });
+  let applied: ToolAnswer = structured({ ok: true });
+  const fake = await withTools(t, { get_project_script: () => preview, update_project_script: () => applied });
+  const p = provider(fake);
+
+  // The tool's answer as it is — minus the script it repeats, and without the token.
+  assert.deepEqual(await p.applyPreview("ws-mine", "proj-1", "bd-1"), {
+    apply_preview: { characters: [{ name: "林" }], episodes: [{ key: "ep-1", scenes: 4 }], note: "seen by [redacted]" },
+    links: { studio: "https://higgsfield.example.test/studio/proj-1" },
+  });
+  assert.deepEqual(fake.calls("get_project_script"), [{ workspace_id: "ws-mine", project_id: "proj-1", view: "apply_preview", breakdown_id: "bd-1" }]);
+  assert.equal(fake.calls("update_project_script").length, 0, "looking applies nothing");
+
+  await p.applyBreakdown("ws-mine", "proj-1", "bd-1");
+  assert.deepEqual(fake.calls("update_project_script"), [{ workspace_id: "ws-mine", project_id: "proj-1", action: { type: "apply", breakdown_id: "bd-1" } }]);
+  assert.equal(fake.calls("get_project_script").length, 1, "applying asks for no preview of its own: who calls it has looked");
+
+  // Refusals, said without the token.
+  preview = refusal("the breakdown is not ready");
+  await assert.rejects(p.applyPreview("ws-mine", "proj-1", "bd-1"), (err: Error) => err.message === "higgsfield-mcp: get_project_script (apply_preview) was refused: the breakdown is not ready ([redacted])");
+  preview = { content: [{ type: "text", text: "nothing structured" }] };
+  await assert.rejects(p.applyPreview("ws-mine", "proj-1", "bd-1"), (err: Error) => err.message === "higgsfield-mcp: unexpected get_project_script (apply_preview) answer (not an object): nothing structured");
+  applied = refusal("not enough credits");
+  await assert.rejects(p.applyBreakdown("ws-mine", "proj-1", "bd-1"), (err: Error) => err.message === "higgsfield-mcp: update_project_script (apply) was refused: not enough credits ([redacted])");
+
+  // Without the id of a breakdown there is nothing to preview and nothing to apply: refused before anything is sent.
+  const asked = fake.requests.length;
+  for (const id of ["", "bd 1", undefined, "https://x.example/bd"]) {
+    await assert.rejects(p.applyPreview("ws-mine", "proj-1", id as unknown as string), /^Error: higgsfield-mcp: the breakdown id is not a usable id$/, JSON.stringify(id));
+    await assert.rejects(p.applyBreakdown("ws-mine", "proj-1", id as unknown as string), /^Error: higgsfield-mcp: the breakdown id is not a usable id$/, JSON.stringify(id));
+  }
+  assert.equal(fake.requests.length, asked);
+  // A Studio call generates nothing.
+  assert.equal(fake.calls("generate_video").length + fake.calls("generate_image").length, 0);
+});
+
 test("these tests never left this machine", () => {
   assert.deepEqual(LEFT_THE_MACHINE, []);
 });

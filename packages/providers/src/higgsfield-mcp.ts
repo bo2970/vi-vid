@@ -31,6 +31,17 @@ export const HIGGSFIELD_MCP_MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 export const HIGGSFIELD_MCP_MAX_IMAGE_PROMPT_CHARS = 4000;
 /** The longest image URL that is passed on (`generateImage()`, `importImage()`). */
 const MAX_IMAGE_URL_CHARS = 2048;
+/** The longest text `writeProjectScript()` hands over: `update_project_script` takes up to 500 000 characters (brief 027). */
+export const HIGGSFIELD_MCP_MAX_SCRIPT_CHARS = 500_000;
+/** The longest name `createStudioProject()` gives a project. A cap of this adapter's own — the tool's limit is not known here. */
+export const HIGGSFIELD_MCP_MAX_PROJECT_NAME_CHARS = 120;
+/** The surface a Studio project is made on: the one `create_project` takes for a script breakdown. */
+export const HIGGSFIELD_MCP_STUDIO_SURFACE = "cinematic_studio";
+/** What is kept of a breakdown: this many characters and episodes, and this much of each text. Caps of this adapter's own. */
+const MAX_BREAKDOWN_CHARACTERS = 100;
+const MAX_BREAKDOWN_EPISODES = 500;
+const MAX_BREAKDOWN_NAME_CHARS = 200;
+const MAX_BREAKDOWN_DESCRIPTION_CHARS = 2000;
 
 /**
  * How the tools besides `generate_video` and `jobs_wait` are called — the one place their
@@ -59,7 +70,33 @@ const TOOL_ARGUMENTS = {
   generate_image: (prompt: string): Record<string, unknown> => ({ params: { model: HIGGSFIELD_MCP_MODEL, prompt } }),
   /** Brief 025, from the same list: `{ url, type: "image", filename }`; the answer carries `media_id`. */
   media_import_url: (url: string, fileName: string): Record<string, unknown> => ({ url, type: "image", filename: fileName }),
+  /** Brief 027, from the owner's live `/mcp/tools`: no arguments. The answer lists the workspaces; one is `is_selected`. */
+  list_workspaces: (): Record<string, unknown> => ({}),
+  /** Brief 027, from the same list: `{ name, workspace_id, idempotency_key, surface: "cinematic_studio" }`. */
+  create_project: (name: string, workspaceId: string, idempotencyKey: string): Record<string, unknown> => ({
+    name,
+    workspace_id: workspaceId,
+    idempotency_key: idempotencyKey,
+    surface: HIGGSFIELD_MCP_STUDIO_SURFACE,
+  }),
+  /**
+   * Brief 027, from the same list: `{ workspace_id, project_id, action }`, where `action` is one of
+   * `{ type: "write", content }`, `{ type: "start_breakdown" }` and `{ type: "apply", breakdown_id }`.
+   */
+  update_project_script: (workspaceId: string, projectId: string, action: ScriptAction): Record<string, unknown> => ({ workspace_id: workspaceId, project_id: projectId, action }),
+  /** Brief 027, from the same list: `{ workspace_id, project_id, view, breakdown_id }` — the id only when one is asked about. */
+  get_project_script: (workspaceId: string, projectId: string, view: ScriptView, breakdownId?: string): Record<string, unknown> => ({
+    workspace_id: workspaceId,
+    project_id: projectId,
+    view,
+    ...(breakdownId === undefined ? {} : { breakdown_id: breakdownId }),
+  }),
 } as const;
+
+/** What `update_project_script` is asked to do with a project's script. */
+type ScriptAction = { type: "write"; content: string } | { type: "start_breakdown" } | { type: "apply"; breakdown_id: string };
+/** What `get_project_script` is asked to show. */
+type ScriptView = "state" | "breakdown" | "apply_preview";
 
 /** `jobs_wait` statuses of a job that has not started. */
 const QUEUED_STATUSES: readonly string[] = ["pending", "waiting", "queued"];
@@ -111,6 +148,43 @@ export interface HiggsfieldMcpModel {
   promptMax?: number;
 }
 
+/** A Studio project as `create_project` answers it (brief 027). */
+export interface HiggsfieldMcpStudioProject {
+  projectId: string;
+  /** The workspace the project lives in: what the tool answered, else the one it was asked for. */
+  workspaceId: string;
+  /** Where the project opens in Higgsfield's Studio: a plain https address, or `""` when the tool gave none that may be opened. */
+  studioUrl: string;
+  /** The folder generations are placed into to land in the project (`folder_id`). Not there when the tool names none. */
+  defaultFolderId?: string;
+}
+
+/** One character of a breakdown: Higgsfield's own words. */
+export interface HiggsfieldMcpBreakdownCharacter {
+  name: string;
+  description?: string;
+}
+
+/** One episode of a breakdown. */
+export interface HiggsfieldMcpBreakdownEpisode {
+  key: string;
+  /** Its number as the tool gives it; its place in the list (from 1) when the tool gives none. */
+  ordinal: number;
+  title: string;
+}
+
+/** The script breakdown of a Studio project, as `get_project_script` (`view: "breakdown"`) reports it (brief 027). */
+export interface HiggsfieldMcpBreakdown {
+  /** `""` while the tool names no breakdown. */
+  id: string;
+  /** The tool's own word, lower case: it reaches `ready` or `failed`. `""` when the answer holds no breakdown (yet). */
+  status: string;
+  characters: HiggsfieldMcpBreakdownCharacter[];
+  episodes: HiggsfieldMcpBreakdownEpisode[];
+  /** Why it failed, when the tool says. */
+  error?: string;
+}
+
 /** What every request of a session carries besides the token. */
 type SessionHeaders = Record<string, string>;
 
@@ -135,6 +209,13 @@ class SessionGone extends Error {}
 class ToolMissing extends Error {}
 
 /**
+ * A request that got no answer to go by: none in time, one that could not be read, or a `5xx`.
+ * Whether it was carried out is not known — so only a call that carries an idempotency key
+ * (`create_project`) is sent again on it.
+ */
+class NoAnswer extends Error {}
+
+/**
  * Higgsfield through its MCP server, with the account that is logged in — no API key.
  *
  * - **Transport**: MCP over streamable HTTP. One session per token (`initialize`, then
@@ -144,7 +225,10 @@ class ToolMissing extends Error {}
  *   `submitBatch()` `generate_video_batch`, `listModels()` `models_explore`, `estimateCredits()`
  *   `estimate_video_cost`, `balance()` `balance`, `generateImage()` `generate_image`,
  *   `importImage()` `media_import_url` — and `uploadImage()` `media_upload` and `media_confirm`.
- *   No other tool is ever called.
+ *   The Studio methods (brief 027) call four more: `selectedWorkspace()` `list_workspaces`,
+ *   `createStudioProject()` `create_project`, `writeProjectScript()`, `startBreakdown()` and
+ *   `applyBreakdown()` `update_project_script`, `projectBreakdown()` and `applyPreview()`
+ *   `get_project_script`. No other tool is ever called.
  * - **Auth**: `Authorization: Bearer <token>` on the MCP requests only — never on the download
  *   of the finished clip, and never to a redirect (none is followed). The token is not part of
  *   `Job.raw`, and is cut out of every error message and job error this adapter produces.
@@ -614,6 +698,190 @@ export class HiggsfieldMcpProvider implements VideoProvider {
     return mediaId;
   }
 
+  /**
+   * Not part of the contract (brief 027): the id of the workspace the account has selected —
+   * the one entry of `list_workspaces` that is `is_selected`. No other workspace is ever used:
+   * with none selected, or more than one, this throws rather than pick one. Nothing is created.
+   */
+  async selectedWorkspace(): Promise<string> {
+    const { token, output, isError, text } = await this.#callTool("list_workspaces", TOOL_ARGUMENTS.list_workspaces(), this.#timeoutMs);
+    if (isError) {
+      throw new Error(`higgsfield-mcp: list_workspaces was refused: ${quote(describe(output?.error) || text.trim(), token) || "no reason given"}`);
+    }
+    const workspaces = workspacesOf(output, text);
+    if (workspaces === undefined) {
+      throw new Error(`higgsfield-mcp: unexpected list_workspaces answer (no list of workspaces): ${quote(output ? JSON.stringify(output) : text, token)}`);
+    }
+    const selected = workspaces.filter((workspace) => workspace.is_selected === true);
+    if (selected.length !== 1) {
+      throw new Error(
+        selected.length === 0
+          ? `higgsfield-mcp: no workspace is selected in the Higgsfield account (list_workspaces marks none of its ${workspaces.length} as is_selected) — select one at Higgsfield, then try again`
+          : `higgsfield-mcp: list_workspaces marks ${selected.length} workspaces as is_selected — which one to use is not guessed`,
+      );
+    }
+    const id = [selected[0].id, selected[0].workspace_id].find((value) => typeof value === "string" && value !== "");
+    if (!isId(id)) {
+      throw new Error(`higgsfield-mcp: the selected workspace has no usable id (it has: ${Object.keys(selected[0]).join(", ").slice(0, 200) || "nothing"})`);
+    }
+    return id;
+  }
+
+  /**
+   * Not part of the contract (brief 027): a new Studio project — `create_project` with `{ name,
+   * workspace_id, idempotency_key, surface: "cinematic_studio" }`. This is the one call that is
+   * sent again when it got no answer to go by (`NoAnswer`): once, with the same arguments — the
+   * same `idempotencyKey` — so the two can only ever make one project. A call the tool refused
+   * is not repeated. Throws before anything is sent for a name that is empty or longer than
+   * `HIGGSFIELD_MCP_MAX_PROJECT_NAME_CHARS`, and for a workspace id or a key that is not a plain id.
+   */
+  async createStudioProject(name: string, workspaceId: string, idempotencyKey: string): Promise<HiggsfieldMcpStudioProject> {
+    const title = typeof name === "string" ? name.trim() : "";
+    if (title === "" || title.length > HIGGSFIELD_MCP_MAX_PROJECT_NAME_CHARS) {
+      throw new Error(`higgsfield-mcp: the project name must be a non-empty string of at most ${HIGGSFIELD_MCP_MAX_PROJECT_NAME_CHARS} characters`);
+    }
+    if (!isId(workspaceId)) {
+      throw new Error("higgsfield-mcp: the workspace id is not a usable id");
+    }
+    if (!isId(idempotencyKey) || idempotencyKey.length < 8) {
+      throw new Error("higgsfield-mcp: the idempotency key must be a plain id of at least 8 characters");
+    }
+    const args = TOOL_ARGUMENTS.create_project(title, workspaceId, idempotencyKey);
+    let answer: ToolOutput & { token: string };
+    try {
+      answer = await this.#callTool("create_project", args, this.#submitTimeoutMs);
+    } catch (err) {
+      if (!(err instanceof NoAnswer)) {
+        throw err;
+      }
+      // It may have been carried out: the same key again makes no second project.
+      answer = await this.#callTool("create_project", args, this.#submitTimeoutMs);
+    }
+    const { token, output, isError, text } = answer;
+    if (isError) {
+      throw new Error(`higgsfield-mcp: create_project was refused: ${quote(describe(output?.error) || text.trim(), token) || "no reason given"}`);
+    }
+    const projectId = output?.project_id;
+    if (!isId(projectId)) {
+      if (isPresent(output?.error)) {
+        throw new Error(`higgsfield-mcp: create_project failed: ${quote(describe(output?.error), token)}`);
+      }
+      throw new Error(
+        `higgsfield-mcp: unexpected create_project answer (no project_id): ${quote(output ? JSON.stringify(output) : text, token)}` +
+          " — a project may or may not have been created: check Higgsfield Studio before trying again.",
+      );
+    }
+    const project: HiggsfieldMcpStudioProject = {
+      projectId,
+      workspaceId: isId(output?.workspace_id) ? output.workspace_id : workspaceId,
+      // Opened in a browser tab: nothing but a plain https address is passed on.
+      studioUrl: isImageUrl(output?.studio_url) ? output.studio_url : "",
+    };
+    if (isId(output?.default_folder_id)) {
+      project.defaultFolderId = output.default_folder_id;
+    }
+    return project;
+  }
+
+  /**
+   * Not part of the contract (brief 027): hand a project its script — `update_project_script`
+   * with `action: { type: "write", content }`. The text goes as it is: not trimmed, not cut into
+   * parts, nothing added. Throws before anything is sent for a text that is empty or longer than
+   * `HIGGSFIELD_MCP_MAX_SCRIPT_CHARS`; throws when the tool refuses. Sent once.
+   */
+  async writeProjectScript(workspaceId: string, projectId: string, content: string): Promise<void> {
+    if (typeof content !== "string" || content.trim() === "") {
+      throw new Error("higgsfield-mcp: the script must be a non-empty string");
+    }
+    if (content.length > HIGGSFIELD_MCP_MAX_SCRIPT_CHARS) {
+      throw new Error(`higgsfield-mcp: the script is longer than ${HIGGSFIELD_MCP_MAX_SCRIPT_CHARS} characters (it has ${content.length})`);
+    }
+    await this.#scriptAction(workspaceId, projectId, { type: "write", content });
+  }
+
+  /**
+   * Not part of the contract (brief 027): have Higgsfield break the project's script down into
+   * characters and episodes — `action: { type: "start_breakdown" }`. Resolves to the id of the
+   * breakdown when the answer names one (`breakdown.id`, else `breakdown_id`), and to `""` when
+   * it does not: `projectBreakdown()` reports it then. Sent once — a second breakdown is not started.
+   */
+  async startBreakdown(workspaceId: string, projectId: string): Promise<string> {
+    const output = await this.#scriptAction(workspaceId, projectId, { type: "start_breakdown" });
+    const id = [asRecord(output?.breakdown)?.id, output?.breakdown_id].find((value) => typeof value === "string" && value !== "");
+    return isId(id) ? id : "";
+  }
+
+  /**
+   * Not part of the contract (brief 027): make the breakdown the project's own — `action:
+   * { type: "apply", breakdown_id }`. This is the step the owner approves; nothing here asks for
+   * that approval, and nothing calls this on its own. Sent once.
+   */
+  async applyBreakdown(workspaceId: string, projectId: string, breakdownId: string): Promise<void> {
+    if (!isId(breakdownId)) {
+      throw new Error("higgsfield-mcp: the breakdown id is not a usable id");
+    }
+    await this.#scriptAction(workspaceId, projectId, { type: "apply", breakdown_id: breakdownId });
+  }
+
+  /** One `update_project_script` call: its answer, or a throw when the ids are not ids, or the tool refused. */
+  async #scriptAction(workspaceId: string, projectId: string, action: ScriptAction): Promise<Record<string, unknown> | undefined> {
+    if (!isId(workspaceId) || !isId(projectId)) {
+      throw new Error("higgsfield-mcp: the workspace id or the project id is not a usable id");
+    }
+    const what = `update_project_script (${action.type})`;
+    const { token, output, isError, text } = await this.#callTool("update_project_script", TOOL_ARGUMENTS.update_project_script(workspaceId, projectId, action), this.#submitTimeoutMs);
+    if (isError) {
+      throw new Error(`higgsfield-mcp: ${what} was refused: ${quote(describe(output?.error) || text.trim(), token) || "no reason given"}`);
+    }
+    if (isPresent(output?.error)) {
+      throw new Error(`higgsfield-mcp: ${what} failed: ${quote(describe(output?.error), token)}`);
+    }
+    return output;
+  }
+
+  /** One `get_project_script` call: its answer, or a throw when the ids are not ids, the tool refused, or it answered with nothing to read. */
+  async #scriptView(workspaceId: string, projectId: string, view: ScriptView, breakdownId?: string): Promise<{ token: string; output: Record<string, unknown> }> {
+    if (!isId(workspaceId) || !isId(projectId) || (breakdownId !== undefined && !isId(breakdownId))) {
+      throw new Error("higgsfield-mcp: the workspace id, the project id or the breakdown id is not a usable id");
+    }
+    const what = `get_project_script (${view})`;
+    const { token, output, isError, text } = await this.#callTool("get_project_script", TOOL_ARGUMENTS.get_project_script(workspaceId, projectId, view, breakdownId), this.#timeoutMs);
+    if (isError) {
+      throw new Error(`higgsfield-mcp: ${what} was refused: ${quote(describe(output?.error) || text.trim(), token) || "no reason given"}`);
+    }
+    if (!output) {
+      throw new Error(`higgsfield-mcp: unexpected ${what} answer (not an object): ${quote(text, token)}`);
+    }
+    return { token, output };
+  }
+
+  /**
+   * Not part of the contract (brief 027): how the breakdown of a project stands —
+   * `get_project_script` with `view: "breakdown"` (and `breakdown_id`, when one is asked about).
+   * One call, nothing started. Resolves to the breakdown's id, its status in the tool's own word
+   * (it reaches `ready` or `failed`; `""` when the answer holds no breakdown yet), and its
+   * characters and episodes as Higgsfield wrote them — never to a status of this adapter's making.
+   */
+  async projectBreakdown(workspaceId: string, projectId: string, breakdownId?: string): Promise<HiggsfieldMcpBreakdown> {
+    const { token, output } = await this.#scriptView(workspaceId, projectId, "breakdown", breakdownId);
+    return breakdownOf(output, token, breakdownId);
+  }
+
+  /**
+   * Not part of the contract (brief 027): what applying a breakdown would create —
+   * `get_project_script` with `view: "apply_preview"` and the breakdown's id. One call; nothing
+   * is applied. Resolves to the tool's answer as it is, without the script it may repeat (the
+   * text that was handed over): what it holds is Higgsfield's to say, and is shown, not interpreted.
+   */
+  async applyPreview(workspaceId: string, projectId: string, breakdownId: string): Promise<Record<string, unknown>> {
+    if (!isId(breakdownId)) {
+      throw new Error("higgsfield-mcp: the breakdown id is not a usable id");
+    }
+    const { output } = await this.#scriptView(workspaceId, projectId, "apply_preview", breakdownId);
+    const { script: _script, ...preview } = output;
+    return preview;
+  }
+
   async fetch(job: Job): Promise<Uint8Array> {
     if (job.status !== "succeeded" || !job.videoUrl) {
       throw new Error(`job ${job.jobId} is not finished (status: ${job.status})`);
@@ -761,7 +1029,7 @@ export class HiggsfieldMcpProvider implements VideoProvider {
           signal: controller.signal,
         });
       } catch (err) {
-        throw new Error(clean(`higgsfield-mcp: ${what} got no answer (${noAnswer(controller, timeoutMs, err)})${unknownOutcome(what)}`));
+        throw new NoAnswer(clean(`higgsfield-mcp: ${what} got no answer (${noAnswer(controller, timeoutMs, err)})${unknownOutcome(what)}`));
       }
       if (res.status === 404 && session["Mcp-Session-Id"] !== undefined) {
         await res.body?.cancel().catch(() => {});
@@ -783,13 +1051,15 @@ export class HiggsfieldMcpProvider implements VideoProvider {
       }
       if (!res.ok) {
         const detail = quote(await readText(res).catch(() => ""), token);
-        throw new Error(`higgsfield-mcp: ${what} → HTTP ${res.status}${detail ? `: ${detail}` : ""}`);
+        const text = `higgsfield-mcp: ${what} → HTTP ${res.status}${detail ? `: ${detail}` : ""}`;
+        // A `5xx` says nothing of whether the call was carried out; anything else is the server's refusal.
+        throw res.status >= 500 ? new NoAnswer(text) : new Error(text);
       }
       let reply: Record<string, unknown> | undefined;
       try {
         reply = (res.headers.get("content-type") ?? "").includes("text/event-stream") ? await readEventStream(res, id) : pick(parseJson(await readText(res)), id);
       } catch (err) {
-        throw new Error(clean(`higgsfield-mcp: the answer to ${what} could not be read (${noAnswer(controller, timeoutMs, err)})${unknownOutcome(what)}`));
+        throw new NoAnswer(clean(`higgsfield-mcp: the answer to ${what} could not be read (${noAnswer(controller, timeoutMs, err)})${unknownOutcome(what)}`));
       }
       if (!reply) {
         throw new Error(`higgsfield-mcp: the answer to ${what} is not a JSON-RPC response${unknownOutcome(what)}`);
@@ -954,6 +1224,77 @@ function isMediaId(value: unknown): value is string {
   return typeof value === "string" && /^[\x21-\x7e]{1,200}$/.test(value) && !/^[a-z][a-z0-9+.-]*:\/\//i.test(value);
 }
 
+/** An id of Higgsfield's — a workspace, a project, a breakdown, a folder — as a tool argument: held to what a media id is held to. */
+function isId(value: unknown): value is string {
+  return isMediaId(value);
+}
+
+/**
+ * The workspaces in an answer of `list_workspaces`: the list under `workspaces` (else `items`,
+ * `results`, `data`, `list` — or the answer itself, when its text is a JSON list), its entries
+ * that are objects. `undefined` when the answer holds no list at all.
+ */
+function workspacesOf(output: Record<string, unknown> | undefined, text: string): Record<string, unknown>[] | undefined {
+  let list: unknown[] | undefined;
+  for (const key of ["workspaces", "items", "results", "data", "list"]) {
+    if (Array.isArray(output?.[key])) {
+      list = output[key] as unknown[];
+      break;
+    }
+  }
+  if (!list) {
+    const parsed = output === undefined ? parseJson(text.trim()) : undefined;
+    if (!Array.isArray(parsed)) {
+      return undefined;
+    }
+    list = parsed;
+  }
+  return list.map(asRecord).filter((entry): entry is Record<string, unknown> => entry !== undefined);
+}
+
+/** A text of a breakdown, made fit to pass on: the token cut out, on one line, cut to `max` characters. `""` for what is no text. */
+function breakdownText(value: unknown, token: string, max: number): string {
+  return typeof value === "string" ? redact(value, token).replace(/\s+/g, " ").trim().slice(0, max) : "";
+}
+
+/**
+ * The breakdown in an answer of `get_project_script`: its `breakdown` object — `id`, `status`,
+ * `characters` (`{ name, description? }`; an entry without a name is left out) and `episodes`
+ * (`{ key, ordinal, title }`; one with neither key nor title is left out, and one without a
+ * number gets its place in the list). An answer without a `breakdown` is one that is not there
+ * yet: status `""`, nothing listed, and the id that was asked about (`asked`), if any.
+ */
+function breakdownOf(output: Record<string, unknown>, token: string, asked?: string): HiggsfieldMcpBreakdown {
+  const breakdown = asRecord(output.breakdown);
+  if (!breakdown) {
+    return { id: asked ?? "", status: "", characters: [], episodes: [] };
+  }
+  const status = typeof breakdown.status === "string" && /^[\w.-]{1,40}$/.test(breakdown.status.trim()) ? breakdown.status.trim().toLowerCase() : "";
+  const characters: HiggsfieldMcpBreakdownCharacter[] = [];
+  for (const entry of Array.isArray(breakdown.characters) ? breakdown.characters : []) {
+    const record = asRecord(entry);
+    const name = breakdownText(typeof entry === "string" ? entry : record?.name, token, MAX_BREAKDOWN_NAME_CHARS);
+    if (name === "" || characters.length >= MAX_BREAKDOWN_CHARACTERS) {
+      continue;
+    }
+    const description = breakdownText(record?.description, token, MAX_BREAKDOWN_DESCRIPTION_CHARS);
+    characters.push(description === "" ? { name } : { name, description });
+  }
+  const episodes: HiggsfieldMcpBreakdownEpisode[] = [];
+  for (const [at, entry] of (Array.isArray(breakdown.episodes) ? breakdown.episodes : []).entries()) {
+    const record = asRecord(entry);
+    const key = breakdownText(typeof record?.key === "number" ? String(record.key) : record?.key, token, MAX_BREAKDOWN_NAME_CHARS);
+    const title = breakdownText(record?.title, token, MAX_BREAKDOWN_NAME_CHARS);
+    if ((key === "" && title === "") || episodes.length >= MAX_BREAKDOWN_EPISODES) {
+      continue;
+    }
+    episodes.push({ key, ordinal: typeof record?.ordinal === "number" && Number.isFinite(record.ordinal) ? record.ordinal : at + 1, title });
+  }
+  const id = typeof breakdown.id === "string" && isId(breakdown.id) ? breakdown.id : (asked ?? "");
+  const error = status === "failed" ? quote(describe(breakdown.error) || describe(breakdown.message), token) : "";
+  return { id, status, characters, episodes, ...(error === "" ? {} : { error }) };
+}
+
 /**
  * What an answer of `media_upload` or `media_confirm` says: where the bytes go (`upload_url`,
  * else `uploadUrl`, `put_url`, `presigned_url`, `signed_url`, `url`) and the media's id
@@ -1006,8 +1347,14 @@ function toolOutput(result: Record<string, unknown>): ToolOutput {
   return { output, isError: result.isError === true, text: texts.join("\n") };
 }
 
-/** A sentence for a call whose outcome is unknown — only `generate_video`, its batch and `generate_image` start something that is billed. */
+/**
+ * A sentence for a call whose outcome is unknown — `generate_video`, its batch and `generate_image`
+ * start something that is billed; `create_project` and `update_project_script` change a Studio project.
+ */
 function unknownOutcome(what: string): string {
+  if (what === "tools/call create_project" || what === "tools/call update_project_script") {
+    return " — it may or may not have been carried out: check the project in Higgsfield Studio before trying again";
+  }
   return what === "tools/call generate_video" || what === "tools/call generate_video_batch" || what === "tools/call generate_image"
     ? " — it may or may not have been accepted, and it is not sent again: check the Higgsfield account before generating again"
     : "";
