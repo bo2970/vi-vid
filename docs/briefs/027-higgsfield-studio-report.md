@@ -120,8 +120,13 @@ should look at first:
 
 `list_workspaces` returned **one workspace with no `is_selected` field at all**, so v20 refused with
 「no workspace is selected … of its 1」. v20.1 picks the only workspace when the account has exactly
-one; two or more still require an explicit `is_selected: true`. The real breakdown, apply and
-generation answers remain unverified here.
+one; two or more still require an explicit `is_selected: true`.
+
+A real 42,825-character run sat `in_progress` with the Studio canvas empty and **no credit spend**.
+That last fact is expected (breakdown analysis is not a `GENERATE`; credits are spent in Studio's
+canvas), but the stall is not. `GET /studio/last` was added as a read-only diagnostic: open it in a
+browser on the same machine to see the last project's id, the written script's character count
+(never its text), and `get_project_script(view:"state")`. It starts/applies/buys nothing.
 
 ## Unverifiable here
 

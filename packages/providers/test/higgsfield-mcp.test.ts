@@ -1494,6 +1494,22 @@ test("brief 027, selectedWorkspace: the one is_selected workspace, or the only w
   assert.deepEqual([...new Set(fake.rpc("tools/call").map((request) => request.body.params.name))], ["list_workspaces"]);
 });
 
+test("studioState: two read-only script views, the written script's length — never its text", async (t) => {
+  const written = "Shelly 和 Samantha 的全文".repeat(20);
+  const state = structured({ breakdown: { status: "in_progress" }, script: { length: written.length } });
+  const content = structured({ script: { content: written, version: "v7" } });
+  const fake = await withTools(t, { get_project_script: (args: { view: string }) => (args.view === "state" ? state : content) });
+  const out = await provider(fake).studioState("ws-1", "proj-1");
+  assert.deepEqual(fake.calls("get_project_script"), [
+    { workspace_id: "ws-1", project_id: "proj-1", view: "state" },
+    { workspace_id: "ws-1", project_id: "proj-1", view: "content" },
+  ]);
+  assert.equal(out.script.chars, written.length);
+  assert.equal(out.script.hasText, true);
+  assert.deepEqual(out.state, { breakdown: { status: "in_progress" } });
+  assert.equal(JSON.stringify(out).includes("Shelly"), false, "the diagnostic never sends the owner's text back");
+});
+
 test("brief 027, createStudioProject: create_project with { name, workspace_id, idempotency_key, surface: \"cinematic_studio\" } — and its answer as { projectId, workspaceId, studioUrl, defaultFolderId }", async (t) => {
   let answer: ToolAnswer = structured(CREATED);
   const fake = await withTools(t, { create_project: () => answer });

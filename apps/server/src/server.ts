@@ -393,6 +393,7 @@ const TOOL_ROUTES: Record<string, readonly string[]> = {
   // Brief 027: the whole text handed to Higgsfield's Studio — a project, its script, its breakdown; then how that stands; then applying it.
   "/studio/start": ["POST"],
   "/studio/status": ["GET"],
+  "/studio/last": ["GET"],
   "/studio/apply": ["POST"],
 };
 /** The page the browser lands on after the login: nothing may be loaded by it, kept of it, or told by it to another site. */
@@ -471,6 +472,8 @@ export function createServer(opts: ServerOptions = {}): http.Server {
    * did not make is not passed on to Higgsfield. Insertion-ordered: the first is the oldest.
    */
   const studioProjects = new Map<string, StudioProject>();
+  /** The last project this server made, for the read-only `GET /studio/last` diagnostic. Memory only. */
+  let lastStudioProjectId = "";
   /** Bumped whenever a login ends or a new one begins: what was asked of the old one is not kept for the new. */
   let accountEpoch = 0;
 
@@ -481,6 +484,7 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     character = undefined;
     characterSheets.clear();
     studioProjects.clear();
+    lastStudioProjectId = "";
   }
 
   /** The media id of the image held for the character `name` — the only thing a name a caller sends is ever turned into. */
@@ -1563,6 +1567,7 @@ export function createServer(opts: ServerOptions = {}): http.Server {
         return changed();
       }
       studioProjects.set(project.projectId, { workspaceId: project.workspaceId, studioUrl: project.studioUrl, breakdownId, readyBreakdownId: "" });
+      lastStudioProjectId = project.projectId;
       while (studioProjects.size > MAX_HELD_STUDIO_PROJECTS) {
         const oldest = studioProjects.keys().next().value;
         if (oldest === undefined) {
@@ -1596,6 +1601,26 @@ export function createServer(opts: ServerOptions = {}): http.Server {
       sendJson(res, 404, { error: "unknown Studio project: this server holds only the projects it made for the current Higgsfield login (they are forgotten on logout and on restart)" });
     }
     return project;
+  }
+
+  /**
+   * Read-only diagnostic for the last project this server made: `GET /studio/last`. Answers the
+   * project id, the script's length (never its text), and `get_project_script(view:"state")` with
+   * repeated script removed. A normal browser navigation on this machine can read it; nothing is
+   * started, applied or bought.
+   */
+  async function studioLastState(res: http.ServerResponse, tools: HiggsfieldMcpProvider): Promise<void> {
+    const project = studioProjects.get(lastStudioProjectId);
+    if (!project) {
+      return sendJson(res, 404, { error: "this server holds no Studio project: log in, press 交給 Higgsfield Studio again, then read /studio/last" });
+    }
+    try {
+      const state = await tools.studioState(project.workspaceId, lastStudioProjectId);
+      sendJson(res, 200, { projectId: lastStudioProjectId, workspaceId: project.workspaceId, breakdownId: project.breakdownId, ...state });
+    } catch (err) {
+      const { status, error } = toolFailure(err, "the project state could not be read");
+      sendJson(res, status, { error });
+    }
   }
 
   /**
@@ -1814,6 +1839,10 @@ export function createServer(opts: ServerOptions = {}): http.Server {
       if (path === "/studio/status") {
         req.resume(); // no body is read
         return studioStatus(res, tools, query);
+      }
+      if (path === "/studio/last") {
+        req.resume();
+        return studioLastState(res, tools);
       }
       if (path === "/studio/apply") {
         return studioApply(req, res, tools);

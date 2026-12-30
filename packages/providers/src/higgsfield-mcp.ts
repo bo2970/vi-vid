@@ -150,6 +150,12 @@ export interface HiggsfieldMcpModel {
   promptMax?: number;
 }
 
+/** Read-only diagnostic for a Studio project: script length and raw state, never the script's text. */
+export interface HiggsfieldMcpStudioState {
+  state: Record<string, unknown>;
+  script: { chars: number; hasText: boolean; fields: string[] };
+}
+
 /** A Studio project as `create_project` answers it (brief 027). */
 export interface HiggsfieldMcpStudioProject {
   projectId: string;
@@ -858,6 +864,26 @@ export class HiggsfieldMcpProvider implements VideoProvider {
       throw new Error(`higgsfield-mcp: unexpected ${what} answer (not an object): ${quote(text, token)}`);
     }
     return { token, output };
+  }
+
+  /**
+   * Not part of the contract (diagnostics after the 027 live run): read the project's state and the
+   * written script's length without sending the script back. Two read-only `get_project_script`
+   * calls; nothing started, applied or bought.
+   */
+  async studioState(workspaceId: string, projectId: string): Promise<HiggsfieldMcpStudioState> {
+    const state = (await this.#scriptView(workspaceId, projectId, "state")).output;
+    const content = (await this.#scriptView(workspaceId, projectId, "content")).output;
+    const script = asRecord(content.script) ?? content;
+    const written = [script.content, script.text, content.content, content.text].find((value) => typeof value === "string" && value !== "");
+    const strip = (output: Record<string, unknown>): Record<string, unknown> => {
+      const { script: _s, content: _c, text: _t, ...rest } = output;
+      return rest;
+    };
+    return {
+      state: strip(state),
+      script: { chars: typeof written === "string" ? written.length : 0, hasText: typeof written === "string" && written !== "", fields: Object.keys(script) },
+    };
   }
 
   /**

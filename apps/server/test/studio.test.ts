@@ -206,6 +206,10 @@ async function fakeHiggsfield(t: TestContext) {
       return noSuchTool();
     }
     if (name === "get_project_script") {
+      if (args.view === "content") {
+        // As the live tool may: the whole script, plus its version, comes back in `script`.
+        return answer({ script: { content: scripts.get(args.project_id) ?? "", version: "v1" } });
+      }
       if (args.view === "apply_preview") {
         // As the live tool may: the whole script comes back with it.
         return answer({ script: { content: scripts.get(args.project_id) ?? "" }, ...quirks.preview });
@@ -323,6 +327,7 @@ const START = { text: `${CHAPTER}${MARK}` };
 const ROUTES: { method: string; path: string; body?: unknown }[] = [
   { method: "POST", path: "/studio/start", body: START },
   { method: "GET", path: "/studio/status?project=proj-1" },
+  { method: "GET", path: "/studio/last" },
   { method: "POST", path: "/studio/apply", body: { projectId: "proj-1", breakdownId: "bd-1", confirm: true } },
 ];
 
@@ -816,6 +821,29 @@ test("brief 027, the server keeps track of at most 20 Studio projects: the one m
   assert.equal((await h.call("GET", "/studio/status?project=proj-1")).status, 404);
   assert.equal((await h.call("GET", "/studio/status?project=proj-2")).status, 200);
   assert.equal((await h.call("GET", "/studio/status?project=proj-21")).status, 200);
+});
+
+test("diagnostic GET /studio/last: the last project's script length and raw state, never the text or a token", async (t) => {
+  const fake = await fakeHiggsfield(t);
+  const h = await start(t, fake);
+  assert.equal((await h.call("GET", "/studio/last")).status, 401, "not even a diagnostic without a login");
+  await login(h);
+  assert.equal((await h.call("GET", "/studio/last")).status, 404, "no project yet");
+
+  fake.quirks.breakdown = { status: "in_progress" };
+  const text = `${CHAPTER}${MARK}`;
+  const started = await h.call("POST", "/studio/start", { text }, { Origin: EXTENSION });
+  assert.equal(started.status, 201, started.text);
+  const last = await h.call("GET", "/studio/last");
+  assert.equal(last.status, 200, last.text);
+  assert.equal(last.json.projectId, started.json.projectId);
+  assert.equal(last.json.breakdownId, started.json.breakdownId);
+  assert.equal(last.json.script.chars, text.length);
+  assert.equal(last.json.script.hasText, true);
+  assert.deepEqual(last.json.state.breakdown, { id: "bd-1", status: "in_progress" });
+  assert.equal(JSON.stringify(last.json).includes(MARK), false, "no owner text in the answer");
+  assertNothingKept(h, "/studio/last");
+  assert.deepEqual(fake.tools().filter((name) => name.startsWith("get_project_script")), ["get_project_script:state", "get_project_script:content"]);
 });
 
 test("brief 027, nothing in this file tried to leave this machine", () => {
