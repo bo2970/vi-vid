@@ -17,6 +17,8 @@ import {
   parseHiggsfieldCredential,
 } from "../../../packages/providers/src/index.ts";
 import type { ComfyOptions, HiggsfieldMcpModel, HiggsfieldOptions, Job, VideoProvider, VideoRequest } from "../../../packages/providers/src/index.ts";
+import { HIGGSFIELD_MCP_MAX_PROJECT_NAME_CHARS, HIGGSFIELD_MCP_MAX_SCRIPT_CHARS } from "../../../packages/providers/src/higgsfield-mcp.ts";
+import type { HiggsfieldMcpBreakdown } from "../../../packages/providers/src/higgsfield-mcp.ts";
 import { LAZY_CHARS_PER_SCENE_RANGE, lazySplit } from "./lazy-split.ts";
 import { MAX_CHARACTER_DESCRIPTION_CHARS, MAX_CHARACTER_NAME_CHARS, MAX_PLAN_CHARACTERS, isLoopbackUrl, llmFetch as defaultLlmFetch, splitScenes } from "./llm.ts";
 import type { LlmConfig, LlmUnloader, LocalLlmHint, MatureMode, ScenePlan } from "./llm.ts";
@@ -224,6 +226,24 @@ interface SceneInput {
 const MAX_HELD_CHARACTER_IMAGES = 32;
 
 /**
+ * A Studio project this server made for the login that is held (brief 027): what is needed to ask
+ * about it again. Memory only, and never the text that was written into it.
+ */
+interface StudioProject {
+  workspaceId: string;
+  studioUrl: string;
+  /** The breakdown Higgsfield last named for the project; `""` until it names one. */
+  breakdownId: string;
+  /** The breakdown Higgsfield last reported as `ready`: the only one that may be previewed or applied. `""` until one is. */
+  readyBreakdownId: string;
+}
+
+/** The Studio projects the server keeps track of at a time; the one made longest ago goes first. */
+const MAX_HELD_STUDIO_PROJECTS = 20;
+/** The status a breakdown is answered with while Higgsfield reports none for it: there is nothing to show yet. */
+export const STUDIO_PENDING = "pending";
+
+/**
  * What `generate_image` is asked for, for a character described as `description`: one clean
  * reference sheet. The character's name is not part of it — the look is what is drawn.
  */
@@ -331,6 +351,11 @@ export const NEED_LOGIN = "請先登入 Higgsfield";
 const DEFAULT_MODEL_LIST_TTL_MS = 5 * 60 * 1000;
 
 const MAX_BODY_BYTES = 1024 * 1024;
+/**
+ * The body of `POST /studio/start` (brief 027) may be larger: it carries a whole text of up to
+ * `HIGGSFIELD_MCP_MAX_SCRIPT_CHARS` characters, three bytes each in Chinese, more where JSON escapes one.
+ */
+const MAX_STUDIO_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_SPLIT_TEXT_CHARS = 100_000;
 const MAX_BATCH_SCENES = 20;
 /** Extra polls a succeeded scene gets while its cost is unsettled (pika bills a little after the clip is done). */
@@ -365,6 +390,10 @@ const TOOL_ROUTES: Record<string, readonly string[]> = {
   "/character": ["GET", "POST", "DELETE"],
   // Brief 025: one image per character of a plan, made by Higgsfield (POST — it spends credits), and which are held (GET).
   "/characters/images": ["GET", "POST"],
+  // Brief 027: the whole text handed to Higgsfield's Studio — a project, its script, its breakdown; then how that stands; then applying it.
+  "/studio/start": ["POST"],
+  "/studio/status": ["GET"],
+  "/studio/apply": ["POST"],
 };
 /** The page the browser lands on after the login: nothing may be loaded by it, kept of it, or told by it to another site. */
 const CALLBACK_HEADERS: Record<string, string> = {
@@ -436,6 +465,12 @@ export function createServer(opts: ServerOptions = {}): http.Server {
    * Insertion-ordered, so the first entry is the one made longest ago.
    */
   const characterSheets = new Map<string, CharacterSheet>();
+  /**
+   * The Studio projects made for the login that is held (brief 027), by project id: gone with the
+   * login. Memory only. A project id a caller names is only ever looked up here — one this server
+   * did not make is not passed on to Higgsfield. Insertion-ordered: the first is the oldest.
+   */
+  const studioProjects = new Map<string, StudioProject>();
   /** Bumped whenever a login ends or a new one begins: what was asked of the old one is not kept for the new. */
   let accountEpoch = 0;
 
@@ -445,6 +480,7 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     accountModels = undefined;
     character = undefined;
     characterSheets.clear();
+    studioProjects.clear();
   }
 
   /** The media id of the image held for the character `name` — the only thing a name a caller sends is ever turned into. */
@@ -1463,6 +1499,197 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     sendJson(res, 200, { characters: results });
   }
 
+  /** What the browser is told of a breakdown: its status, its characters and episodes, its id — and why it failed, when Higgsfield says. */
+  function breakdownView(breakdown: HiggsfieldMcpBreakdown): Record<string, unknown> {
+    return {
+      status: breakdown.status === "" ? STUDIO_PENDING : breakdown.status,
+      characters: breakdown.characters,
+      episodes: breakdown.episodes,
+      breakdownId: breakdown.id,
+      ...(breakdown.error === undefined ? {} : { error: breakdown.error }),
+    };
+  }
+
+  /**
+   * `POST /studio/start` `{ text, name? }` (brief 027): hand the whole text to Higgsfield's Studio.
+   * In turn: the workspace the account has selected (`list_workspaces`), a new `cinematic_studio`
+   * project in it (`create_project`, with an idempotency key made here and held only until that
+   * call has returned), the text written into it as it is (`update_project_script`, `write` — one
+   * call, no cutting, no storyboard of this server's, nothing added), and its breakdown started
+   * (`start_breakdown`). Answers `201 { projectId, workspaceId, studioUrl, breakdownId }`.
+   *
+   * The body takes `text` and `name` and nothing else: a workspace or a project is never the
+   * caller's to name. The text is held for the one write and kept nowhere — not in memory after
+   * it, never on disk, never in a log. What is kept is the project's ids, for as long as the login lasts.
+   */
+  async function studioStart(req: http.IncomingMessage, res: http.ServerResponse, tools: HiggsfieldMcpProvider): Promise<void> {
+    const input = await readJsonObject(req, res, false, MAX_STUDIO_BODY_BYTES);
+    if (!input) {
+      return;
+    }
+    const refuse = (error: string, status = 400): void => sendJson(res, status, { error });
+    const unknown = Object.keys(input).find((key) => key !== "text" && key !== "name");
+    if (unknown !== undefined) {
+      return refuse(`the body has no field ${JSON.stringify(unknown).slice(0, 60)}: it takes text and name — the workspace and the project are the server's to choose`);
+    }
+    const { text } = input;
+    if (!isNonEmptyString(text)) {
+      return refuse("text must be a non-empty string: the whole text to hand to Higgsfield Studio");
+    }
+    if (text.length > HIGGSFIELD_MCP_MAX_SCRIPT_CHARS) {
+      return refuse(`text is too long for Higgsfield Studio: it has ${text.length} characters, the limit is ${HIGGSFIELD_MCP_MAX_SCRIPT_CHARS}`, 413);
+    }
+    if (input.name !== undefined && (!isNonEmptyString(input.name) || input.name.trim().length > HIGGSFIELD_MCP_MAX_PROJECT_NAME_CHARS)) {
+      return refuse(`name must be a non-empty string of at most ${HIGGSFIELD_MCP_MAX_PROJECT_NAME_CHARS} characters (or left out)`);
+    }
+    const name = typeof input.name === "string" ? input.name.trim().replace(/\s+/g, " ") : `ViVid ${new Date().toISOString().slice(0, 16).replace("T", " ")}`;
+
+    const epoch = accountEpoch;
+    const changed = (): void => sendJson(res, 409, { error: "the Higgsfield login changed while the text was being handed to Studio: start again" });
+    let step = "the selected workspace could not be read";
+    let made: { projectId: string; studioUrl: string } | undefined;
+    try {
+      const workspace = await tools.selectedWorkspace();
+      step = "the Studio project could not be created";
+      // Made here, for this one request, and gone when the call has returned: a retry inside it carries the same key.
+      const project = await tools.createStudioProject(name, workspace, randomUUID());
+      made = { projectId: project.projectId, studioUrl: project.studioUrl };
+      step = "the text could not be written into the Studio project";
+      await tools.writeProjectScript(project.workspaceId, project.projectId, text);
+      step = "the breakdown could not be started";
+      const breakdownId = await tools.startBreakdown(project.workspaceId, project.projectId);
+      if (epoch !== accountEpoch) {
+        // Made in the account that was logged in when it began: not this one's to ask about.
+        return changed();
+      }
+      studioProjects.set(project.projectId, { workspaceId: project.workspaceId, studioUrl: project.studioUrl, breakdownId, readyBreakdownId: "" });
+      while (studioProjects.size > MAX_HELD_STUDIO_PROJECTS) {
+        const oldest = studioProjects.keys().next().value;
+        if (oldest === undefined) {
+          break;
+        }
+        studioProjects.delete(oldest);
+      }
+      sendJson(res, 201, { projectId: project.projectId, workspaceId: project.workspaceId, studioUrl: project.studioUrl, breakdownId });
+    } catch (err) {
+      const failure = toolFailure(err, step);
+      if (failure.status === 401) {
+        return sendJson(res, 401, { error: failure.error });
+      }
+      if (epoch !== accountEpoch) {
+        return changed();
+      }
+      // A project that exists but was not finished is said, with where to find it: starting again makes another.
+      const left = made ? ` — the project ${JSON.stringify(name)} was created at Higgsfield and is left as it is; starting again makes a new one` : "";
+      sendJson(res, failure.status, { error: `${step}: ${failure.error}${left}`, ...(made && made.studioUrl !== "" ? { studioUrl: made.studioUrl } : {}) });
+    }
+  }
+
+  /** The Studio project a caller names — one this server made for the login that is held — or `undefined` after answering `400` or `404`. */
+  function studioProject(id: unknown, res: http.ServerResponse): StudioProject | undefined {
+    if (!isNonEmptyString(id)) {
+      sendJson(res, 400, { error: "the Studio project is not named: its id, as POST /studio/start answered it" });
+      return undefined;
+    }
+    const project = studioProjects.get(id);
+    if (!project) {
+      sendJson(res, 404, { error: "unknown Studio project: this server holds only the projects it made for the current Higgsfield login (they are forgotten on logout and on restart)" });
+    }
+    return project;
+  }
+
+  /**
+   * `GET /studio/status?project=<id>` (brief 027): how the breakdown of a project stands — one
+   * `get_project_script` (`view: "breakdown"`), nothing started. Answers `{ status, characters:
+   * [{ name, description? }], episodes: [{ key, ordinal, title }], breakdownId }`: the status is
+   * Higgsfield's own word (it reaches `ready` or `failed`, and a failed one carries `error` when
+   * Higgsfield says why), or `pending` while it reports no breakdown.
+   */
+  async function studioStatus(res: http.ServerResponse, tools: HiggsfieldMcpProvider, query: string): Promise<void> {
+    const projectId = new URLSearchParams(query).get("project");
+    const project = studioProject(projectId, res);
+    if (!project) {
+      return;
+    }
+    const epoch = accountEpoch;
+    let breakdown: HiggsfieldMcpBreakdown;
+    try {
+      breakdown = await tools.projectBreakdown(project.workspaceId, projectId as string, project.breakdownId === "" ? undefined : project.breakdownId);
+    } catch (err) {
+      const { status, error } = toolFailure(err, "the breakdown could not be read");
+      return sendJson(res, status, { error });
+    }
+    if (epoch !== accountEpoch) {
+      return sendJson(res, 409, { error: "the Higgsfield login changed while the breakdown was being read: start again" });
+    }
+    if (breakdown.id !== "") {
+      project.breakdownId = breakdown.id;
+      if (breakdown.status === "ready") {
+        project.readyBreakdownId = breakdown.id;
+      }
+    }
+    sendJson(res, 200, breakdownView(breakdown));
+  }
+
+  /**
+   * `POST /studio/apply` `{ projectId, breakdownId, confirm? }` (brief 027): what applying the
+   * breakdown would create, and — only with `confirm: true` — applying it.
+   *
+   * Always first: `get_project_script` with `view: "apply_preview"`. Without `confirm: true` that
+   * is all: `200 { applied: false, preview }`, for the owner to read. With it, and only when the
+   * preview could be read, `update_project_script` with `action: { type: "apply" }` follows:
+   * `200 { applied: true, preview, studioUrl }`. Nothing applies on its own, nothing is bought,
+   * and nothing is generated: that is done in Higgsfield's Studio.
+   *
+   * The breakdown is the one this server last saw `ready` for that project — any other id is refused.
+   */
+  async function studioApply(req: http.IncomingMessage, res: http.ServerResponse, tools: HiggsfieldMcpProvider): Promise<void> {
+    const input = await readJsonObject(req, res);
+    if (!input) {
+      return;
+    }
+    const unknown = Object.keys(input).find((key) => key !== "projectId" && key !== "breakdownId" && key !== "confirm");
+    if (unknown !== undefined) {
+      return sendJson(res, 400, { error: `the body has no field ${JSON.stringify(unknown).slice(0, 60)}: it takes projectId, breakdownId and confirm` });
+    }
+    if (input.confirm !== undefined && typeof input.confirm !== "boolean") {
+      return sendJson(res, 400, { error: "confirm must be true (apply) or false or left out (preview only)" });
+    }
+    if (!isNonEmptyString(input.breakdownId)) {
+      return sendJson(res, 400, { error: "breakdownId must be a non-empty string: the breakdown GET /studio/status reported as ready" });
+    }
+    const project = studioProject(input.projectId, res);
+    if (!project) {
+      return;
+    }
+    if (project.readyBreakdownId === "" || input.breakdownId !== project.readyBreakdownId) {
+      return sendJson(res, 409, { error: "this breakdown is not one GET /studio/status has reported as ready for the project: nothing was previewed or applied" });
+    }
+    const projectId = input.projectId as string;
+    const epoch = accountEpoch;
+    const changed = (): void => sendJson(res, 409, { error: "the Higgsfield login changed on the way: nothing more was done — start again" });
+    let preview: Record<string, unknown>;
+    try {
+      preview = await tools.applyPreview(project.workspaceId, projectId, project.readyBreakdownId);
+    } catch (err) {
+      const { status, error } = toolFailure(err, "the preview could not be read");
+      return sendJson(res, status, { error: status === 401 ? error : `nothing was applied — what applying would create could not be read: ${error}` });
+    }
+    if (epoch !== accountEpoch) {
+      return changed();
+    }
+    if (input.confirm !== true) {
+      return sendJson(res, 200, { applied: false, preview });
+    }
+    try {
+      await tools.applyBreakdown(project.workspaceId, projectId, project.readyBreakdownId);
+    } catch (err) {
+      const { status, error } = toolFailure(err, "the breakdown could not be applied");
+      return sendJson(res, status, { error });
+    }
+    sendJson(res, 200, { applied: true, preview, studioUrl: project.studioUrl });
+  }
+
   /** What an account route says went wrong: an `OAuthError` or `McpError` is written to be shown; anything else is not trusted to be. */
   function accountFailure(err: unknown, fallback: string): { status: number; error: string } {
     if (err instanceof OAuthError || err instanceof McpError) {
@@ -1580,6 +1807,16 @@ export function createServer(opts: ServerOptions = {}): http.Server {
         }
         req.resume(); // no body is read
         return sendJson(res, 200, { characters: heldCharacterImages() });
+      }
+      if (path === "/studio/start") {
+        return studioStart(req, res, tools);
+      }
+      if (path === "/studio/status") {
+        req.resume(); // no body is read
+        return studioStatus(res, tools, query);
+      }
+      if (path === "/studio/apply") {
+        return studioApply(req, res, tools);
       }
       if (method === "POST") {
         return uploadCharacter(req, res, tools);
@@ -1779,10 +2016,11 @@ async function readJsonObject(
   req: http.IncomingMessage,
   res: http.ServerResponse,
   allowEmpty = false,
+  limit = MAX_BODY_BYTES,
 ): Promise<Record<string, unknown> | undefined> {
-  const body = await readBody(req);
+  const body = await readBody(req, limit);
   if (body === undefined) {
-    sendJson(res, 413, { error: "request body too large (limit 1 MiB)" });
+    sendJson(res, 413, { error: `request body too large (limit ${limit / (1024 * 1024)} MiB)` });
     return undefined;
   }
   if (allowEmpty && body.trim() === "") {
@@ -1881,18 +2119,18 @@ async function readBytes(req: http.IncomingMessage, limit: number): Promise<Uint
  * Read the request body as text. Returns `undefined` when it exceeds the limit; the rest of
  * an oversized body is drained unbuffered so the client can still read the 413.
  */
-async function readBody(req: http.IncomingMessage): Promise<string | undefined> {
+async function readBody(req: http.IncomingMessage, limit = MAX_BODY_BYTES): Promise<string | undefined> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > MAX_BODY_BYTES) {
+    if (size > limit) {
       chunks.length = 0;
     } else {
       chunks.push(chunk);
     }
   }
-  return size > MAX_BODY_BYTES ? undefined : Buffer.concat(chunks).toString("utf8");
+  return size > limit ? undefined : Buffer.concat(chunks).toString("utf8");
 }
 
 function send(
