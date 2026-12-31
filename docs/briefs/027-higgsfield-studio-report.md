@@ -124,7 +124,13 @@ one; two or more still require an explicit `is_selected: true`.
 
 A real 42,825-character run sat `in_progress` with the Studio canvas empty and **no credit spend**.
 That last fact is expected (breakdown analysis is not a `GENERATE`; credits are spent in Studio's
-canvas), but the stall is not. `GET /studio/last` was added as a read-only diagnostic: open it in a
+canvas), but the stall is not. The stalled run's `GET /studio/last` showed `script.chars = 42825` (a perfect match) and
+`state.breakdown.step = "episode_split"` with empty episodes and no error: Higgsfield's own
+analysis was stuck, not our upload. The tool's contract says a new `start_breakdown` supersedes an
+active analysis, so `POST /studio/restart` and a panel 「重新分析」 button were added: the script
+already held by the server is re-analysed — no re-upload, no second project, no generation.
+
+`GET /studio/last` was added as a read-only diagnostic: open it in a
 browser on the same machine to see the last project's id, the written script's character count
 (never its text), and `get_project_script(view:"state")`. It starts/applies/buys nothing.
 

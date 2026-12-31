@@ -328,6 +328,7 @@ const ROUTES: { method: string; path: string; body?: unknown }[] = [
   { method: "POST", path: "/studio/start", body: START },
   { method: "GET", path: "/studio/status?project=proj-1" },
   { method: "GET", path: "/studio/last" },
+  { method: "POST", path: "/studio/restart", body: {} },
   { method: "POST", path: "/studio/apply", body: { projectId: "proj-1", breakdownId: "bd-1", confirm: true } },
 ];
 
@@ -844,6 +845,26 @@ test("diagnostic GET /studio/last: the last project's script length and raw stat
   assert.equal(JSON.stringify(last.json).includes(MARK), false, "no owner text in the answer");
   assertNothingKept(h, "/studio/last");
   assert.deepEqual(fake.tools().filter((name) => name.startsWith("get_project_script")), ["get_project_script:state", "get_project_script:content"]);
+});
+
+test("POST /studio/restart: supersede a stuck breakdown with the script already held — no re-upload, no generation", async (t) => {
+  const fake = await fakeHiggsfield(t);
+  const h = await start(t, fake);
+  await login(h);
+  const started = await h.call("POST", "/studio/start", { text: `${CHAPTER}${MARK}` }, { Origin: EXTENSION });
+  assert.equal(started.status, 201, started.text);
+
+  fake.quirks.started = (id) => ({ breakdown: { id: `${id}-retry`, status: "pending" } });
+  const again = await h.call("POST", "/studio/restart", {}, { Origin: EXTENSION });
+  assert.equal(again.status, 200, again.text);
+  assert.deepEqual(again.json, { breakdownId: "bd-1-retry", status: "pending" });
+  assert.deepEqual(fake.tools(), [
+    "list_workspaces", "create_project", "update_project_script:write", "update_project_script:start_breakdown",
+    "update_project_script:start_breakdown",
+  ]);
+  assert.equal(fake.calls("update_project_script").filter((call) => call.action.type === "write").length, 1, "the text was not sent twice");
+  assert.equal((await h.call("GET", "/studio/last")).json.breakdownId, "bd-1-retry");
+  assertNothingKept(h, "/studio/restart");
 });
 
 test("brief 027, nothing in this file tried to leave this machine", () => {

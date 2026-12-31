@@ -58,6 +58,7 @@ import {
   STUDIO_WAIT_MS,
   accountModels,
   authStatus,
+  studioRestart,
   batchVideoUrl,
   buildBodyFor,
   buildQuoteBody,
@@ -2014,7 +2015,11 @@ function updateStudio() {
   // Only a breakdown the server reported as ready, for a project it still holds, can be applied.
   apply.hidden = !ready || !studio.held;
   apply.disabled = studio.busy;
-  $("studioActions").hidden = open.hidden && apply.hidden;
+  const restart = $("restartBreakdown");
+  // A breakdown that is still working can be superseded — Higgsfield's own tool allows it. No text is re-sent.
+  restart.hidden = studio.breakdown === undefined || studioPhase(studio.breakdown.status) !== "working" || !studio.held;
+  restart.disabled = studio.busy;
+  $("studioActions").hidden = open.hidden && apply.hidden && restart.hidden;
   $("studioPreviewText").textContent = studio.preview;
   $("studioPreview").hidden = studio.preview === "" || apply.hidden;
   $("confirmApply").disabled = studio.busy;
@@ -2070,6 +2075,23 @@ async function handToStudio() {
   studio.studioUrl = project.studioUrl;
   studio.held = true;
   studio.breakdown = undefined;
+  studio.preview = "";
+  show($("applyStatus"), "");
+  saveStudio();
+  updateStudio();
+  followStudio();
+}
+
+/** Supersede a stuck breakdown with a new analysis of the script already held by the server. */
+async function restartStudioBreakdown() {
+  if (studio.projectId === "") {
+    return;
+  }
+  show($("studioStatus"), "重新分析中…（不重抓文字、不重新上傳）");
+  const out = await studioRestart(serverUrl());
+  studio.run += 1;
+  studio.breakdownId = out.breakdownId;
+  studio.breakdown = { status: out.status, characters: [], episodes: [], breakdownId: out.breakdownId };
   studio.preview = "";
   show($("applyStatus"), "");
   saveStudio();
@@ -2257,6 +2279,7 @@ async function startStudio() {
   $("makeVideo").addEventListener("click", () => studioOp(handToStudio));
   $("openStudio").addEventListener("click", openStudio);
   $("applyStudio").addEventListener("click", () => studioOp(previewStudioApply));
+  $("restartBreakdown").addEventListener("click", () => studioOp(restartStudioBreakdown));
   $("confirmApply").addEventListener("click", () => studioOp(confirmStudioApply));
 
   let saved = {};

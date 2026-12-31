@@ -2247,6 +2247,12 @@ export async function studioApply(baseUrl, { projectId, breakdownId, confirm } =
   return { applied: answer.applied === true, preview: isRecord(answer.preview) ? answer.preview : {}, studioUrl: isStudioUrl(answer.studioUrl) ? answer.studioUrl : "" };
 }
 
+/** Ask Higgsfield to supersede a stuck breakdown of the last project; the script already on the server is reused. */
+export async function studioRestart(baseUrl, fetchImpl = fetch) {
+  const answer = await call(fetchImpl, `${serverBase(baseUrl)}/studio/restart`, { method: "POST", headers: JSON_POST, body: "{}" });
+  return { breakdownId: text(answer.breakdownId), status: text(answer.status) || "pending" };
+}
+
 /** Where a breakdown is: `"ready"`, `"failed"`, or `"working"` for every other word Higgsfield has for it. */
 export function studioPhase(status) {
   return status === "ready" || status === "failed" ? status : "working";

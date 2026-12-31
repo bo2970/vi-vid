@@ -394,6 +394,7 @@ const TOOL_ROUTES: Record<string, readonly string[]> = {
   "/studio/start": ["POST"],
   "/studio/status": ["GET"],
   "/studio/last": ["GET"],
+  "/studio/restart": ["POST"],
   "/studio/apply": ["POST"],
 };
 /** The page the browser lands on after the login: nothing may be loaded by it, kept of it, or told by it to another site. */
@@ -1604,6 +1605,27 @@ export function createServer(opts: ServerOptions = {}): http.Server {
   }
 
   /**
+   * `POST /studio/restart`: ask Higgsfield to supersede a stuck analysis of the last project.
+   * The tool's own contract allows `start_breakdown` to replace an active analysis; the script is
+   * already on the server side, so nothing is re-uploaded and no generation is started.
+   */
+  async function studioRestart(res: http.ServerResponse, tools: HiggsfieldMcpProvider): Promise<void> {
+    const project = studioProjects.get(lastStudioProjectId);
+    if (!project) {
+      return sendJson(res, 404, { error: "this server holds no Studio project to re-analyse" });
+    }
+    try {
+      const breakdownId = await tools.startBreakdown(project.workspaceId, lastStudioProjectId);
+      project.breakdownId = breakdownId;
+      project.readyBreakdownId = "";
+      sendJson(res, 200, { breakdownId, status: "pending" });
+    } catch (err) {
+      const { status, error } = toolFailure(err, "the breakdown could not be restarted");
+      sendJson(res, status, { error });
+    }
+  }
+
+  /**
    * Read-only diagnostic for the last project this server made: `GET /studio/last`. Answers the
    * project id, the script's length (never its text), and `get_project_script(view:"state")` with
    * repeated script removed. A normal browser navigation on this machine can read it; nothing is
@@ -1843,6 +1865,10 @@ export function createServer(opts: ServerOptions = {}): http.Server {
       if (path === "/studio/last") {
         req.resume();
         return studioLastState(res, tools);
+      }
+      if (path === "/studio/restart") {
+        req.resume();
+        return studioRestart(res, tools);
       }
       if (path === "/studio/apply") {
         return studioApply(req, res, tools);

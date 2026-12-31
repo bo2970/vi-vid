@@ -6890,6 +6890,7 @@ const PANEL_IDS = [
   "studioActions",
   "openStudio",
   "applyStudio",
+  "restartBreakdown",
   "studioPreview",
   "studioPreviewText",
   "confirmApply",
@@ -6947,6 +6948,10 @@ function studioServer(account, state = {}) {
       }
       return [200, body.confirm === true ? { applied: true, preview: STUDIO_PREVIEW, studioUrl: STUDIO_URL } : { applied: false, preview: STUDIO_PREVIEW }];
     }
+    if (method === "POST" && path === "/studio/restart") {
+      state.status = { status: "pending", characters: [], episodes: [], breakdownId: "bd-9" };
+      return [200, { breakdownId: "bd-9", status: "pending" }];
+    }
     return undefined;
   });
 }
@@ -6988,7 +6993,7 @@ test("brief 027, app.html is the Studio panel: ① 抓出文本, ② 製作影�
   ]);
   // What is left of the page of before is what ① and the two settings need — nothing was renamed.
   const kept = PANEL_IDS.filter((id) => LEGACY_HTML.includes(` id="${id}"`));
-  assert.deepEqual(PANEL_IDS.filter((id) => !kept.includes(id)), ["studioNote", "studioStatus", "studioCast", "studioCharacters", "studioPlan", "studioEpisodes", "studioActions", "openStudio", "applyStudio", "studioPreview", "studioPreviewText", "confirmApply", "applyStatus"]);
+  assert.deepEqual(PANEL_IDS.filter((id) => !kept.includes(id)), ["studioNote", "studioStatus", "studioCast", "studioCharacters", "studioPlan", "studioEpisodes", "studioActions", "openStudio", "applyStudio", "restartBreakdown", "studioPreview", "studioPreviewText", "confirmApply", "applyStatus"]);
 
   // Two cards, and what can be typed into or pressed: one text, one address — no choice, no file, no key, no switch, no fold, no player.
   const titles = [...PANEL_HTML.matchAll(/<section class="card">\s*<h2><span class="step">(\d)<\/span>([^<]*)/g)];
@@ -7008,6 +7013,7 @@ test("brief 027, app.html is the Studio panel: ① 抓出文本, ② 製作影�
       ["makeVideo", "交給 Higgsfield Studio（全文）"],
       ["openStudio", "在 Studio 開啟"],
       ["applyStudio", "套用分鏡"],
+      ["restartBreakdown", "重新分析"],
       ["confirmApply", "確認套用"],
       ["closeSettings", "完成"],
       ["checkHealth", "檢查連線"],
@@ -7015,11 +7021,11 @@ test("brief 027, app.html is the Studio panel: ① 抓出文本, ② 製作影�
       ["accountLogout", "登出"],
     ],
   );
-  assert.equal(PANEL_HTML.split("<button").length - 1, 12);
+  assert.equal(PANEL_HTML.split("<button").length - 1, 13);
 
   // ②, in order: the note, the one button, the status line, the two lists, the two actions, the preview with its confirm, the apply line.
   const second = PANEL_HTML.slice(PANEL_HTML.indexOf('<span class="step">2</span>'), PANEL_HTML.indexOf('<div id="settingsView" hidden>'));
-  const order = ['id="studioNote"', '<button id="makeVideo" type="button" class="primary">交給 Higgsfield Studio（全文）</button>', '<div id="studioStatus"></div>', '<div id="studioCast" hidden>', '<div id="studioPlan" hidden>', '<div id="studioActions" class="row" hidden>', '<button id="openStudio" type="button" hidden>在 Studio 開啟</button>', '<button id="applyStudio" type="button" hidden>套用分鏡</button>', '<div id="studioPreview" hidden>', '<button id="confirmApply" type="button" class="primary">確認套用</button>', '<div id="applyStatus"></div>'].map((mark) => second.indexOf(mark));
+  const order = ['id="studioNote"', '<button id="makeVideo" type="button" class="primary">交給 Higgsfield Studio（全文）</button>', '<div id="studioStatus"></div>', '<div id="studioCast" hidden>', '<div id="studioPlan" hidden>', '<div id="studioActions" class="row" hidden>', '<button id="openStudio" type="button" hidden>在 Studio 開啟</button>', '<button id="applyStudio" type="button" hidden>套用分鏡</button>', '<button id="restartBreakdown" type="button" hidden>重新分析</button>', '<div id="studioPreview" hidden>', '<button id="confirmApply" type="button" class="primary">確認套用</button>', '<div id="applyStatus"></div>'].map((mark) => second.indexOf(mark));
   assert.equal(order.includes(-1), false, JSON.stringify(order));
   assert.deepEqual(order, order.toSorted((a, b) => a - b));
   // Nothing of ② is on screen before there is something to show: the lists, the actions and the preview start hidden.
@@ -7073,10 +7079,11 @@ test("brief 027, the wiring: the Studio panel's part of popup.js names none of t
   // Every element it asks for by name is one the page declares.
   const asked = [...new Set([...STUDIO_JS.matchAll(/\$\("([^"]+)"\)/g)].map(([, id]) => id))];
   assert.deepEqual(asked.filter((id) => !PANEL_IDS.includes(id)), []);
-  // Its four buttons, each wired once; `confirm: true` is written in one place — the handler of 確認套用.
+  // Its five buttons, each wired once; `confirm: true` is written in one place — the handler of 確認套用.
   assert.match(STUDIO_JS, /\$\("makeVideo"\)\.addEventListener\("click", \(\) => studioOp\(handToStudio\)\);/);
   assert.match(STUDIO_JS, /\$\("openStudio"\)\.addEventListener\("click", openStudio\);/);
   assert.match(STUDIO_JS, /\$\("applyStudio"\)\.addEventListener\("click", \(\) => studioOp\(previewStudioApply\)\);/);
+  assert.match(STUDIO_JS, /\$\("restartBreakdown"\)\.addEventListener\("click", \(\) => studioOp\(restartStudioBreakdown\)\);/);
   assert.match(STUDIO_JS, /\$\("confirmApply"\)\.addEventListener\("click", \(\) => studioOp\(confirmStudioApply\)\);/);
   assert.equal(POPUP_JS.split("confirm: true").length - 1, 1);
   assert.match(POPUP_JS, /async function confirmStudioApply\(\) \{\n  if \(studio\.preview === ""\) \{\n    return;\n  \}[\s\S]*?studioApplyOrGone\(base, \{ projectId, breakdownId, confirm: true \}\);/);
@@ -7331,6 +7338,7 @@ test("brief 027, 製作影片: the whole text is posted to /studio/start, the br
   assert.equal($("studioActions").hidden, false);
   assert.equal($("openStudio").hidden, false);
   assert.equal($("applyStudio").hidden, true);
+  assert.equal($("restartBreakdown").hidden, false, "a working breakdown can be superseded without re-uploading");
   assert.equal($("studioCast").hidden, true);
   assert.equal($("makeVideo").disabled, false);
 
@@ -7371,6 +7379,33 @@ test("brief 027, 製作影片: the whole text is posted to /studio/start, the br
   assert.deepEqual(strayRequests(popup), []);
   assert.equal(popup.requests.some(({ path }) => path === "/split" || path === "/split-lazy"), false);
   assert.deepEqual([popup.browser.asked.length, popup.browser.documents.length, popup.browser.contexts.length], [0, 0, 0]);
+});
+
+test("brief 027, 重新分析 supersedes a stuck breakdown without re-uploading the text", async (t) => {
+  const timers = handTimers();
+  const account = { authenticated: true };
+  const state = { status: { status: "in_progress", characters: [], episodes: [], breakdownId: "bd-1" } };
+  const popup = await openPanel(
+    "studio-restart",
+    { studioProject: { projectId: "proj-1", base: BASE, breakdownId: "bd-1", studioUrl: STUDIO_URL } },
+    studioServer(account, state),
+    timers.globals,
+  );
+  t.after(popup.close);
+  const { $ } = popup;
+  await popup.settle();
+  assert.equal($("restartBreakdown").hidden, false);
+  assert.equal($("applyStudio").hidden, true);
+
+  const said = textsOf($("studioStatus"));
+  await $("restartBreakdown").fire("click");
+  await popup.settle();
+  assert.deepEqual(paths(popup, "/studio"), ["GET /studio/status", "POST /studio/restart", "GET /studio/status"]);
+  assert.deepEqual(popup.requests.find(({ path }) => path === "/studio/restart").body, {}, "no fields: the server reuses the script it holds");
+  assert.equal(popup.requests.filter(({ path }) => path === "/studio/status").at(-1).search, "?project=proj-1", "the same project id is kept after the retry");
+  assert.equal(said.includes("重新分析中…（不重抓文字、不重新上傳）"), true);
+  assert.deepEqual(popup.storage.studioProject, { projectId: "proj-1", base: BASE, breakdownId: "bd-9", studioUrl: STUDIO_URL });
+  assert.deepEqual(strayRequests(popup), []);
 });
 
 test("brief 027, 製作影片 sends nothing it should not: no text, too much text, or no login — the settings open on the login instead", async (t) => {
