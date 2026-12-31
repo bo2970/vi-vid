@@ -2111,10 +2111,6 @@ async function loadPickedProject() {
   const base = serverUrl();
   show($("studioStatus"), "載入專案中…（不重抓文字、不開新專案）");
   const studioUrl = choice.studioUrl;
-  if (studioUrl === "") {
-    show($("studioStatus"), "這個專案沒有可用的 Studio 網址，無法載入。", true);
-    return;
-  }
   const adopted = await studioAdopt(base, { projectId: choice.projectId, studioUrl });
   studio.run += 1;
   studio.projectId = adopted.projectId === "" ? choice.projectId : adopted.projectId;

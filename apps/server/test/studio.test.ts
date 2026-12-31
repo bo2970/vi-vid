@@ -728,7 +728,7 @@ test("GET /studio/projects: a read-only picker list, with an address the panel c
   assert.equal(list.status, 200, list.text);
   assert.deepEqual(list.json, { projects: [
     { projectId: "11111111-1111-4111-8111-111111111111", name: "Shelly and Samantha", studioUrl: "https://higgsfield.ai/studio/project/one" },
-    { projectId: "22222222-2222-4222-8222-222222222222", name: "Another chapter", studioUrl: "https://higgsfield.ai/studio/project/22222222-2222-4222-8222-222222222222" },
+    { projectId: "22222222-2222-4222-8222-222222222222", name: "Another chapter", studioUrl: "" },
   ] });
   assert.deepEqual(fake.calls("list_projects"), [{ workspace_id: "ws-mine", surface: "cinematic_studio", archived: false }]);
   assert.deepEqual([...new Set(fake.tools())], ["list_workspaces", "list_projects"]);

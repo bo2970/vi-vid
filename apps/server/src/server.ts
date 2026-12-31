@@ -1611,9 +1611,8 @@ export function createServer(opts: ServerOptions = {}): http.Server {
      try {
        const workspaceId = await tools.selectedWorkspace();
        const projects = await tools.studioProjects(workspaceId);
-       // The picker needs an address to hand to /studio/adopt; derive one only when the tool gave none.
-       const withUrls = projects.map((project) => project.studioUrl === "" ? { ...project, studioUrl: `https://higgsfield.ai/studio/project/${project.projectId}` } : project);
-       sendJson(res, 200, { projects: withUrls });
+       // Never fabricate a Studio address: a wrong one is worse than no "open in Studio" button.
+       sendJson(res, 200, { projects });
      } catch (err) {
        const { status, error } = toolFailure(err, "the projects could not be listed");
        sendJson(res, status, { error });
@@ -1636,14 +1635,16 @@ export function createServer(opts: ServerOptions = {}): http.Server {
        return sendJson(res, 400, { error: "projectId must be a plain project id: the one /studio/start answered" });
      }
      let studioUrl = "";
-     try {
-       const parsed = new URL(typeof input.studioUrl === "string" ? input.studioUrl : "");
-       if (parsed.protocol !== "https:" || !(parsed.hostname === "higgsfield.ai" || parsed.hostname.endsWith(".higgsfield.ai"))) {
-         throw new Error("not a Higgsfield https address");
+     if (typeof input.studioUrl === "string" && input.studioUrl !== "") {
+       try {
+         const parsed = new URL(input.studioUrl);
+         if (parsed.protocol !== "https:" || !(parsed.hostname === "higgsfield.ai" || parsed.hostname.endsWith(".higgsfield.ai"))) {
+           throw new Error("not a Higgsfield https address");
+         }
+         studioUrl = parsed.href;
+       } catch {
+         return sendJson(res, 400, { error: "studioUrl, when given, must be the https Higgsfield address /studio/start answered" });
        }
-       studioUrl = parsed.href;
-     } catch {
-       return sendJson(res, 400, { error: "studioUrl must be the https Higgsfield address /studio/start answered" });
      }
      try {
        const workspaceId = await tools.selectedWorkspace();
