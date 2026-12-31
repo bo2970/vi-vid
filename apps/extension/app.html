@@ -10,7 +10,7 @@
   h1 { font-size: 16px; margin: 0; }
   h2 { font-size: 14px; margin: 0 0 6px; display: flex; align-items: center; gap: 6px; }
   label, .label { display: block; margin-top: 10px; }
-  input, textarea { display: block; width: 100%; box-sizing: border-box; font: inherit; padding: 4px; }
+  input, textarea, select { display: block; width: 100%; box-sizing: border-box; font: inherit; padding: 4px; }
   textarea { min-height: 96px; resize: vertical; }
   button { font: inherit; padding: 4px 10px; }
   #openSettings { padding: 2px 8px; font-size: 16px; line-height: 1.2; }
@@ -83,6 +83,13 @@
     <h2><span class="step">2</span>製作影片</h2>
     <div id="studioNote" class="note">按下後，上面的整篇文字會原封不動交給 Higgsfield Studio（最多 500000 字）：由 Higgsfield 自己讀全文，整理出角色和分集。ViVid 不會先切段，也不會加上任何自己的 prompt 或角色設定。影片的生成和下載都在 Higgsfield 的 Studio 裡進行：這個面板不生成影片，也沒有下載。需要先在設定登入 Higgsfield；每按一次都會在登入的帳號裡建立一個新的 Studio 專案，費用以 Higgsfield 帳單為準。</div>
     <button id="makeVideo" type="button" class="primary">交給 Higgsfield Studio（全文）</button>
+    <div class="row"><button id="switchProject" type="button">其他專案…</button></div>
+    <div id="projectPicker" class="card" hidden>
+      <label for="projectSelect">這個帳號的 Studio 專案</label>
+      <select id="projectSelect"></select>
+      <div class="row"><button id="loadProject" type="button">載入這個專案</button></div>
+      <div class="note">只讀取專案名稱與 id；載入時會向 Higgsfield 核對，不重新上傳文字、不開新專案、不花費。</div>
+    </div>
     <div id="studioStatus"></div>
     <div id="studioCast" hidden>
       <div class="label">角色（Higgsfield 整理的）</div>

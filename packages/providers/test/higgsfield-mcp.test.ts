@@ -1510,6 +1510,20 @@ test("studioState: two read-only script views, the written script's length — n
   assert.equal(JSON.stringify(out).includes("Shelly"), false, "the diagnostic never sends the owner's text back");
 });
 
+test("studioProjects: picker reads ids/names from list_projects and never guesses an address", async (t) => {
+  const answer = structured({ projects: [
+    { project_id: "11111111-1111-4111-8111-111111111111", name: "Shelly", studio_url: "https://higgsfield.ai/studio/project/one" },
+    { id: "22222222-2222-4222-8222-222222222222", title: "Samantha" },
+    { project_id: "not-an-id", name: "skip me" },
+  ] });
+  const fake = await withTools(t, { list_projects: () => answer });
+  assert.deepEqual(await provider(fake).studioProjects("ws-1"), [
+    { projectId: "11111111-1111-4111-8111-111111111111", name: "Shelly", studioUrl: "https://higgsfield.ai/studio/project/one" },
+    { projectId: "22222222-2222-4222-8222-222222222222", name: "Samantha", studioUrl: "" },
+  ]);
+  assert.deepEqual(fake.calls("list_projects"), [{ workspace_id: "ws-1", surface: "cinematic_studio", archived: false }]);
+});
+
 test("appliedState: reads links from view state and never repeats an apply", async (t) => {
   const answer = structured({ breakdown: { status: "ready", id: "bd-1" }, links: { episodes: { e1: "f1" }, elements: { s1: "el1" }, can_undo: true } });
   const fake = await withTools(t, { get_project_script: () => answer });

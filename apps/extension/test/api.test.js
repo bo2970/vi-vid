@@ -6882,6 +6882,10 @@ const PANEL_IDS = [
   "grabStatus",
   "studioNote",
   "makeVideo",
+  "switchProject",
+  "projectPicker",
+  "projectSelect",
+  "loadProject",
   "studioStatus",
   "studioCast",
   "studioCharacters",
@@ -6952,6 +6956,12 @@ function studioServer(account, state = {}) {
       state.status = { status: "pending", characters: [], episodes: [], breakdownId: "bd-9" };
       return [200, { breakdownId: "bd-9", status: "pending" }];
     }
+    if (method === "GET" && path === "/studio/projects") {
+      return [200, { projects: state.projects ?? [
+        { projectId: "proj-1", name: "Shelly and Samantha", studioUrl: STUDIO_URL },
+        { projectId: "proj-2", name: "Other chapter", studioUrl: "https://higgsfield.ai/studio/project/proj-2" },
+      ] }];
+    }
     if (method === "POST" && path === "/studio/adopt") {
       if (state.adoptStatus !== undefined) {
         return [state.adoptStatus, { error: "the project is not known on this server" }];
@@ -7000,7 +7010,7 @@ test("brief 027, app.html is the Studio panel: ① 抓出文本, ② 製作影�
   ]);
   // What is left of the page of before is what ① and the two settings need — nothing was renamed.
   const kept = PANEL_IDS.filter((id) => LEGACY_HTML.includes(` id="${id}"`));
-  assert.deepEqual(PANEL_IDS.filter((id) => !kept.includes(id)), ["studioNote", "studioStatus", "studioCast", "studioCharacters", "studioPlan", "studioEpisodes", "studioActions", "openStudio", "applyStudio", "restartBreakdown", "studioPreview", "studioPreviewText", "confirmApply", "applyStatus"]);
+  assert.deepEqual(PANEL_IDS.filter((id) => !kept.includes(id)), ["studioNote", "switchProject", "projectPicker", "projectSelect", "loadProject", "studioStatus", "studioCast", "studioCharacters", "studioPlan", "studioEpisodes", "studioActions", "openStudio", "applyStudio", "restartBreakdown", "studioPreview", "studioPreviewText", "confirmApply", "applyStatus"]);
 
   // Two cards, and what can be typed into or pressed: one text, one address — no choice, no file, no key, no switch, no fold, no player.
   const titles = [...PANEL_HTML.matchAll(/<section class="card">\s*<h2><span class="step">(\d)<\/span>([^<]*)/g)];
@@ -7009,7 +7019,7 @@ test("brief 027, app.html is the Studio panel: ① 抓出文本, ② 製作影�
   assert.deepEqual([...PANEL_HTML.matchAll(/<input id="([^"]+)" type="([^"]+)"/g)].map(([, id, type]) => [id, type]), [["serverUrl", "url"]]);
   assert.equal(PANEL_HTML.split("<input").length - 1, 1);
   assert.deepEqual([...PANEL_HTML.matchAll(/<textarea id="([^"]+)"/g)].map(([, id]) => id), ["mainText"]);
-  assert.equal(/<select|<option|<details|<summary|<video|<img|<a\b|type="(password|file|checkbox|number|radio)"/.test(PANEL_HTML), false);
+  assert.equal(/<select|<option|<details|<summary|<video|<img|<a\b|type="(password|file|checkbox|number|radio)"/.test(PANEL_HTML.replace('<select id="projectSelect"></select>', "")), false);
   assert.deepEqual(
     [...PANEL_HTML.matchAll(/<button id="([^"]+)"[^>]*>([^<]*)<\/button>/g)].map(([, id, label]) => [id, label]),
     [
@@ -7018,6 +7028,8 @@ test("brief 027, app.html is the Studio panel: ① 抓出文本, ② 製作影�
       ["grabFull", "抓取全章"],
       ["grab", "抓取頁面文字"],
       ["makeVideo", "交給 Higgsfield Studio（全文）"],
+      ["switchProject", "其他專案…"],
+      ["loadProject", "載入這個專案"],
       ["openStudio", "在 Studio 開啟"],
       ["applyStudio", "套用分鏡"],
       ["restartBreakdown", "重新分析"],
@@ -7028,11 +7040,11 @@ test("brief 027, app.html is the Studio panel: ① 抓出文本, ② 製作影�
       ["accountLogout", "登出"],
     ],
   );
-  assert.equal(PANEL_HTML.split("<button").length - 1, 13);
+  assert.equal(PANEL_HTML.split("<button").length - 1, 15);
 
   // ②, in order: the note, the one button, the status line, the two lists, the two actions, the preview with its confirm, the apply line.
   const second = PANEL_HTML.slice(PANEL_HTML.indexOf('<span class="step">2</span>'), PANEL_HTML.indexOf('<div id="settingsView" hidden>'));
-  const order = ['id="studioNote"', '<button id="makeVideo" type="button" class="primary">交給 Higgsfield Studio（全文）</button>', '<div id="studioStatus"></div>', '<div id="studioCast" hidden>', '<div id="studioPlan" hidden>', '<div id="studioActions" class="row" hidden>', '<button id="openStudio" type="button" hidden>在 Studio 開啟</button>', '<button id="applyStudio" type="button" hidden>套用分鏡</button>', '<button id="restartBreakdown" type="button" hidden>重新分析</button>', '<div id="studioPreview" hidden>', '<button id="confirmApply" type="button" class="primary">確認套用</button>', '<div id="applyStatus"></div>'].map((mark) => second.indexOf(mark));
+  const order = ['id="studioNote"', '<button id="makeVideo" type="button" class="primary">交給 Higgsfield Studio（全文）</button>', '<button id="switchProject" type="button">其他專案…</button>', '<div id="projectPicker" class="card" hidden>', '<div id="studioStatus"></div>', '<div id="studioCast" hidden>', '<div id="studioPlan" hidden>', '<div id="studioActions" class="row" hidden>', '<button id="openStudio" type="button" hidden>在 Studio 開啟</button>', '<button id="applyStudio" type="button" hidden>套用分鏡</button>', '<button id="restartBreakdown" type="button" hidden>重新分析</button>', '<div id="studioPreview" hidden>', '<button id="confirmApply" type="button" class="primary">確認套用</button>', '<div id="applyStatus"></div>'].map((mark) => second.indexOf(mark));
   assert.equal(order.includes(-1), false, JSON.stringify(order));
   assert.deepEqual(order, order.toSorted((a, b) => a - b));
   // Nothing of ② is on screen before there is something to show: the lists, the actions and the preview start hidden.
@@ -7086,8 +7098,10 @@ test("brief 027, the wiring: the Studio panel's part of popup.js names none of t
   // Every element it asks for by name is one the page declares.
   const asked = [...new Set([...STUDIO_JS.matchAll(/\$\("([^"]+)"\)/g)].map(([, id]) => id))];
   assert.deepEqual(asked.filter((id) => !PANEL_IDS.includes(id)), []);
-  // Its five buttons, each wired once; `confirm: true` is written in one place — the handler of 確認套用.
+  // Its seven buttons, each wired once; `confirm: true` is written in one place — the handler of 確認套用.
   assert.match(STUDIO_JS, /\$\("makeVideo"\)\.addEventListener\("click", \(\) => studioOp\(handToStudio\)\);/);
+  assert.match(STUDIO_JS, /\$\("switchProject"\)\.addEventListener\("click", \(\) => studioOp\(listStudioProjects\)\);/);
+  assert.match(STUDIO_JS, /\$\("loadProject"\)\.addEventListener\("click", \(\) => studioOp\(loadPickedProject\)\);/);
   assert.match(STUDIO_JS, /\$\("openStudio"\)\.addEventListener\("click", openStudio\);/);
   assert.match(STUDIO_JS, /\$\("applyStudio"\)\.addEventListener\("click", \(\) => studioOp\(previewStudioApply\)\);/);
   assert.match(STUDIO_JS, /\$\("restartBreakdown"\)\.addEventListener\("click", \(\) => studioOp\(restartStudioBreakdown\)\);/);
@@ -7438,6 +7452,37 @@ test("brief 027, after a server restart the panel re-registers its saved project
   assert.equal(popup.$("studioCast").hidden, false, "the adopted project's characters are shown");
   assert.equal(popup.$("applyStudio").hidden, false, "and it can be applied again");
   assert.deepEqual(popup.storage.studioProject, { projectId: "proj-1", base: BASE, breakdownId: "bd-1", studioUrl: STUDIO_URL });
+  assert.deepEqual(strayRequests(popup), []);
+});
+
+test("brief 027, 其他專案 lists the account's Studio projects and loads the chosen one through adopt", async (t) => {
+  const timers = handTimers();
+  const account = { authenticated: true };
+  const state = { status: { status: "pending", characters: [], episodes: [], breakdownId: "bd-1" } };
+  const popup = await openPanel("studio-picker", {}, studioServer(account, state), timers.globals);
+  t.after(popup.close);
+  const { $ } = popup;
+  await popup.settle();
+  assert.equal($("projectPicker").hidden, true);
+
+  await $("switchProject").fire("click");
+  await popup.settle();
+  assert.equal($("projectPicker").hidden, false);
+  assert.deepEqual($("projectSelect").children.map((option) => [option.value, option.textContent]), [
+    ["proj-1", "Shelly and Samantha"], ["proj-2", "Other chapter"],
+  ]);
+  assert.deepEqual(paths(popup, "/studio/projects"), ["GET /studio/projects"]);
+
+  $("projectSelect").value = "proj-2";
+  await $("loadProject").fire("click");
+  await popup.settle();
+  const adopt = popup.requests.find(({ path }) => path === "/studio/adopt");
+  assert.equal(adopt.body.projectId, "proj-2");
+  assert.equal(adopt.body.studioUrl, "https://higgsfield.ai/studio/project/proj-2");
+  assert.equal(popup.storage.studioProject.projectId, "proj-2");
+  assert.equal(popup.storage.studioProject.studioUrl, "https://higgsfield.ai/studio/project/proj-2");
+  assert.equal($("projectPicker").hidden, true);
+  assert.equal($("studioCast").hidden, false, "the loaded project's characters are now shown");
   assert.deepEqual(strayRequests(popup), []);
 });
 

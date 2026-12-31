@@ -145,6 +145,15 @@ a 404. No text is re-uploaded, no project is created, nothing is applied or boug
 storage is cleared or the browser is changed, there is nothing to adopt from — that case still says
 「gone」, with the Studio address kept on screen.
 
+For accounts with several projects, 「其他專案…」 calls `GET /studio/projects`, which runs the
+read-only `list_projects` tool with `{workspace_id, surface:"cinematic_studio", archived:false}`
+and returns `{projectId, name, studioUrl}` (up to 50). The panel lists them in a single `<select>`;
+picking one and pressing 載入 goes through the same `/studio/adopt` path — no re-upload, no new
+project, no apply, no credit. The exact `list_projects` argument names and response field names
+come from Higgsfield's published tool description, not a live call here, so the first real run will
+verify them. A missing `studio_url` is filled with a derived Cinematic Studio address on the
+server (the extension never hardcodes a Higgsfield host).
+
 `GET /studio/last` was added as a read-only diagnostic: open it in a
 browser on the same machine to see the last project's id, the written script's character count
 (never its text), and `get_project_script(view:"state")`. It starts/applies/buys nothing.

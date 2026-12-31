@@ -396,6 +396,7 @@ const TOOL_ROUTES: Record<string, readonly string[]> = {
   "/studio/last": ["GET"],
   "/studio/restart": ["POST"],
   "/studio/adopt": ["POST"],
+  "/studio/projects": ["GET"],
   "/studio/apply": ["POST"],
 };
 /** The page the browser lands on after the login: nothing may be loaded by it, kept of it, or told by it to another site. */
@@ -1605,7 +1606,20 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     return project;
   }
 
-  /**
+  /** `GET /studio/projects`: names and ids of this account's Studio projects, for the panel's switcher. */
+   async function studioProjectList(res: http.ServerResponse, tools: HiggsfieldMcpProvider): Promise<void> {
+     try {
+       const workspaceId = await tools.selectedWorkspace();
+       const projects = await tools.studioProjects(workspaceId);
+       // The picker needs an address to hand to /studio/adopt; derive one only when the tool gave none.
+       const withUrls = projects.map((project) => project.studioUrl === "" ? { ...project, studioUrl: `https://higgsfield.ai/studio/project/${project.projectId}` } : project);
+       sendJson(res, 200, { projects: withUrls });
+     } catch (err) {
+       const { status, error } = toolFailure(err, "the projects could not be listed");
+       sendJson(res, status, { error });
+     }
+   }
+
    /**
     * `POST /studio/adopt`: re-register a project this server made before it restarted. The panel
     * still holds its id and Studio address; reading `get_project_script` proves it is the same
@@ -1931,6 +1945,10 @@ export function createServer(opts: ServerOptions = {}): http.Server {
       }
       if (path === "/studio/adopt") {
         return studioAdopt(req, res, tools);
+      }
+      if (path === "/studio/projects") {
+        req.resume();
+        return studioProjectList(res, tools);
       }
       if (path === "/studio/apply") {
         return studioApply(req, res, tools);

@@ -74,6 +74,8 @@ const TOOL_ARGUMENTS = {
   media_import_url: (url: string, fileName: string): Record<string, unknown> => ({ url, type: "image", filename: fileName }),
   /** Brief 027, from the owner's live `/mcp/tools`: no arguments. The answer lists the workspaces; one is `is_selected`. */
   list_workspaces: (): Record<string, unknown> => ({}),
+  /** Picker: `{ workspace_id, surface: "cinematic_studio", archived: false }`; read-only, one page. */
+  list_projects: (workspaceId: string): Record<string, unknown> => ({ workspace_id: workspaceId, surface: HIGGSFIELD_MCP_STUDIO_SURFACE, archived: false }),
   /** Brief 027, from the same list: `{ name, workspace_id, idempotency_key, surface: "cinematic_studio" }`. */
   create_project: (name: string, workspaceId: string, idempotencyKey: string): Record<string, unknown> => ({
     name,
@@ -148,6 +150,13 @@ export interface HiggsfieldMcpModel {
   purpose: string;
   /** `max` of the model's `prompt` parameter: a whole number of characters, 1 or more. Not there when the model reports none. */
   promptMax?: number;
+}
+
+/** One studio project for the panel's switcher — id, a name to show, and its address when given. */
+export interface HiggsfieldStudioProjectChoice {
+  projectId: string;
+  name: string;
+  studioUrl: string;
 }
 
 /** Whether an apply actually landed, read back from `get_project_script(view:"state")`. */
@@ -744,6 +753,28 @@ export class HiggsfieldMcpProvider implements VideoProvider {
       throw new Error(`higgsfield-mcp: the selected workspace has no usable id (it has: ${Object.keys(chosen).join(", ").slice(0, 200) || "nothing"})`);
     }
     return id;
+  }
+
+  /** Read-only picker: the accessible Cinematic Studio projects, as ids and names for the panel. */
+  async studioProjects(workspaceId: string): Promise<HiggsfieldStudioProjectChoice[]> {
+    const { token, output, isError, text } = await this.#callTool("list_projects", TOOL_ARGUMENTS.list_projects(workspaceId), this.#timeoutMs);
+    if (isError || !output) {
+      throw new Error(`higgsfield-mcp: list_projects was refused: ${quote(describe(output?.error) || text.trim(), token) || "no reason given"}`);
+    }
+    const list = [output.projects, output.items, output.results, output.data, output].find((value) => Array.isArray(value));
+    if (!Array.isArray(list)) {
+      throw new Error(`higgsfield-mcp: unexpected list_projects answer (no list): ${quote(text, token)}`);
+    }
+    const choices = list.map(asRecord).flatMap((project) => {
+      const projectId = project?.project_id ?? project?.id;
+      if (typeof projectId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(projectId)) {
+        return [];
+      }
+      const name = [project.name, project.title, project.project_name].find((value) => typeof value === "string" && value !== "");
+      const studioUrl = [project.studio_url, project.url].find((value) => typeof value === "string" && /^https:\/\//.test(value));
+      return [{ projectId, name: typeof name === "string" ? name.slice(0, 120) : projectId, studioUrl: typeof studioUrl === "string" ? studioUrl : "" }];
+    });
+    return choices.slice(0, 50);
   }
 
   /**

@@ -2262,6 +2262,19 @@ export async function studioAdopt(baseUrl, { projectId, studioUrl } = {}, fetchI
   };
 }
 
+/** The account's Studio projects, for the panel's 切換專案 picker. Read-only. */
+export async function studioProjects(baseUrl, fetchImpl = fetch) {
+  const answer = await call(fetchImpl, `${serverBase(baseUrl)}/studio/projects`);
+  const projects = Array.isArray(answer.projects) ? answer.projects : [];
+  return projects
+    .map((project) => ({
+      projectId: text(project?.projectId),
+      name: text(project?.name),
+      studioUrl: isStudioUrl(project?.studioUrl) ? project.studioUrl : "",
+    }))
+    .filter((project) => project.projectId !== "");
+}
+
 /** Ask Higgsfield to supersede a stuck breakdown of the last project; the script already on the server is reused. */
 export async function studioRestart(baseUrl, fetchImpl = fetch) {
   const answer = await call(fetchImpl, `${serverBase(baseUrl)}/studio/restart`, { method: "POST", headers: JSON_POST, body: "{}" });

@@ -101,6 +101,8 @@ interface Quirks {
   preview: Record<string, unknown>;
   /** What `get_project_script` reports as the project's links (empty until a breakdown is applied). */
   links?: Record<string, unknown>;
+  /** What `list_projects` returns for the picker. */
+  projects?: Record<string, unknown>[];
   /** Awaited before `update_project_script` (`write`) is answered. */
   duringWrite?: () => Promise<void>;
 }
@@ -173,6 +175,9 @@ async function fakeHiggsfield(t: TestContext) {
       // As a careless server would: the refusal quotes the credential it was called with.
       const text = `${refusal} (called with ${seen.headers.authorization})`;
       return sendJson(res, 200, { jsonrpc: "2.0", id, result: { content: [{ type: "text", text }], structuredContent: { error: text }, isError: true } });
+    }
+    if (name === "list_projects") {
+      return answer({ projects: quirks.projects ?? [{ project_id: "proj-1", name: "第一章" }], has_more: false });
     }
     if (name === "list_workspaces") {
       return answer({ workspaces: quirks.workspaces });
@@ -335,6 +340,7 @@ const ROUTES: { method: string; path: string; body?: unknown }[] = [
   { method: "GET", path: "/studio/last" },
   { method: "POST", path: "/studio/restart", body: {} },
   { method: "POST", path: "/studio/adopt", body: { projectId: "proj-1", studioUrl: "https://higgsfield.ai/studio/proj-1" } },
+  { method: "GET", path: "/studio/projects" },
   { method: "POST", path: "/studio/apply", body: { projectId: "proj-1", breakdownId: "bd-1", confirm: true } },
 ];
 
@@ -708,6 +714,25 @@ test("brief 027, POST /studio/apply: apply_preview first, always — and the bre
   // Through all of it: nothing was generated, nothing bought, no other tool called.
   assert.deepEqual([...new Set(fake.tools())].sort(), ["create_project", "get_project_script:apply_preview", "get_project_script:breakdown", "list_workspaces", "update_project_script:apply", "update_project_script:start_breakdown", "update_project_script:write"]);
   assertNothingKept(h, "/studio/apply");
+});
+
+test("GET /studio/projects: a read-only picker list, with an address the panel can hand to adopt", async (t) => {
+  const fake = await fakeHiggsfield(t);
+  const h = await start(t, fake);
+  await login(h);
+  fake.quirks.projects = [
+    { project_id: "11111111-1111-4111-8111-111111111111", name: "Shelly and Samantha", studio_url: "https://higgsfield.ai/studio/project/one" },
+    { project_id: "22222222-2222-4222-8222-222222222222", name: "Another chapter" },
+  ];
+  const list = await h.call("GET", "/studio/projects");
+  assert.equal(list.status, 200, list.text);
+  assert.deepEqual(list.json, { projects: [
+    { projectId: "11111111-1111-4111-8111-111111111111", name: "Shelly and Samantha", studioUrl: "https://higgsfield.ai/studio/project/one" },
+    { projectId: "22222222-2222-4222-8222-222222222222", name: "Another chapter", studioUrl: "https://higgsfield.ai/studio/project/22222222-2222-4222-8222-222222222222" },
+  ] });
+  assert.deepEqual(fake.calls("list_projects"), [{ workspace_id: "ws-mine", surface: "cinematic_studio", archived: false }]);
+  assert.deepEqual([...new Set(fake.tools())], ["list_workspaces", "list_projects"]);
+  assertNothingKept(h, "/studio/projects");
 });
 
 test("POST /studio/adopt: a restarted server takes back the panel's project from Higgsfield state", async (t) => {

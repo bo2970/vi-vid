@@ -60,6 +60,7 @@ import {
   authStatus,
   studioRestart,
   studioAdopt,
+  studioProjects,
   batchVideoUrl,
   buildBodyFor,
   buildQuoteBody,
@@ -1965,6 +1966,8 @@ const studio = {
   /** Bumped by every hand-over, so a wait left over from the project before lets go. */
   run: 0,
 };
+/** The names and ids of the account's projects, held only while the picker is open. */
+let projectChoices = [];
 
 function saveStudio() {
   if (studio.projectId === "") {
@@ -2078,6 +2081,50 @@ async function handToStudio() {
   studio.breakdown = undefined;
   studio.preview = "";
   show($("applyStatus"), "");
+  saveStudio();
+  updateStudio();
+  followStudio();
+}
+
+/** List this account's Studio projects for the picker — a read, never a generation. */
+async function listStudioProjects() {
+  const out = $("studioStatus");
+  show(out, "讀取這個帳號的 Studio 專案…");
+  projectChoices = await studioProjects(serverUrl());
+  const select = $("projectSelect");
+  select.replaceChildren(...projectChoices.map((choice) => {
+    const option = document.createElement("option");
+    option.value = choice.projectId;
+    option.textContent = choice.name === "" ? choice.projectId : choice.name;
+    return option;
+  }));
+  $("projectPicker").hidden = projectChoices.length === 0;
+  show(out, projectChoices.length === 0 ? "這個帳號沒有 Studio 專案。" : `找到 ${projectChoices.length} 個專案；選一個後按「載入這個專案」。`);
+}
+
+/** Adopt the picked project through the same read-only path a restarted server uses. */
+async function loadPickedProject() {
+  const choice = projectChoices.find((entry) => entry.projectId === $("projectSelect").value);
+  if (!choice) {
+    return;
+  }
+  const base = serverUrl();
+  show($("studioStatus"), "載入專案中…（不重抓文字、不開新專案）");
+  const studioUrl = choice.studioUrl;
+  if (studioUrl === "") {
+    show($("studioStatus"), "這個專案沒有可用的 Studio 網址，無法載入。", true);
+    return;
+  }
+  const adopted = await studioAdopt(base, { projectId: choice.projectId, studioUrl });
+  studio.run += 1;
+  studio.projectId = adopted.projectId === "" ? choice.projectId : adopted.projectId;
+  studio.base = base;
+  studio.breakdownId = adopted.breakdownId;
+  studio.studioUrl = adopted.studioUrl;
+  studio.held = true;
+  studio.breakdown = undefined;
+  studio.preview = "";
+  $("projectPicker").hidden = true;
   saveStudio();
   updateStudio();
   followStudio();
@@ -2306,6 +2353,8 @@ async function startStudio() {
   $("grab").addEventListener("click", () => grab($("grab"), SINGLE_CHARS));
 
   $("makeVideo").addEventListener("click", () => studioOp(handToStudio));
+  $("switchProject").addEventListener("click", () => studioOp(listStudioProjects));
+  $("loadProject").addEventListener("click", () => studioOp(loadPickedProject));
   $("openStudio").addEventListener("click", openStudio);
   $("applyStudio").addEventListener("click", () => studioOp(previewStudioApply));
   $("restartBreakdown").addEventListener("click", () => studioOp(restartStudioBreakdown));
