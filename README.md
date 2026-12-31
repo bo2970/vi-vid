@@ -231,7 +231,23 @@ on this machine; `403` to anyone else, `401 {"error": "請先登入 Higgsfield"}
   project's folder is not known or no episode has a title or a text. `GET
   /studio/render?project=<id>` → the same shape, after asking Higgsfield once about every clip
   that has not ended (`status`: `running`, then `done` when at least one clip has a `url`, else
-  `failed`). A `url` is a plain `https` address of Higgsfield's, or it is not there.
+  `failed`). A `url` is a plain `https` address of Higgsfield's, or it is not there. Since
+  brief 031 a clip that is `failed` — and only such a clip — also carries `prompt`, the exact
+  text it was submitted with (`""` when none could be made), and `promptMax`, how long an edit
+  of it may be; a clip that was sent again carries `edited: true`.
+- `POST /studio/render/retry` `{projectId, breakdownId, index, prompt}` (brief 031 — see "A
+  failed clip, corrected and sent again" below) → the render, in the shape above: that one
+  failed clip submitted again with `generate_video`, with the corrected prompt, into the folder
+  the render's clips went to — **this spends credits**, one generation per request. `201` when
+  Higgsfield took it (the clip is `queued` under a new job; `GET /studio/render` asks about it
+  until it has ended), `200` when Higgsfield refused it at once (still `failed`, with the new
+  reason). Either way the clip keeps the edited prompt. `400` for any other field, an `index`
+  that is no whole number, or a prompt that is empty, holds a control character or is longer
+  than `promptMax`; `404` for a clip the render does not have; `409` for a clip that succeeded
+  or is still being made, for one whose retry is already on its way, and when the server holds
+  no render of that breakdown; `502` when the call got no answer (the outcome is then unknown,
+  and said so on the clip). No other clip is touched, no project is made, nothing is applied.
+  When the retried clip succeeds, the film of brief 030 is let go of: stitch again.
 - `POST /studio/render/stitch` `{projectId, breakdownId}` (brief 030 — see "One film of the
   clips" below) → `200 {status: "done", videoUrl, bytes, clips}`: the clips of that render that
   succeeded, downloaded in episode order and concatenated with ffmpeg on this machine.
@@ -290,6 +306,14 @@ real ffmpeg skip themselves when it is missing.
 
 ## `apps/extension`
 
+> **Since brief 031 (2026-12-31) a failed clip can be corrected and sent again.** The row of a
+> clip that failed shows the prompt it was made from in a text field, with 「修改後重試這一集」.
+> Only that one clip is generated again — no new project, no second apply, the other clips
+> untouched. **Every retry spends Higgsfield credits.** When the retried clip succeeds, the
+> merged film of before is taken off the page (「已修改，請重新合併」) and 「重新合併」 makes it
+> again, which costs nothing. The owner's question: 「失敗的可以修改詞彙再送一是次嗎？」. See "A
+> failed clip, corrected and sent again (brief 031)".
+>
 > **Since brief 030 (2026-12-31) a press ends with one film.** When the clips of 「一鍵產出影片」
 > have ended and two or more succeeded, the panel asks the server to stitch them in episode
 > order and shows that one MP4 first — a player and 「下載合併影片」 — with the clips' own rows
@@ -1432,6 +1456,100 @@ project from the text instead:**
   answered, and Higgsfield's state is used first when it names one. A wrong id can only name
   a folder Higgsfield accepts for the account that is logged in.
 
+## A failed clip, corrected and sent again (brief 031)
+
+**The row of a clip that failed holds the prompt it was made from, in a text field, and a small
+button 「修改後重試這一集」. Correct the wording, press, and that one clip — and no other — is
+generated again.** The owner asked 「失敗的可以修改詞彙再送一是次嗎？」 — until now a failed clip was
+the end: its prompt was written by the server and never shown, and the only way to try again
+was another whole press (every episode, the full cost).
+
+> **Every retry spends Higgsfield credits** — one generation per press of the button, billed by
+> Higgsfield like any other clip. The note under the button says so. Nothing is retried on its
+> own: not by the panel, not by the server, not when a panel is reopened.
+
+> **Nothing here was run against Higgsfield.** The route and the panel are covered by hermetic
+> tests and a real-Chrome smoke against a stub server
+> (`docs/briefs/031-retry-failed-clip-report.md`). What the live `generate_video` answers for a
+> single clip placed into a Studio project's folder has not been seen — see "Not verified".
+
+### What you see
+
+- **Only in the row of a failed clip**: its line (`2. 夜雨 — 失敗：…`), the prompt in a text
+  field, 「修改後重試這一集」, and the note about what a retry does and costs. Rows of clips that
+  succeeded are as before; there is no new button anywhere else. When the clips' rows are
+  folded under the merged film, the fold is left open while a clip can be corrected, and the
+  line of the finished press says where to look.
+- **Press**: only that row waits (「正在把這一集重新送給 Higgsfield…」). The one button, 進階 and the
+  other rows stay as they are — another failed clip can be corrected meanwhile.
+- **Higgsfield takes it**: the row says 「已修改 prompt，重試排隊中…」, then 「重試製作中…」; the panel
+  asks how the clips stand every 3 s, as during a press.
+- **It succeeds**: the row is a clip like any other — a player and its link. The line says
+  「重試結束（…）」.
+- **It fails again**: the row says 「重試失敗：」 with the reason, and the field holds the prompt
+  that was just tried, to correct again. A refusal that never reached Higgsfield (the prompt is
+  empty or too long, the clip is not one to send again) is said in the row and costs nothing.
+- **The merged film**: while a retry is being made, and when it fails, the film of the clips
+  that are done stays — it is still their film. When the retried clip **succeeds**, that film
+  is without it: it is taken off the page, 「已修改，請重新合併」 stands in its place, and
+  「重新合併」 asks for the merge of brief 030 again (a download and a cut on the server — no
+  generation, no credits). Reopening the panel merges again on its own, as before.
+
+### What is sent, and what is not
+
+`POST /studio/render/retry {projectId, breakdownId, index, prompt}` — four fields, nothing
+else is taken. The server then makes **one** `generate_video` call with
+`{model: "auto", prompt, duration, aspect_ratio, folder_id}`: what the render's batch sent for
+that clip, with the corrected prompt. `folder_id` is the folder the render's clips went to
+(kept on the render), never one a caller names and never a guess.
+
+- **No new project, no second apply, no batch, no other clip.** The clips that succeeded keep
+  their jobs and their addresses.
+- **Only a clip that failed** is sent again: one that succeeded or is still being made is
+  refused (`409`), and so is a second request for a clip whose retry is on its way — a double
+  press is one generation.
+- **The prompt is plain text.** The server takes a string without control characters, trims
+  it, and holds it to the limit the render's own prompts were written to (`promptMax`: the
+  account's limit for `auto`, else 2000). A prompt over the limit is refused, not cut: what
+  you did not write is not sent in your name. The panel puts the prompt into the field as its
+  value — markup in it is text, and no element is ever made of it.
+- **The prompt is kept in the server's memory**, on the clip, and answered only for a clip
+  that failed. It is in no log line and is not stored by the panel. Before brief 031 no prompt
+  was kept or answered at all; this is the one place that changed.
+- **A project that was loaded** (brief 029) is retried into the folder its render went to.
+
+### When the call gets no answer
+
+If `generate_video` gets no readable answer (a gateway error, a timeout), the server answers
+`502`, the clip stays failed with that reason, and **it is not sent again by itself**: whether
+Higgsfield started a clip is not known. Look in the project's folder at Higgsfield before
+pressing again — a second press is a second generation.
+
+### Limits
+
+- **Retries need the same server and login that made the clips.** The prompts live in the
+  server's memory with the render: after a logout, a new login or a restart the panel says the
+  clips are gone, and there is nothing to retry (the clips are still in the project's folder
+  at Higgsfield).
+- **A server older than brief 031** sends no prompt, so no field and no button are shown — a
+  failed row is one line, as before.
+- **An episode Higgsfield gave neither a title nor a text** got no clip and has an empty
+  field: write a prompt for it and press, and it is generated for the first time.
+- **The model, the length and the format cannot be changed** in a retry — only the words.
+- **One clip per press.** There is no "retry all".
+
+### Not verified
+
+- **Against a live account, nothing of this brief.** Not known: what `generate_video` answers
+  for one clip with a `folder_id` (the shapes the adapter reads are its fixtures'); whether a
+  clip made this way lands in the Studio project beside the batch's clips; what Higgsfield
+  says when it refuses a prompt, and whether that reason is useful beside the row; what a
+  retry costs. To see it: let a real press end with a failed clip, correct its prompt, press
+  「修改後重試這一集」, and read the row and the server's log line for
+  `POST /studio/render/retry` (`201`, `200`, `409` or `502`).
+- **The panel against the real server in Chrome.** The smoke used a stub; the real route was
+  exercised by the Node tests.
+
 ## One film of the clips (brief 030)
 
 **When the clips of 「一鍵產出影片」 have ended, the panel asks the server to put the ones that
@@ -1527,7 +1645,8 @@ Higgsfield's CDN: answer the prompt and reopen the panel.
 ### Limits
 
 - **The film is gone with the server's memory**: a logout, a new login, a restart — or a new
-  render of the same project (a breakdown analysed again) — discards it. The server keeps the
+  render of the same project (a breakdown analysed again) — discards it. So does, since brief
+  031, a failed clip that was sent again and succeeded: the film was cut without it. The server keeps the
   last **3** films over all projects; an older one is stitched again when it is asked for.
   The downloaded file is yours.
 - **Whole clips, hard cuts.** No transitions, no narration, no subtitles, no trimming: the

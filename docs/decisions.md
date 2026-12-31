@@ -3,6 +3,64 @@
 Product and design calls for ViVid, newest first. The owner makes these calls; agents record
 them here so briefs can cite them.
 
+## 2026-12-31 — A failed clip can be corrected and sent again (brief 031)
+
+Owner question, verbatim: 「失敗的可以修改詞彙再送一是次嗎？」. Until now a failed clip was terminal:
+its prompt was written by the server, never shown, and the only retry was another whole press.
+The orchestrator froze this in the brief:
+
+- **The edit-and-retry affordance appears only inside a failed clip's row** — the prompt in a
+  text field and a small 「修改後重試這一集」. No new primary button.
+- **Only that clip is generated again**: through the existing `generate_video` path, into the
+  same project's folder, with the same login. No new project, no second apply, no other clip
+  touched, and never repeated unless the owner presses again.
+- **The server keeps the exact prompt of each clip and answers it as `prompt`** — plain text,
+  length-capped. This reverses brief 028's "the prompt is kept nowhere and answered nowhere".
+- **A retry costs credits, and the panel says so beside the button.**
+- **A retried clip that succeeds invalidates the merged film**; the panel says
+  「已修改，請重新合併」 and offers a re-merge through the existing stitch route.
+- **v23 loaded-project and v24 merged-film behaviour stay.** No change to OAuth, the provider
+  contract, the adapters, the picker, the apply, or the 進階 structure. No live MCP call.
+
+Calls made by the coding agent where the brief was silent — the owner may overrule any of them:
+
+- **The retry route answers at once; the existing poll carries the clip to its end.** The brief
+  says "poll it to terminal with the existing `jobs_wait` helper". `POST /studio/render/retry`
+  submits and answers the render with the clip `queued`; `GET /studio/render` — the route that
+  already asks `jobs_wait` about every clip that has not ended — does the rest, driven by the
+  panel every 3 s as during a press. A request held open for the minutes a clip takes would be
+  lost with a closed panel, and would need a sleep loop in the server.
+- **The film is let go of when the retried clip succeeds, not when the retry is pressed.**
+  While the clip is being made, and if it fails again, the film is still exactly the film of
+  the clips that are done — destroying it then would cost a re-merge for nothing. The server
+  holds a film only as long as it is the film of the clips that are now finished (their job
+  ids are kept with it); a stitch overtaken by a retry that succeeded keeps nothing.
+- **Re-merge is a button, not automatic,** as the brief's main wording asks. Reopening the panel
+  still merges on its own, as in brief 030.
+- **The prompt is answered only for a clip that failed** — the brief allowed all clips. The
+  owner's text is sent where it is needed and nowhere else.
+- **A prompt over the limit is refused, not cut.** The limit is the one the render's prompts
+  were written to (`promptMax`, kept on the render and answered with the prompt), so the
+  field's `maxlength` and the server agree. "Plain text" means: a string, trimmed, line breaks
+  made `\n`, no control characters. Markup characters are not stripped — they are text, and
+  the panel only ever sets the field's value.
+- **A clip that finished at an address the panel is not shown counts as failed** for a retry,
+  as it does everywhere else since brief 028.
+- **An episode no prompt could be made for can be retried with a prompt the owner writes**
+  (its field is empty). It was never submitted; the folder is the render's, so nothing is
+  invented.
+- **A call that got no answer is not repeated**, and the clip says the outcome is unknown.
+- **A second request for a clip whose retry is on its way is refused (`409`)**; two different
+  failed clips may be retried side by side. Only the pressed row waits in the panel.
+- **No field and no button for a server that sends no prompt** (older than this brief): a
+  button that cannot work is not shown.
+- **`app.html` gains three CSS rules and no markup**: the field and the buttons are built by
+  the panel for a failed row. An existing test forbids 合併 and 重生 anywhere in the page.
+- **A clip made from an edited prompt no longer counts as "made from a title alone"** in the
+  finished line, whatever it was first written from.
+- **The fold over the clips' rows is left open while a clip can be corrected**, and the
+  finished line says so: a failed clip that can be fixed is not hidden behind 「個別影片」.
+
 ## 2026-12-31 — A one-click render ends with one stitched MP4 (brief 030)
 
 Owner question, verbatim: 「分開生成後沒有合併嗎？」. The orchestrator froze the fewest-buttons
