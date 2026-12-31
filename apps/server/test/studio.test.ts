@@ -115,6 +115,8 @@ interface Quirks {
   jobs: Record<string, Record<string, unknown>>;
   /** Brief 028. Awaited before `generate_video_batch` is answered. */
   duringBatch?: () => Promise<void>;
+  /** Brief 029. Awaited before `get_project_script` (`view: "state"`) is answered. */
+  duringState?: () => Promise<void>;
 }
 
 const READY = {
@@ -231,8 +233,11 @@ async function fakeHiggsfield(t: TestContext) {
       }
       const breakdownId = `bd-${String(args.project_id).slice("proj-".length)}`;
       if (args.view === "state") {
-        const ofState = quirks.stateBreakdown === undefined ? quirks.breakdown : (quirks.stateBreakdown ?? undefined);
-        return answer({ project_id: args.project_id, script: { length: scripts.get(args.project_id)?.length ?? 0 }, ...(ofState ? { breakdown: { id: breakdownId, ...ofState } } : {}), links: quirks.links ?? {}, ...quirks.stateExtra });
+        return void (async () => {
+          await quirks.duringState?.();
+          const ofState = quirks.stateBreakdown === undefined ? quirks.breakdown : (quirks.stateBreakdown ?? undefined);
+          answer({ project_id: args.project_id, script: { length: scripts.get(args.project_id)?.length ?? 0 }, ...(ofState ? { breakdown: { id: breakdownId, ...ofState } } : {}), links: quirks.links ?? {}, ...quirks.stateExtra });
+        })();
       }
       if (args.view === "apply_preview") {
         // As the live tool may: the whole script comes back with it.
@@ -1486,6 +1491,254 @@ test("brief 028, the whole chain of one press, as the panel drives it: the text 
   assert.equal(fake.calls("generate_video_batch").length, 1);
   assert.equal(fake.calls("generate_video_batch")[0].requests.length <= STUDIO_RENDER_MAX_CLIPS, true);
   assertNothingKept(h, "the chain of one press");
+});
+
+// ---- Brief 029: a project that was loaded (POST /studio/adopt) is rendered as it is ---------------
+
+const STUDIO_ADDRESS = "https://higgsfield.ai/studio/proj-1";
+const APPLIED_LINKS = { episodes: { e1: "f-1", e2: "f-2" }, elements: { a: "el-1", b: "el-2", c: "el-3" }, can_undo: true };
+
+/**
+ * A project that exists at Higgsfield with a ready breakdown, and a server that has never heard
+ * of it: the one that made it is left behind, as after a restart. Resolves to the new server.
+ */
+async function forgottenProject(t: TestContext, fake: Fake): Promise<{ h: Harness; projectId: string; breakdownId: string }> {
+  const first = await start(t, fake);
+  await login(first);
+  const { projectId, breakdownId } = await readyProject(first, fake);
+  const h = await start(t, fake);
+  await login(h);
+  assert.equal((await h.call("GET", `/studio/status?project=${projectId}`)).status, 404);
+  return { h, projectId, breakdownId };
+}
+
+test("brief 029, POST /studio/adopt takes the folder the picker read (defaultFolderId) and keeps it on the project: a loaded project is rendered into it — without the text, a new project or a second batch", async (t) => {
+  const fake = await fakeHiggsfield(t);
+  const { h, projectId, breakdownId } = await forgottenProject(t, fake);
+  const ext = { Origin: EXTENSION };
+  const batches = (): any[] => fake.calls("generate_video_batch");
+  const before = fake.tools().length;
+
+  // Loaded as the panel loads it: the id, the address and the folder of the entry that was picked.
+  const adopted = await h.call("POST", "/studio/adopt", { projectId, studioUrl: STUDIO_ADDRESS, defaultFolderId: "folder-from-list" }, ext);
+  assert.equal(adopted.status, 200, adopted.text);
+  assert.deepEqual([adopted.json.projectId, adopted.json.breakdownId, adopted.json.status], [projectId, breakdownId, "ready"]);
+
+  const first = await h.call("POST", "/studio/render", { projectId, breakdownId }, ext);
+  assert.equal(first.status, 201, first.text);
+  assert.equal(batches().length, 1);
+  assert.deepEqual(batches()[0].requests.map((request: any) => request.params.folder_id), ["folder-from-list", "folder-from-list"]);
+  assert.deepEqual(first.json.clips.map((clip: any) => [clip.jobId, clip.status]), [["job-1", "queued"], ["job-2", "queued"]]);
+
+  // A repeat press: the render that is held, and nothing generated a second time.
+  const again = await h.call("POST", "/studio/render", { projectId, breakdownId }, ext);
+  assert.equal(again.status, 200, again.text);
+  assert.deepEqual(again.json, { ...first.json, resumed: true });
+  assert.equal(batches().length, 1, "one batch for the breakdown, however often it is pressed");
+
+  // Loaded again — from the picker, or by a panel that was reopened, with or without the folder: the same record.
+  // Its clips are still its clips, so loading a project is not a way to generate it twice.
+  for (const body of [{ projectId, studioUrl: STUDIO_ADDRESS, defaultFolderId: "folder-from-list" }, { projectId, studioUrl: STUDIO_ADDRESS }, { projectId }]) {
+    assert.equal((await h.call("POST", "/studio/adopt", body, ext)).status, 200, JSON.stringify(body));
+    const repeat = await h.call("POST", "/studio/render", { projectId, breakdownId }, ext);
+    assert.equal(repeat.status, 200, repeat.text);
+    assert.equal(repeat.json.resumed, true);
+    assert.deepEqual(repeat.json.clips, first.json.clips);
+  }
+  assert.equal(batches().length, 1);
+  assert.equal((await h.call("GET", `/studio/render?project=${projectId}`, undefined, ext)).status, 200);
+
+  // Nothing of this wrote a text, made a project or started a breakdown: reads, and the one batch.
+  const used = [...new Set(fake.tools().slice(before))].sort();
+  assert.deepEqual(used, ["generate_video_batch", "get_project_script:content", "get_project_script:state", "jobs_wait", "list_workspaces", "models_explore"]);
+  assert.equal(fake.calls("create_project").length, 1, "only the project made before the restart");
+  assert.equal(fake.calls("update_project_script").filter((args) => args.action.type === "write").length, 1, "the text was written once, by the server before");
+  assertNothingKept(h, "a loaded project");
+});
+
+test("brief 029, POST /studio/adopt still registers only what Higgsfield knows for the login — and a folder that is not a plain id is refused before Higgsfield hears anything", async (t) => {
+  const fake = await fakeHiggsfield(t);
+  const { h, projectId, breakdownId } = await forgottenProject(t, fake);
+  const ext = { Origin: EXTENSION };
+
+  // Not a folder id: refused, nothing asked, nothing registered.
+  const asked = fake.tools().length;
+  for (const bad of [7, true, { id: "folder-1" }, ["folder-1"], "a folder with spaces", "https://higgsfield.ai/folder/1", "x".repeat(201), "folder\n1"]) {
+    const res = await h.call("POST", "/studio/adopt", { projectId, studioUrl: STUDIO_ADDRESS, defaultFolderId: bad }, ext);
+    assert.equal(res.status, 400, JSON.stringify(bad));
+    assert.deepEqual(res.json, { error: "defaultFolderId, when given, must be a plain folder id: the default_folder_id GET /studio/projects listed for the project" });
+  }
+  assert.equal(fake.tools().length, asked);
+  assert.equal((await h.call("GET", `/studio/status?project=${projectId}`)).status, 404);
+
+  // A project Higgsfield does not answer for under this login: not registered, with or without a folder — and nothing can be rendered.
+  fake.quirks.stateExtra = { project_id: "someone-elses" };
+  const unknown = await h.call("POST", "/studio/adopt", { projectId, studioUrl: STUDIO_ADDRESS, defaultFolderId: "folder-from-list" }, ext);
+  assert.equal(unknown.status, 404, unknown.text);
+  assert.deepEqual(unknown.json, { error: "Higgsfield does not know that project for this login: nothing was registered" });
+  fake.quirks.stateExtra = undefined;
+  assert.equal((await h.call("GET", `/studio/status?project=${projectId}`)).status, 404);
+  assert.equal((await h.call("POST", "/studio/render", { projectId, breakdownId }, ext)).status, 404);
+  fake.quirks.refuse = { "get_project_script:state": "project not found" };
+  assert.equal((await h.call("POST", "/studio/adopt", { projectId, defaultFolderId: "folder-from-list" }, ext)).status, 502);
+  fake.quirks.refuse = {};
+  assert.equal((await h.call("GET", `/studio/status?project=${projectId}`)).status, 404);
+  assert.equal(fake.calls("generate_video_batch").length, 0);
+
+  // The login changes while the project is being read: it was read for the login before, and is not registered for this one.
+  let release: () => void = () => {};
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let reading: () => void = () => {};
+  const reached = new Promise<void>((resolve) => {
+    reading = resolve;
+  });
+  fake.quirks.duringState = async () => {
+    reading();
+    await held;
+  };
+  const pending = h.call("POST", "/studio/adopt", { projectId, studioUrl: STUDIO_ADDRESS, defaultFolderId: "folder-from-list" }, ext);
+  await reached;
+  await login(h);
+  release();
+  const late = await pending;
+  fake.quirks.duringState = undefined;
+  assert.equal(late.status, 409, late.text);
+  assert.deepEqual(late.json, { error: "the Higgsfield login changed while the project was being read: nothing was registered" });
+  assert.equal((await h.call("GET", `/studio/status?project=${projectId}`)).status, 404);
+
+  // No folder from the picker and none in the state: still the honest refusal — and it says where a folder comes from now.
+  assert.equal((await h.call("POST", "/studio/adopt", { projectId, studioUrl: STUDIO_ADDRESS, defaultFolderId: "" }, ext)).status, 200, "an empty folder is no folder, as the picker sends it for an entry without one");
+  const none = await h.call("POST", "/studio/render", { projectId, breakdownId }, ext);
+  assert.equal(none.status, 409, none.text);
+  assert.match(none.json.error, /^nothing was generated: this server does not know the project's folder \(default_folder_id is answered by create_project, and Higgsfield's state names none for this project\)/);
+  assert.match(none.json.error, /其他專案/);
+  assert.equal(fake.calls("generate_video_batch").length, 0, "no clip is generated into no folder, or into a guessed one");
+  // The same project, loaded with its folder: it renders.
+  assert.equal((await h.call("POST", "/studio/adopt", { projectId, studioUrl: STUDIO_ADDRESS, defaultFolderId: "folder-from-list" }, ext)).status, 200);
+  assert.equal((await h.call("POST", "/studio/render", { projectId, breakdownId }, ext)).status, 201);
+  assert.deepEqual(fake.calls("generate_video_batch")[0].requests.map((request: any) => request.params.folder_id), ["folder-from-list", "folder-from-list"]);
+  assertNothingKept(h, "/studio/adopt");
+});
+
+test("brief 029, a project this server made and then loaded from the picker keeps what the server knew of it: the folder create_project answered, and the clips already started", async (t) => {
+  const fake = await fakeHiggsfield(t);
+  const h = await start(t, fake);
+  await login(h);
+  const ext = { Origin: EXTENSION };
+  const { projectId, breakdownId } = await readyProject(h, fake);
+  const first = await h.call("POST", "/studio/render", { projectId, breakdownId }, ext);
+  assert.equal(first.status, 201, first.text);
+
+  // Picked from the list, whose entry names no folder (or another one): the render that is held is answered.
+  assert.equal((await h.call("POST", "/studio/adopt", { projectId, studioUrl: STUDIO_ADDRESS }, ext)).status, 200);
+  const again = await h.call("POST", "/studio/render", { projectId, breakdownId }, ext);
+  assert.equal(again.status, 200, again.text);
+  assert.equal(again.json.resumed, true);
+  assert.equal(fake.calls("generate_video_batch").length, 1, "loading the project did not make its clips forgettable");
+  assert.deepEqual(fake.calls("generate_video_batch")[0].requests.map((request: any) => request.params.folder_id), ["folder-proj-1", "folder-proj-1"]);
+
+  // A second project, made here and loaded before anything was rendered: the folder create_project answered is still known.
+  const other = await readyProject(h, fake);
+  assert.equal((await h.call("POST", "/studio/adopt", { projectId: other.projectId }, ext)).status, 200);
+  assert.equal((await h.call("POST", "/studio/render", other, ext)).status, 201);
+  assert.deepEqual(fake.calls("generate_video_batch")[1].requests.map((request: any) => request.params.folder_id), ["folder-proj-2", "folder-proj-2"]);
+});
+
+test("brief 029, POST /studio/apply for a loaded project asks Higgsfield's state first: a breakdown that was applied before is not applied a second time", async (t) => {
+  const fake = await fakeHiggsfield(t);
+  const { h, projectId, breakdownId } = await forgottenProject(t, fake);
+  const ext = { Origin: EXTENSION };
+  const applies = (): number => fake.calls("update_project_script").filter((args) => args.action.type === "apply").length;
+  assert.equal((await h.call("POST", "/studio/adopt", { projectId, studioUrl: STUDIO_ADDRESS, defaultFolderId: "folder-from-list" }, ext)).status, 200);
+
+  // Not applied yet (the state holds no links): the state, the preview, then the one apply.
+  let before = fake.tools().length;
+  const first = await h.call("POST", "/studio/apply", { projectId, breakdownId, confirm: true }, ext);
+  assert.equal(first.status, 200, first.text);
+  assert.deepEqual([first.json.applied, first.json.already], [true, undefined]);
+  assert.deepEqual(fake.tools().slice(before), ["get_project_script:state", "get_project_script:apply_preview", "update_project_script:apply"]);
+  assert.equal(applies(), 1);
+
+  // Applied — by that request, in Studio, or by a server before this one: Higgsfield's state says so, and nothing is sent again.
+  fake.quirks.links = APPLIED_LINKS;
+  before = fake.tools().length;
+  for (let n = 0; n < 2; n += 1) {
+    const again = await h.call("POST", "/studio/apply", { projectId, breakdownId, confirm: true }, ext);
+    assert.equal(again.status, 200, again.text);
+    assert.deepEqual(again.json, { applied: true, already: true, verified: "state", episodes: 2, elements: 3, preview: {}, studioUrl: STUDIO_ADDRESS });
+  }
+  assert.deepEqual(fake.tools().slice(before), ["get_project_script:state", "get_project_script:state"]);
+  assert.equal(applies(), 1, "a loaded project is never applied twice");
+
+  // Looking (no confirm) is as it was: the preview, and nothing else.
+  before = fake.tools().length;
+  const preview = await h.call("POST", "/studio/apply", { projectId, breakdownId }, ext);
+  assert.deepEqual([preview.status, preview.json.applied], [200, false]);
+  assert.deepEqual(fake.tools().slice(before), ["get_project_script:apply_preview"]);
+
+  // The state cannot be read: nothing is applied on a guess.
+  fake.quirks.refuse = { "get_project_script:state": "try later" };
+  const blind = await h.call("POST", "/studio/apply", { projectId, breakdownId, confirm: true }, ext);
+  assert.equal(blind.status, 502, blind.text);
+  assert.match(blind.json.error, /^nothing was applied — whether this project's breakdown was applied before could not be read: /);
+  fake.quirks.refuse = {};
+  assert.equal(applies(), 1);
+  assertNothingKept(h, "the apply of a loaded project");
+});
+
+test("brief 029, the whole chain of one press on a loaded project, as the panel drives it: adopt with the folder, one look at the breakdown, the apply, the clips — no project made, no text sent, and a second press spends nothing", async (t) => {
+  const fake = await fakeHiggsfield(t);
+  const { h, projectId, breakdownId } = await forgottenProject(t, fake);
+  const ext = { Origin: EXTENSION };
+  const before = fake.tools().length;
+  const press = async (): Promise<Reply> => {
+    assert.equal((await h.call("GET", `/studio/status?project=${projectId}`, undefined, ext)).json.status, "ready");
+    const applied = await h.call("POST", "/studio/apply", { projectId, breakdownId, confirm: true }, ext);
+    assert.equal(applied.json.applied, true, applied.text);
+    return h.call("POST", "/studio/render", { projectId, breakdownId }, ext);
+  };
+
+  // 進階 → 其他專案… → 載入這個專案.
+  assert.equal((await h.call("POST", "/studio/adopt", { projectId, studioUrl: STUDIO_ADDRESS, defaultFolderId: "folder-from-list" }, ext)).status, 200);
+  // 一鍵產出影片.
+  const first = await press();
+  assert.equal(first.status, 201, first.text);
+  // Higgsfield's state now shows what the apply left; the same button again.
+  fake.quirks.links = APPLIED_LINKS;
+  const second = await press();
+  assert.equal(second.status, 200, second.text);
+  assert.equal(second.json.resumed, true);
+  assert.deepEqual(second.json.clips, first.json.clips);
+
+  assert.deepEqual(fake.tools().slice(before), [
+    // adopt: the workspace, and the project's state and script length — reads.
+    "list_workspaces", "get_project_script:state", "get_project_script:content",
+    // the first press: the breakdown, whether it was applied, the preview, the apply, then the state, the prompt limit and the batch.
+    "get_project_script:breakdown", "get_project_script:state", "get_project_script:apply_preview", "update_project_script:apply",
+    "get_project_script:state", "models_explore", "generate_video_batch",
+    // the second press: the breakdown, the state — and nothing that changes or spends.
+    "get_project_script:breakdown", "get_project_script:state",
+  ]);
+  assert.equal(fake.calls("generate_video_batch").length, 1);
+  assert.deepEqual(fake.calls("generate_video_batch")[0].requests.map((request: any) => request.params.folder_id), ["folder-from-list", "folder-from-list"]);
+  assert.equal(fake.calls("update_project_script").filter((args) => args.action.type === "apply").length, 1);
+  assert.equal(fake.calls("create_project").length, 1, "only the project that was there before");
+  assert.equal(fake.calls("update_project_script").filter((args) => args.action.type === "write").length, 1, "its text was written once, before — never again");
+  assertNothingKept(h, "one press on a loaded project");
+});
+
+test("brief 029, the server keeps track of at most 20 Studio projects when they are loaded too: the one held longest goes first", async (t) => {
+  const fake = await fakeHiggsfield(t);
+  const h = await start(t, fake);
+  await login(h);
+  for (let n = 1; n <= 21; n += 1) {
+    assert.equal((await h.call("POST", "/studio/adopt", { projectId: `loaded-${n}`, defaultFolderId: `folder-${n}` }, { Origin: EXTENSION })).status, 200);
+  }
+  assert.equal((await h.call("GET", "/studio/status?project=loaded-1")).status, 404);
+  assert.equal((await h.call("GET", "/studio/status?project=loaded-2")).status, 200);
+  assert.equal((await h.call("GET", "/studio/status?project=loaded-21")).status, 200);
 });
 
 test("brief 027, nothing in this file tried to leave this machine", () => {

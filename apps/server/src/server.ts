@@ -236,8 +236,18 @@ interface StudioProject {
   breakdownId: string;
   /** The breakdown Higgsfield last reported as `ready`: the only one that may be previewed or applied. `""` until one is. */
   readyBreakdownId: string;
-  /** The folder generations go to so as to land in the project: `default_folder_id`, as `create_project` answered it. Not there for a project that was re-registered. */
+  /**
+   * The folder generations go to so as to land in the project: `default_folder_id`, as
+   * `create_project` answered it — or, for a project that was loaded (brief 029), as the picker
+   * read it from `list_projects` and `POST /studio/adopt` was handed it. Not there when neither named one.
+   */
   defaultFolderId?: string;
+  /**
+   * Taken back through `POST /studio/adopt` (brief 029): what was done to it before — in Studio,
+   * or by a server that has since restarted — is not this server's to know, so Higgsfield's state
+   * is asked before its breakdown is applied.
+   */
+  adopted?: boolean;
   /** The clips generated from the project's breakdown (brief 028): one render per breakdown, started once. */
   render?: StudioRender;
   /** A `POST /studio/render` for the project is on its way: a second one is refused, so one press is one batch. */
@@ -1647,6 +1657,19 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     };
   }
 
+  /** Keep `project` as the last Studio project of the login; of more than `MAX_HELD_STUDIO_PROJECTS`, the one held longest goes. */
+  function holdStudioProject(projectId: string, project: StudioProject): void {
+    studioProjects.set(projectId, project);
+    lastStudioProjectId = projectId;
+    while (studioProjects.size > MAX_HELD_STUDIO_PROJECTS) {
+      const oldest = studioProjects.keys().next().value;
+      if (oldest === undefined) {
+        break;
+      }
+      studioProjects.delete(oldest);
+    }
+  }
+
   /**
    * `POST /studio/start` `{ text, name? }` (brief 027): hand the whole text to Higgsfield's Studio.
    * In turn: the workspace the account has selected (`list_workspaces`), a new `cinematic_studio`
@@ -1699,21 +1722,13 @@ export function createServer(opts: ServerOptions = {}): http.Server {
         // Made in the account that was logged in when it began: not this one's to ask about.
         return changed();
       }
-      studioProjects.set(project.projectId, {
+      holdStudioProject(project.projectId, {
         workspaceId: project.workspaceId,
         studioUrl: project.studioUrl,
         breakdownId,
         readyBreakdownId: "",
         ...(project.defaultFolderId === undefined ? {} : { defaultFolderId: project.defaultFolderId }),
       });
-      lastStudioProjectId = project.projectId;
-      while (studioProjects.size > MAX_HELD_STUDIO_PROJECTS) {
-        const oldest = studioProjects.keys().next().value;
-        if (oldest === undefined) {
-          break;
-        }
-        studioProjects.delete(oldest);
-      }
       sendJson(res, 201, { projectId: project.projectId, workspaceId: project.workspaceId, studioUrl: project.studioUrl, breakdownId });
     } catch (err) {
       const failure = toolFailure(err, step);
@@ -1756,9 +1771,19 @@ export function createServer(opts: ServerOptions = {}): http.Server {
    }
 
    /**
-    * `POST /studio/adopt`: re-register a project this server made before it restarted. The panel
-    * still holds its id and Studio address; reading `get_project_script` proves it is the same
-    * project. Nothing is written, applied, generated or bought.
+    * `POST /studio/adopt` `{ projectId, studioUrl?, defaultFolderId? }`: register a project that
+    * exists at Higgsfield — one this server made before it restarted, or one picked from
+    * `GET /studio/projects`. Reading `get_project_script` proves Higgsfield knows it for the login
+    * that is held; a project it does not answer for is not registered. Nothing is written,
+    * applied, generated or bought.
+    *
+    * `defaultFolderId` (brief 029) is the folder `list_projects` named for the project, as the
+    * picker read it: kept on the record, it is where `/studio/render` places the project's clips.
+    * It is taken as a plain id or not at all, and never made up — a project loaded without one is
+    * rendered only if Higgsfield's state names its folder.
+    *
+    * A project this server already holds stays the same record: the folder it knew and the clips
+    * it started are kept, so loading a project again is not a way to generate it twice.
     */
    async function studioAdopt(req: http.IncomingMessage, res: http.ServerResponse, tools: HiggsfieldMcpProvider): Promise<void> {
      const input = await readJsonObject(req, res);
@@ -1782,18 +1807,42 @@ export function createServer(opts: ServerOptions = {}): http.Server {
          return sendJson(res, 400, { error: "studioUrl, when given, must be the https Higgsfield address /studio/start answered" });
        }
      }
+     let folderId: string | undefined;
+     if (input.defaultFolderId !== undefined && input.defaultFolderId !== "") {
+       // An id and nothing else: it becomes the `folder_id` of every clip of the project.
+       if (typeof input.defaultFolderId !== "string" || !plainId.test(input.defaultFolderId)) {
+         return sendJson(res, 400, { error: "defaultFolderId, when given, must be a plain folder id: the default_folder_id GET /studio/projects listed for the project" });
+       }
+       folderId = input.defaultFolderId;
+     }
+     const epoch = accountEpoch;
      try {
        const workspaceId = await tools.selectedWorkspace();
        const state = await tools.studioState(workspaceId, projectId);
        if (state.state.project_id !== projectId) {
          return sendJson(res, 404, { error: "Higgsfield does not know that project for this login: nothing was registered" });
        }
+       if (epoch !== accountEpoch) {
+         // Read in the account that was logged in when it began: not this one's to register.
+         return sendJson(res, 409, { error: "the Higgsfield login changed while the project was being read: nothing was registered" });
+       }
        const breakdown = state.state.breakdown && typeof state.state.breakdown === "object" ? state.state.breakdown as Record<string, unknown> : {};
        const breakdownId = typeof breakdown.id === "string" && plainId.test(breakdown.id) ? breakdown.id : "";
        const ready = breakdown.status === "ready" && breakdownId !== "";
-       studioProjects.set(projectId, { workspaceId, studioUrl, breakdownId, readyBreakdownId: ready ? breakdownId : "" });
-       lastStudioProjectId = projectId;
-       sendJson(res, 200, { projectId, workspaceId, studioUrl, breakdownId, status: typeof breakdown.status === "string" ? breakdown.status : "pending", scriptChars: state.script.chars });
+       // The record this server holds for the project stays the one it is — a render on its way writes into it.
+       const held = studioProjects.get(projectId);
+       const project: StudioProject = held !== undefined && held.workspaceId === workspaceId ? held : { workspaceId, studioUrl: "", breakdownId: "", readyBreakdownId: "" };
+       if (studioUrl !== "") {
+         project.studioUrl = studioUrl;
+       }
+       project.breakdownId = breakdownId;
+       project.readyBreakdownId = ready ? breakdownId : "";
+       project.adopted = true;
+       if (folderId !== undefined) {
+         project.defaultFolderId = folderId;
+       }
+       holdStudioProject(projectId, project);
+       sendJson(res, 200, { projectId, workspaceId, studioUrl: project.studioUrl, breakdownId, status: typeof breakdown.status === "string" ? breakdown.status : "pending", scriptChars: state.script.chars });
      } catch (err) {
        const { status, error } = toolFailure(err, "the project could not be re-registered");
        sendJson(res, status, { error });
@@ -1884,6 +1933,13 @@ export function createServer(opts: ServerOptions = {}): http.Server {
    * and nothing is generated: that is done in Higgsfield's Studio.
    *
    * The breakdown is the one this server last saw `ready` for that project — any other id is refused.
+   *
+   * A project that was loaded (`POST /studio/adopt`, brief 029) is asked about first when it is to
+   * be applied: `get_project_script` with `view: "state"`. When the state shows links of an apply
+   * — episodes, elements, or an undo — nothing is previewed and nothing applied: `200 { applied:
+   * true, already: true, verified: "state", episodes, elements, preview: {}, studioUrl }`. The
+   * state does not say which breakdown those links are of: a project that was applied and then
+   * analysed again is left as it is, not applied a second time.
    */
   async function studioApply(req: http.IncomingMessage, res: http.ServerResponse, tools: HiggsfieldMcpProvider): Promise<void> {
     const input = await readJsonObject(req, res);
@@ -1910,6 +1966,23 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     const projectId = input.projectId as string;
     const epoch = accountEpoch;
     const changed = (): void => sendJson(res, 409, { error: "the Higgsfield login changed on the way: nothing more was done — start again" });
+    if (input.confirm === true && project.adopted) {
+      // Brief 029. A project that was loaded may have been applied before — in Studio, or by a server that has
+      // since restarted. Higgsfield's state is asked first, and what it shows as applied is not applied again.
+      let before: HiggsfieldMcpAppliedState;
+      try {
+        before = await tools.appliedState(project.workspaceId, projectId);
+      } catch (err) {
+        const { status, error } = toolFailure(err, "the project's state could not be read");
+        return sendJson(res, status, { error: status === 401 ? error : `nothing was applied — whether this project's breakdown was applied before could not be read: ${error}` });
+      }
+      if (epoch !== accountEpoch) {
+        return changed();
+      }
+      if (before.applied) {
+        return sendJson(res, 200, { applied: true, already: true, verified: "state", episodes: before.episodes, elements: before.elements, preview: {}, studioUrl: project.studioUrl });
+      }
+    }
     let preview: Record<string, unknown>;
     try {
       preview = await tools.applyPreview(project.workspaceId, projectId, project.readyBreakdownId);
@@ -2018,7 +2091,9 @@ export function createServer(opts: ServerOptions = {}): http.Server {
    * a breakdown of one episode that says nothing of itself (`view: "content"`), the prompt limit
    * (`models_explore`, as far as it can be read). Then one `generate_video_batch` with
    * `{ model: "auto", prompt, duration, aspect_ratio, folder_id }` per clip — `folder_id` is the
-   * project's `default_folder_id`, without which nothing is generated.
+   * project's `default_folder_id`, without which nothing is generated: what `create_project`
+   * answered, what `POST /studio/adopt` was handed for a project that was loaded (brief 029), or
+   * what the state names — in that order, and never a guess.
    *
    * The prompts are Higgsfield's words (`episodePrompt`): no scene plan of this server's, no
    * `/split`, no cutting of the text into parts. An episode with neither a title nor a text gets
@@ -2069,7 +2144,8 @@ export function createServer(opts: ServerOptions = {}): http.Server {
           return sendJson(res, 409, {
             error:
               "nothing was generated: this server does not know the project's folder (default_folder_id is answered by create_project, and Higgsfield's state names none for this project) — " +
-              "a project that was re-registered after a restart, or picked from the list, has none. Hand the text over again to make a project whose clips can be placed.",
+              "a project taken back after a restart has none, and neither has one whose entry in Higgsfield's list names no folder. " +
+              "Load it again from 進階 → 其他專案… (the list carries the folder when Higgsfield names one), or hand the text over again to make a project whose clips can be placed.",
           });
         }
         const chosen = material.episodes.slice(0, STUDIO_RENDER_MAX_CLIPS);
