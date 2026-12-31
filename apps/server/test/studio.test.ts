@@ -1,13 +1,20 @@
 import assert from "node:assert/strict";
+import { execFile, spawnSync } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import type { TestContext } from "node:test";
+import { promisify } from "node:util";
 
 import { HIGGSFIELD_MCP_MAX_SCRIPT_CHARS } from "../../../packages/providers/src/higgsfield-mcp.ts";
 import { isLoopbackUrl } from "../src/llm.ts";
-import { NEED_LOGIN, STUDIO_PENDING, STUDIO_PROMPT_FALLBACK_CHARS, STUDIO_RENDER_MAX_CLIPS, createServer, episodePrompt } from "../src/server.ts";
+import { MAX_HELD_STUDIO_STITCHES, NEED_LOGIN, STITCH_NEEDS_FFMPEG, STUDIO_PENDING, STUDIO_PROMPT_FALLBACK_CHARS, STUDIO_RENDER_MAX_CLIPS, createServer, episodePrompt } from "../src/server.ts";
 import type { ServerOptions } from "../src/server.ts";
+import { FFMPEG_MISSING_MESSAGE, FfmpegError, FfmpegMissingError } from "../src/stitch.ts";
+import type { FfmpegRunner } from "../src/stitch.ts";
 
 // Brief 027: the whole text handed to Higgsfield's Studio — `/studio/start`, `/studio/status`,
 // `/studio/apply`.
@@ -377,6 +384,9 @@ const ROUTES: { method: string; path: string; body?: unknown }[] = [
   // Brief 028.
   { method: "POST", path: "/studio/render", body: { projectId: "proj-1", breakdownId: "bd-1" } },
   { method: "GET", path: "/studio/render?project=proj-1" },
+  // Brief 030.
+  { method: "POST", path: "/studio/render/stitch", body: { projectId: "proj-1", breakdownId: "bd-1" } },
+  { method: "GET", path: "/studio/render/video?project=proj-1&breakdown=bd-1" },
 ];
 
 test("brief 027, the Studio routes are the account's: served to the extension, the server's own page and a program on this machine — to no one else, and to no one without a login", async (t) => {
@@ -1767,6 +1777,466 @@ test("brief 029, the server keeps track of at most 20 Studio projects when they 
   assert.equal((await h.call("GET", "/studio/status?project=loaded-1")).status, 404);
   assert.equal((await h.call("GET", "/studio/status?project=loaded-2")).status, 200);
   assert.equal((await h.call("GET", "/studio/status?project=loaded-21")).status, 200);
+});
+
+// ---- Brief 030: the clips of a render in one MP4 — `/studio/render/stitch`, `/studio/render/video` ----
+//
+// The CDN is a stand-in handed to the server as the adapter's `fetch` (`mcp.fetch`): an https
+// address is answered from memory and never leaves this process; anything else goes on to the
+// guarded `fetch` above. ffmpeg is a stand-in too (`glue`) — except in the one test that runs
+// the real one, on clips made here, and skips itself where there is none.
+
+const HAS_FFMPEG = ["ffmpeg", "ffprobe"].every((tool) => spawnSync(tool, ["-version"]).status === 0);
+const bytesOfText = (text: string): Uint8Array => new TextEncoder().encode(text);
+
+/** Stands in for ffmpeg: "stitches" by gluing the listed files together, byte for byte, in the order of the list. */
+const glue: FfmpegRunner = async (args) => {
+  const listPath = args[args.indexOf("-i") + 1];
+  const list = await readFile(listPath, "utf8");
+  const names = [...list.matchAll(/^file '(.+)'$/gm)].map((match) => match[1]);
+  const parts = await Promise.all(names.map((name) => readFile(path.join(path.dirname(listPath), name))));
+  await writeFile(args[args.length - 1], Buffer.concat(parts));
+};
+
+type CdnFile = Uint8Array | number | (() => Response | Promise<Response>);
+
+/** Higgsfield's CDN, in memory: `files` by address — the bytes, a status it refuses with, or an answer of its own. What was asked, and with what, is kept. */
+function cdnOf(files: Record<string, CdnFile> = {}) {
+  const asked: { url: string; init: RequestInit | undefined }[] = [];
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (!url.startsWith("https://")) {
+      return fetch(input, init);
+    }
+    asked.push({ url, init });
+    const file = files[url];
+    if (file === undefined) {
+      return new Response("no such clip", { status: 404 });
+    }
+    return typeof file === "number" ? new Response("refused", { status: file }) : typeof file === "function" ? file() : new Response(file);
+  };
+  return { fetch: fetchImpl, asked, files };
+}
+
+/** The clips of `projectId` as `/studio/render` started them, ended: `urls[index]` is where a clip finished, `undefined` that it failed. Resolves to the render as GET answers it. */
+async function endRender(h: Harness, fake: Fake, projectId: string, started: any, urls: (string | undefined)[]): Promise<any> {
+  for (const [at, entry] of started.clips.entries()) {
+    fake.quirks.jobs[entry.jobId] = urls[at] === undefined ? { status: "failed", error: "the model gave up" } : { status: "completed", result_url: urls[at] };
+  }
+  const seen = await h.call("GET", `/studio/render?project=${projectId}`, undefined, { Origin: EXTENSION });
+  assert.equal(seen.status, 200, seen.text);
+  return seen.json;
+}
+
+/** A GET whose answer is bytes: the status, the headers and the body as it came. Kept in `h.seen` like every other answer. */
+async function download(h: Harness, pathname: string, headers: Record<string, string> = { Origin: EXTENSION }): Promise<{ status: number; headers: Headers; bytes: Uint8Array; text: string }> {
+  const res = await fetch(h.base + pathname, { headers });
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  const text = Buffer.from(bytes).toString("utf8");
+  h.seen.push(JSON.stringify([...res.headers]) + text);
+  return { status: res.status, headers: res.headers, bytes, text };
+}
+
+const stitchOf = (h: Harness, body: Record<string, unknown>): Promise<Reply> => h.call("POST", "/studio/render/stitch", body, { Origin: EXTENSION });
+const videoPath = (projectId: string, breakdownId: string): string => `/studio/render/video?project=${projectId}&breakdown=${breakdownId}`;
+
+test("brief 030, POST /studio/render/stitch: the clips that succeeded — and no other — downloaded in episode order without a token, glued into one MP4 held in memory and served by this server; asked again, nothing is downloaded, generated or bought", async (t) => {
+  const fake = await fakeHiggsfield(t);
+  const cdn = cdnOf();
+  const h = await start(t, fake, { ffmpeg: glue, mcp: { fetch: cdn.fetch } });
+  await login(h);
+  // Higgsfield lists the episodes out of their order: the film follows the episodes' numbers, not the list.
+  const episodes = [
+    { key: "ep-2", ordinal: 2, title: "夜雨" },
+    { key: "ep-1", ordinal: 1, title: "風起" },
+    { key: "ep-3", ordinal: 3, title: "三" },
+    { key: "ep-4", ordinal: 4, title: "四" },
+    { key: "ep-5", ordinal: 5, title: "五" },
+  ];
+  const { projectId, breakdownId } = await readyProject(h, fake, { ...READY, episodes });
+  const body = { projectId, breakdownId };
+
+  // Before there are clips, and while they are being made: refused, and nothing is fetched.
+  assert.equal((await stitchOf(h, body)).status, 409);
+  const started = await h.call("POST", "/studio/render", body, { Origin: EXTENSION });
+  assert.equal(started.status, 201, started.text);
+  const early = await stitchOf(h, body);
+  assert.equal(early.status, 409);
+  assert.deepEqual(early.json, { error: "nothing was stitched: the clips are still being made — ask GET /studio/render until every clip has ended" });
+  assert.equal((await download(h, videoPath(projectId, breakdownId))).status, 409);
+
+  // They end: episodes 2, 1 and 5 succeed; 3 fails; 4 finishes at an address the panel is not shown (plain http, the MCP host).
+  const mcpHost = new URL(fake.mcp.base).host;
+  const urls = [`${CDN}/ep-2.mp4?sig=two`, `${CDN}/ep-1.mp4?sig=one`, undefined, `http://${mcpHost}/clips/4.mp4`, `${CDN}/ep-5.mp4`];
+  cdn.files[urls[0] as string] = bytesOfText("<two>");
+  cdn.files[urls[1] as string] = bytesOfText("<one>");
+  cdn.files[urls[4] as string] = bytesOfText("<five>");
+  const render = await endRender(h, fake, projectId, started.json, urls);
+  assert.deepEqual(render.clips.map((clip: any) => [clip.episode, clip.status]), [[2, "succeeded"], [1, "succeeded"], [3, "failed"], [4, "failed"], [5, "succeeded"]]);
+  assert.equal(render.status, "done");
+
+  // What is not the caller's to say, and what is missing or unknown.
+  for (const field of ["urls", "clips", "videoUrl", "order", "token", "confirm"]) {
+    const res = await stitchOf(h, { ...body, [field]: "x" });
+    assert.equal(res.status, 400, field);
+    assert.deepEqual(res.json, { error: `the body has no field ${JSON.stringify(field)}: it takes projectId and breakdownId — which clips go into the film, and from where, is not the caller's to name` });
+  }
+  for (const missing of ["", undefined, 7]) {
+    assert.equal((await stitchOf(h, { projectId, breakdownId: missing })).status, 400, JSON.stringify(missing));
+  }
+  assert.equal((await stitchOf(h, { breakdownId })).status, 400);
+  assert.equal((await stitchOf(h, { projectId: "proj-9", breakdownId })).status, 404);
+  for (const other of ["bd-9", `${breakdownId} `, "latest"]) {
+    assert.equal((await stitchOf(h, { projectId, breakdownId: other })).status, 409, other);
+  }
+  assert.deepEqual(cdn.asked, [], "nothing was downloaded for a request that was refused");
+
+  const tools = fake.tools().length;
+  const batches = fake.calls("generate_video_batch").length;
+  const stitched = await stitchOf(h, body);
+  assert.equal(stitched.status, 200, stitched.text);
+  // The answer names this server's own route — a path, no address of a CDN — and the size of what it holds.
+  assert.deepEqual(stitched.json, { status: "done", videoUrl: `/studio/render/video?project=${projectId}&breakdown=${breakdownId}`, bytes: "<one><two><five>".length, clips: 3 });
+  // Downloaded: the three that succeeded, in episode order — each with a bare GET: no header, so no token; redirects not followed blindly.
+  assert.deepEqual(cdn.asked, [urls[1], urls[0], urls[4]].map((url) => ({ url, init: { method: "GET", redirect: "manual" } })));
+  assert.equal(JSON.stringify(cdn.asked).includes(ACCESS) || JSON.stringify(cdn.asked).toLowerCase().includes("authorization"), false);
+
+  // GET /studio/render/video: the film, from memory — video/mp4, with a file name; `download=1` asks for a save-as answer.
+  const film = await download(h, videoPath(projectId, breakdownId));
+  assert.equal(film.status, 200);
+  assert.equal(film.text, "<one><two><five>");
+  assert.equal(film.headers.get("content-type"), "video/mp4");
+  assert.equal(film.headers.get("content-length"), String("<one><two><five>".length));
+  assert.equal(film.headers.get("content-disposition"), `inline; filename="vivid-${projectId}.mp4"`);
+  assert.equal(film.headers.get("cache-control"), "no-store");
+  const saved = await download(h, `${videoPath(projectId, breakdownId)}&download=1`);
+  assert.equal(saved.headers.get("content-disposition"), `attachment; filename="vivid-${projectId}.mp4"`);
+  assert.equal(saved.text, film.text);
+  // Chrome sends an extension page's GET without an Origin, as `Sec-Fetch-Site: none` (seen on the wire in the real-Chrome smoke of this brief): served.
+  assert.equal((await download(h, videoPath(projectId, breakdownId), { "Sec-Fetch-Site": "none" })).text, film.text);
+  // It is the account's, like every Studio route: a page of another site, or a tag of one, is not served it.
+  assert.equal((await download(h, videoPath(projectId, breakdownId), { Origin: "https://evil.example" })).status, 403);
+  assert.equal((await download(h, videoPath(projectId, breakdownId), { "Sec-Fetch-Site": "cross-site" })).status, 403);
+  // A project this server does not hold, a breakdown no film is held for, and what is not named at all.
+  const unknown = await download(h, videoPath("proj-9", breakdownId));
+  assert.equal(unknown.status, 404);
+  assert.match(unknown.text, /unknown Studio project/);
+  assert.equal((await download(h, videoPath(projectId, "bd-9"))).status, 409);
+  assert.equal((await download(h, "/studio/render/video")).status, 400);
+  assert.equal((await download(h, `/studio/render/video?project=${projectId}`)).status, 400);
+  // The routes take their methods and no other: nothing is written through the video route.
+  for (const [method, route, allow] of [["POST", videoPath(projectId, breakdownId), "GET,OPTIONS"], ["PUT", videoPath(projectId, breakdownId), "GET,OPTIONS"], ["GET", "/studio/render/stitch", "POST,OPTIONS"]]) {
+    const wrong = await h.call(method, route, method === "GET" ? undefined : {});
+    assert.equal(wrong.status, 405, `${method} ${route}`);
+    assert.equal(wrong.headers.get("allow"), allow);
+  }
+
+  // Asked again — a retry, a panel reopened: the film that is held, said as that. Nothing is downloaded a second time.
+  for (let n = 0; n < 3; n += 1) {
+    const again = await stitchOf(h, body);
+    assert.equal(again.status, 200, again.text);
+    assert.deepEqual(again.json, { ...stitched.json, resumed: true });
+  }
+  assert.equal(cdn.asked.length, 3);
+  // And through all of it Higgsfield was asked nothing: no tool was called, so nothing was generated, polled, applied or bought.
+  assert.equal(fake.tools().length, tools, JSON.stringify(fake.tools().slice(tools)));
+  assert.equal(fake.calls("generate_video_batch").length, batches);
+  assert.equal(batches, 1);
+  // The clips are as they were, each with its own address.
+  const after = await h.call("GET", `/studio/render?project=${projectId}`, undefined, { Origin: EXTENSION });
+  assert.deepEqual(after.json, render);
+  // No token in any answer or log line — and no log line carries the query of the video route.
+  assert.equal(h.logs.some((line) => line.includes("breakdown=") || line.includes("project=")), false);
+  assert.equal(h.logs.some((line) => line.startsWith("POST /studio/render/stitch 200 ")) && h.logs.some((line) => line.startsWith("GET /studio/render/video 200 ")), true);
+  assertNothingKept(h, "/studio/render/stitch");
+});
+
+test("brief 030, a stitch that cannot be made says why and keeps nothing: a clip that is refused or redirected away from https, a machine without ffmpeg, ffmpeg failing — the clips stay as they were, nothing is generated, and asking again tries again", async (t) => {
+  const fake = await fakeHiggsfield(t);
+  const cdn = cdnOf();
+  let runner: FfmpegRunner = glue;
+  let runs = 0;
+  const h = await start(t, fake, {
+    ffmpeg: (args) => {
+      runs += 1;
+      return runner(args);
+    },
+    mcp: { fetch: cdn.fetch },
+    stitchDownloadTimeoutMs: 5,
+  });
+  await login(h);
+  const { projectId, breakdownId } = await readyProject(h, fake);
+  const body = { projectId, breakdownId };
+  const started = await h.call("POST", "/studio/render", body, { Origin: EXTENSION });
+  const urls = [`${CDN}/a.mp4?X-Signature=SIGNED-a`, `${CDN}/b.mp4?X-Signature=SIGNED-b`];
+  const render = await endRender(h, fake, projectId, started.json, urls);
+  const tools = fake.tools().length;
+  const KEPT = "the clips are as they were: each can still be played and downloaded on its own";
+  /** After a stitch that failed: no film is served, and the clips are what they were. */
+  const nothingKept = async (what: string): Promise<void> => {
+    assert.equal((await download(h, videoPath(projectId, breakdownId))).status, 409, what);
+    assert.deepEqual((await h.call("GET", `/studio/render?project=${projectId}`, undefined, { Origin: EXTENSION })).json, render, what);
+  };
+
+  // The address of the second clip has expired: the CDN refuses it. Said with its episode — and without the signature of the address.
+  cdn.files[urls[0]] = bytesOfText("<a>");
+  cdn.files[urls[1]] = 403;
+  const refused = await stitchOf(h, body);
+  assert.equal(refused.status, 502);
+  assert.deepEqual(refused.json, { error: `nothing was stitched — the clip of episode 2 could not be downloaded (higgsfield-mcp: GET ${CDN}/b.mp4 → HTTP 403); ${KEPT}`, episode: 2 });
+  assert.equal(refused.text.includes("SIGNED"), false);
+  await nothingKept("a refused clip");
+  // It answers with a redirect to plain http somewhere else: not followed.
+  cdn.files[urls[1]] = () => new Response(null, { status: 302, headers: { location: "http://elsewhere.invalid/b.mp4" } });
+  const redirected = await stitchOf(h, body);
+  assert.equal(redirected.status, 502);
+  assert.match(redirected.json.error, /^nothing was stitched — the clip of episode 2 could not be downloaded \(.*a redirect that is not followed/);
+  assert.equal(cdn.asked.some(({ url }) => url.startsWith("http://") || url.includes("elsewhere")), false);
+  // It answers with nothing.
+  cdn.files[urls[1]] = new Uint8Array(0);
+  assert.match((await stitchOf(h, body)).json.error, /episode 2 could not be downloaded \(the download was empty\)/);
+  await nothingKept("an empty clip");
+  // It never answers (a firewall that is still deciding): the film is given up on after the time it is allowed, not waited for without end.
+  cdn.files[urls[1]] = () => new Promise<Response>(() => {});
+  const stalled = await stitchOf(h, body);
+  assert.equal(stalled.status, 502);
+  assert.deepEqual(stalled.json, { error: `nothing was stitched — the clip of episode 2 could not be downloaded (no answer within 0.005 s); ${KEPT}`, episode: 2 });
+  assert.equal(runs, 0, "ffmpeg is not run on half a film");
+  cdn.files[urls[1]] = bytesOfText("<b>");
+
+  // This machine has no ffmpeg: a normal outcome, explained — 409, with the word the panel goes by.
+  runner = async () => {
+    throw new FfmpegMissingError();
+  };
+  const missing = await stitchOf(h, body);
+  assert.equal(missing.status, 409);
+  assert.deepEqual(missing.json, { error: `nothing was stitched — ${FFMPEG_MISSING_MESSAGE}; ${KEPT}`, code: STITCH_NEEDS_FFMPEG });
+  assert.equal(STITCH_NEEDS_FFMPEG, "ffmpeg_missing");
+  await nothingKept("no ffmpeg");
+  // ffmpeg runs and fails, on the copy and on the re-encode; or writes nothing.
+  runner = async () => {
+    throw new FfmpegError(`ffmpeg exited with code 1: Invalid data found when processing input (${ACCESS})`);
+  };
+  const broken = await stitchOf(h, body);
+  assert.equal(broken.status, 502);
+  assert.equal(broken.json.error, `nothing was stitched — ffmpeg exited with code 1: Invalid data found when processing input ([redacted]); ${KEPT}`);
+  await nothingKept("ffmpeg failed");
+  runner = async (args) => writeFile(args[args.length - 1], new Uint8Array(0));
+  assert.match((await stitchOf(h, body)).json.error, /^nothing was stitched — ffmpeg wrote an empty file/);
+  await nothingKept("an empty film");
+
+  // None of it was remembered: with ffmpeg there, the same request makes the film.
+  runner = glue;
+  const stitched = await stitchOf(h, body);
+  assert.equal(stitched.status, 200, stitched.text);
+  assert.deepEqual([stitched.json.status, stitched.json.bytes, stitched.json.clips, stitched.json.resumed], ["done", 6, 2, undefined]);
+  assert.equal((await download(h, videoPath(projectId, breakdownId))).text, "<a><b>");
+  // Every attempt downloaded from the two addresses Higgsfield gave, and from nowhere else; Higgsfield itself heard nothing.
+  assert.deepEqual([...new Set(cdn.asked.map(({ url }) => url))], urls);
+  assert.equal(fake.tools().length, tools);
+  assert.equal(fake.calls("generate_video_batch").length, 1);
+  assertNothingKept(h, "a stitch that failed");
+});
+
+test("brief 030, one clip is its own film: a render with fewer than two clips that succeeded is not stitched, and nothing is downloaded for it", async (t) => {
+  const fake = await fakeHiggsfield(t);
+  const cdn = cdnOf();
+  const h = await start(t, fake, { ffmpeg: glue, mcp: { fetch: cdn.fetch } });
+  await login(h);
+  const one = await readyProject(h, fake);
+  const first = await h.call("POST", "/studio/render", one, { Origin: EXTENSION });
+  const seen = await endRender(h, fake, one.projectId, first.json, [`${CDN}/only.mp4`, undefined]);
+  assert.equal(seen.status, "done");
+  const single = await stitchOf(h, one);
+  assert.equal(single.status, 409);
+  assert.deepEqual(single.json, { error: "nothing was stitched: only one clip succeeded — it is the whole film already, and can be downloaded as it is" });
+
+  const none = await readyProject(h, fake);
+  const second = await h.call("POST", "/studio/render", none, { Origin: EXTENSION });
+  assert.equal((await endRender(h, fake, none.projectId, second.json, [undefined, undefined])).status, "failed");
+  const failed = await stitchOf(h, none);
+  assert.equal(failed.status, 409);
+  assert.deepEqual(failed.json, { error: "nothing was stitched: no clip succeeded" });
+  assert.deepEqual(cdn.asked, []);
+  assert.equal((await download(h, videoPath(one.projectId, one.breakdownId))).status, 409);
+});
+
+test("brief 030, a new render discards the film of the one before — also one that was still being stitched — and a film goes with the login", async (t) => {
+  const fake = await fakeHiggsfield(t);
+  const cdn = cdnOf();
+  let runner: FfmpegRunner = glue;
+  const h = await start(t, fake, { ffmpeg: (args) => runner(args), mcp: { fetch: cdn.fetch } });
+  await login(h);
+  const { projectId, breakdownId } = await readyProject(h, fake);
+  /** The clips of the project's render of `breakdown`, ended at addresses of their own; resolves once GET has seen them done. */
+  const rendered = async (breakdown: string): Promise<void> => {
+    const started = await h.call("POST", "/studio/render", { projectId, breakdownId: breakdown }, { Origin: EXTENSION });
+    assert.equal(started.status, 201, started.text);
+    const urls = [`${CDN}/${breakdown}-1.mp4`, `${CDN}/${breakdown}-2.mp4`];
+    cdn.files[urls[0]] = bytesOfText(`<${breakdown}:1>`);
+    cdn.files[urls[1]] = bytesOfText(`<${breakdown}:2>`);
+    assert.equal((await endRender(h, fake, projectId, started.json, urls)).status, "done");
+  };
+  /** The project analysed again at Higgsfield: a breakdown with a new id, seen ready by this server. */
+  const analysedAgain = async (id: string): Promise<void> => {
+    fake.quirks.started = () => ({ breakdown: { id, status: "pending" } });
+    assert.equal((await h.call("POST", "/studio/restart", {}, { Origin: EXTENSION })).json.breakdownId, id);
+    fake.quirks.breakdown = { ...READY, id };
+    assert.deepEqual((await h.call("GET", `/studio/status?project=${projectId}`)).json.breakdownId, id);
+  };
+
+  await rendered(breakdownId);
+  assert.equal((await stitchOf(h, { projectId, breakdownId })).status, 200);
+  assert.equal((await download(h, videoPath(projectId, breakdownId))).text, `<${breakdownId}:1><${breakdownId}:2>`);
+
+  // The breakdown is made again, and its clips: the film of the clips before is gone — not served, and not to be asked for.
+  await analysedAgain("bd-second");
+  // Until the new clips are started the old render, and its film, are what the server holds.
+  assert.equal((await download(h, videoPath(projectId, breakdownId))).status, 200);
+  await rendered("bd-second");
+  const stale = await download(h, videoPath(projectId, breakdownId));
+  assert.equal(stale.status, 409);
+  assert.match(stale.text, /no stitched video is held for that breakdown/);
+  assert.equal((await stitchOf(h, { projectId, breakdownId })).status, 409);
+  assert.equal((await download(h, videoPath(projectId, "bd-second"))).status, 409, "the new clips are not stitched by being made");
+
+  // A stitch of the second render is on its way — ffmpeg is running — when a third render takes its place: what it cut is not kept.
+  let entered!: () => void;
+  const running = new Promise<void>((resolve) => (entered = resolve));
+  let finish!: () => void;
+  const held = new Promise<void>((resolve) => (finish = resolve));
+  runner = async (args) => {
+    entered();
+    await held;
+    await glue(args);
+  };
+  const late = stitchOf(h, { projectId, breakdownId: "bd-second" });
+  await running;
+  await analysedAgain("bd-third");
+  await rendered("bd-third");
+  finish();
+  const answered = await late;
+  assert.equal(answered.status, 409);
+  assert.deepEqual(answered.json, { error: "the clips changed while they were being stitched: nothing was kept — ask again for the clips there are now" });
+  assert.equal((await download(h, videoPath(projectId, "bd-second"))).status, 409);
+  assert.equal((await download(h, videoPath(projectId, "bd-third"))).status, 409);
+  // The clips there are now are stitched when they are asked for.
+  runner = glue;
+  const third = await stitchOf(h, { projectId, breakdownId: "bd-third" });
+  assert.equal(third.status, 200, third.text);
+  assert.equal(third.json.videoUrl, `/studio/render/video?project=${projectId}&breakdown=bd-third`);
+  assert.equal((await download(h, videoPath(projectId, "bd-third"))).text, "<bd-third:1><bd-third:2>");
+  assert.equal(fake.calls("generate_video_batch").length, 3, "one batch per render, none for a stitch");
+
+  // Logged out, and in again: the project, its clips and its film are the login's — gone with it.
+  assert.equal((await h.call("POST", "/auth/logout", {})).status, 200);
+  assert.equal((await download(h, videoPath(projectId, "bd-third"))).status, 401);
+  await login(h);
+  assert.equal((await download(h, videoPath(projectId, "bd-third"))).status, 404);
+  assert.equal((await stitchOf(h, { projectId, breakdownId: "bd-third" })).status, 404);
+  assertNothingKept(h, "a film and the render after it");
+});
+
+test("brief 030, two requests for the same film at once are one stitch: the second waits for the first and downloads nothing", async (t) => {
+  const fake = await fakeHiggsfield(t);
+  const cdn = cdnOf();
+  let entered!: () => void;
+  const running = new Promise<void>((resolve) => (entered = resolve));
+  let finish!: () => void;
+  const held = new Promise<void>((resolve) => (finish = resolve));
+  let runs = 0;
+  const h = await start(t, fake, {
+    ffmpeg: async (args) => {
+      runs += 1;
+      entered();
+      await held;
+      await glue(args);
+    },
+    mcp: { fetch: cdn.fetch },
+  });
+  await login(h);
+  const body = await readyProject(h, fake);
+  const started = await h.call("POST", "/studio/render", body, { Origin: EXTENSION });
+  const urls = [`${CDN}/x.mp4`, `${CDN}/y.mp4`];
+  cdn.files[urls[0]] = bytesOfText("<x>");
+  cdn.files[urls[1]] = bytesOfText("<y>");
+  await endRender(h, fake, body.projectId, started.json, urls);
+
+  const first = stitchOf(h, body);
+  await running;
+  const second = stitchOf(h, body);
+  // Let the second request reach the server while the first is still inside ffmpeg.
+  const video = await download(h, videoPath(body.projectId, body.breakdownId));
+  assert.equal(video.status, 409, "nothing is served before the film exists");
+  finish();
+  const [a, b] = await Promise.all([first, second]);
+  assert.equal(a.status, 200, a.text);
+  assert.deepEqual(b.json, a.json);
+  assert.equal(runs, 1);
+  assert.deepEqual(cdn.asked.map(({ url }) => url), urls);
+  assert.equal((await download(h, videoPath(body.projectId, body.breakdownId))).text, "<x><y>");
+});
+
+test(`brief 030, the server keeps the last ${MAX_HELD_STUDIO_STITCHES} films: the one made longest ago goes, and is made again when it is asked for — without a new clip`, async (t) => {
+  const fake = await fakeHiggsfield(t);
+  const cdn = cdnOf();
+  const h = await start(t, fake, { ffmpeg: glue, mcp: { fetch: cdn.fetch } });
+  await login(h);
+  assert.equal(MAX_HELD_STUDIO_STITCHES, 3);
+  const projects: { projectId: string; breakdownId: string }[] = [];
+  for (let n = 0; n <= MAX_HELD_STUDIO_STITCHES; n += 1) {
+    const project = await readyProject(h, fake);
+    const started = await h.call("POST", "/studio/render", project, { Origin: EXTENSION });
+    const urls = [`${CDN}/${project.projectId}-1.mp4`, `${CDN}/${project.projectId}-2.mp4`];
+    cdn.files[urls[0]] = bytesOfText(`<${project.projectId}:1>`);
+    cdn.files[urls[1]] = bytesOfText(`<${project.projectId}:2>`);
+    await endRender(h, fake, project.projectId, started.json, urls);
+    assert.equal((await stitchOf(h, project)).status, 200);
+    projects.push(project);
+  }
+  const held = async (): Promise<number[]> => Promise.all(projects.map(async (project) => (await download(h, videoPath(project.projectId, project.breakdownId))).status));
+  assert.deepEqual(await held(), [409, 200, 200, 200]);
+  // The first is asked for again: downloaded and stitched again — not generated again — and now the second is the oldest.
+  const batches = fake.calls("generate_video_batch").length;
+  const again = await stitchOf(h, projects[0]);
+  assert.equal(again.status, 200, again.text);
+  assert.equal(again.json.resumed, undefined);
+  assert.deepEqual(await held(), [200, 409, 200, 200]);
+  assert.equal(fake.calls("generate_video_batch").length, batches);
+});
+
+test("brief 030, with the real ffmpeg: two clips made here, served by the stand-in CDN, come back from /studio/render/video as one playable MP4 of both", async (t) => {
+  if (!HAS_FFMPEG) {
+    return t.skip("ffmpeg/ffprobe not installed");
+  }
+  const run = promisify(execFile);
+  const dir = await mkdtemp(path.join(os.tmpdir(), "vivid-studio-stitch-test-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const fake = await fakeHiggsfield(t);
+  const cdn = cdnOf();
+  const h = await start(t, fake, { mcp: { fetch: cdn.fetch } });
+  await login(h);
+  const body = await readyProject(h, fake);
+  const started = await h.call("POST", "/studio/render", body, { Origin: EXTENSION });
+  const urls: string[] = [];
+  for (const color of ["red", "blue"]) {
+    const file = path.join(dir, `${color}.mp4`);
+    await run("ffmpeg", ["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", `color=c=${color}:s=160x120:r=10:d=1`, "-pix_fmt", "yuv420p", file]);
+    urls.push(`${CDN}/${color}.mp4`);
+    cdn.files[urls.at(-1) as string] = new Uint8Array(await readFile(file));
+  }
+  await endRender(h, fake, body.projectId, started.json, urls);
+  const stitched = await stitchOf(h, body);
+  assert.equal(stitched.status, 200, stitched.text);
+  const film = await fetch(h.base + stitched.json.videoUrl, { headers: { Origin: EXTENSION } });
+  assert.equal(film.headers.get("content-type"), "video/mp4");
+  const bytes = new Uint8Array(await film.arrayBuffer());
+  assert.equal(bytes.byteLength, stitched.json.bytes);
+  const out = path.join(dir, "film.mp4");
+  await writeFile(out, bytes);
+  const probe = await run("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", out]);
+  const seconds = Number(probe.stdout.trim());
+  assert.ok(seconds > 1.8 && seconds < 2.3, `the film lasts ${seconds} s`);
 });
 
 test("brief 027, nothing in this file tried to leave this machine", () => {

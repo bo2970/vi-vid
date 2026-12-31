@@ -81,6 +81,12 @@ export interface ServerOptions {
   /** Runs ffmpeg for stitching. Default: `ffmpeg` from PATH. */
   ffmpeg?: FfmpegRunner;
   /**
+   * How long `POST /studio/render/stitch` waits for one clip to download before it gives up on the
+   * film (brief 030): a download that never answers — a firewall still deciding, say — must not
+   * leave the panel waiting without end. Default: 2 minutes.
+   */
+  stitchDownloadTimeoutMs?: number;
+  /**
    * The Higgsfield account login (`/auth/*`, `/oauth/callback`): OAuth 2.1 + PKCE as a public
    * client. Default: Higgsfield's own authorization server, found through its metadata when a
    * login starts — nothing is called before that. The tokens stay in this server's memory.
@@ -255,6 +261,10 @@ interface StudioProject {
   render?: StudioRender;
   /** A `POST /studio/render` for the project is on its way: a second one is refused, so one press is one batch. */
   renderStarting?: boolean;
+  /** The clips of `render` in one MP4 (brief 030), once `POST /studio/render/stitch` has made it: discarded when another render takes the place of that one. */
+  stitch?: StudioStitch;
+  /** A stitch of `render` that is on its way: a second request for the same render waits for this one, and downloads nothing itself. */
+  stitching?: { render: StudioRender; outcome: Promise<StitchOutcome> };
 }
 
 /** Where the words of a clip's prompt came from, besides the episode's title and the characters: the episode's own text, the script (a breakdown of one episode), or nothing more. */
@@ -283,6 +293,30 @@ interface StudioRender {
   /** What the state said of the apply when the render was started. */
   applied: HiggsfieldMcpAppliedState;
 }
+
+/** The clips of a render, stitched into one MP4 (brief 030). Memory only: gone with the render, the project and the login. */
+interface StudioStitch {
+  /** The breakdown of the render it was cut from. */
+  breakdownId: string;
+  bytes: Uint8Array;
+  /** How many clips are in it. */
+  clips: number;
+  /** When it was made, as a count: of more than `MAX_HELD_STUDIO_STITCHES`, the one made longest ago goes. */
+  at: number;
+}
+
+/** How a stitch ended: the status and the body `POST /studio/render/stitch` answers with. */
+interface StitchOutcome {
+  status: number;
+  body: Record<string, unknown>;
+}
+
+/** The stitched videos kept at a time, over all projects: each is a whole film in memory. */
+export const MAX_HELD_STUDIO_STITCHES = 3;
+/** How long a stitch waits for one clip's download when the server is not told otherwise. */
+const DEFAULT_STITCH_DOWNLOAD_TIMEOUT_MS = 120_000;
+/** What a stitch answers when the server's machine has no `ffmpeg`: the panel says it in its own words. */
+export const STITCH_NEEDS_FFMPEG = "ffmpeg_missing";
 
 /** The clips one render makes at most: what one `generate_video_batch` call takes. Episodes beyond that are not generated, and said. */
 export const STUDIO_RENDER_MAX_CLIPS = HIGGSFIELD_MCP_BATCH_MAX;
@@ -349,6 +383,20 @@ function withoutPrompt(job: Job): Job {
   }
   const { submit: _prompt, ...rest } = raw;
   return { ...job, raw: rest };
+}
+
+/** `work`, or a rejection saying `what` when it has not settled after `ms`. The work itself is not stopped — only no longer waited for. */
+function within<T>(work: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(what)), ms);
+  });
+  return Promise.race([work, late]).finally(() => clearTimeout(timer));
+}
+
+/** `text` with the query and fragment of every address in it cut off: a signed address is said by its path, not by its signature. */
+function withoutQuery(text: string): string {
+  return text.replace(/(https?:\/\/[^\s?#]+)[?#]\S*/g, "$1");
 }
 
 /** The first `limit` characters of `value`, never ending on half a surrogate pair. */
@@ -541,6 +589,9 @@ const TOOL_ROUTES: Record<string, readonly string[]> = {
   "/studio/apply": ["POST"],
   // Brief 028: the clips of a project's breakdown — started once (POST), then asked about (GET).
   "/studio/render": ["GET", "POST"],
+  // Brief 030: the finished clips of a render in one MP4 — stitched on this machine (POST), then served from memory (GET).
+  "/studio/render/stitch": ["POST"],
+  "/studio/render/video": ["GET"],
 };
 /** The page the browser lands on after the login: nothing may be loaded by it, kept of it, or told by it to another site. */
 const CALLBACK_HEADERS: Record<string, string> = {
@@ -622,6 +673,9 @@ export function createServer(opts: ServerOptions = {}): http.Server {
   let lastStudioProjectId = "";
   /** Bumped whenever a login ends or a new one begins: what was asked of the old one is not kept for the new. */
   let accountEpoch = 0;
+  /** Counts the stitched videos made (brief 030), so the one made longest ago can be told. */
+  let stitchesMade = 0;
+  const stitchDownloadTimeoutMs = Math.max(1, opts.stitchDownloadTimeoutMs ?? DEFAULT_STITCH_DOWNLOAD_TIMEOUT_MS);
 
   /** A login ended, or another began: nothing read from, or uploaded to, the account before is used after. */
   function forgetAccount(): void {
@@ -2199,6 +2253,8 @@ export function createServer(opts: ServerOptions = {}): http.Server {
         return changed();
       }
       project.render = render;
+      // Brief 030: what was stitched is of the clips before these — it goes with them.
+      project.stitch = undefined;
       sendJson(res, 201, renderView(projectId, render));
     } finally {
       project.renderStarting = false;
@@ -2234,6 +2290,177 @@ export function createServer(opts: ServerOptions = {}): http.Server {
       }
     }
     sendJson(res, 200, renderView(projectId as string, render));
+  }
+
+  /** What the browser is told of a stitched video: where this server serves it — a path of its own, never an address of anyone else's — and how large it is. */
+  function stitchView(projectId: string, stitch: StudioStitch): Record<string, unknown> {
+    return {
+      status: "done",
+      videoUrl: `/studio/render/video?project=${encodeURIComponent(projectId)}&breakdown=${encodeURIComponent(stitch.breakdownId)}`,
+      bytes: stitch.bytes.byteLength,
+      clips: stitch.clips,
+    };
+  }
+
+  /**
+   * The clips of `render` that go into its film, in episode order (by the episode's number, then
+   * by its place in the breakdown): the ones `renderView` shows as succeeded — finished, at a
+   * plain https address — and no other.
+   */
+  function stitchable(render: StudioRender): StudioClip[] {
+    return render.clips
+      .filter((entry) => entry.record.job.status === "succeeded" && isPlayableUrl(entry.record.job.videoUrl))
+      .sort((a, b) => a.ordinal - b.ordinal || a.index - b.index);
+  }
+
+  /**
+   * Download `clips` — one after the other, through the adapter's `fetch()`: no header, so no
+   * token, and every redirect held to https; each is given `stitchDownloadTimeoutMs` to answer —
+   * and concatenate them with ffmpeg (`stitchClips`).
+   * Never rejects: what went wrong is the outcome, said so that it can be shown, and nothing is
+   * kept of a stitch that failed. Nothing is generated, polled or bought on the way.
+   */
+  async function stitchRender(tools: HiggsfieldMcpProvider, projectId: string, project: StudioProject, render: StudioRender, clips: StudioClip[]): Promise<StitchOutcome> {
+    const epoch = accountEpoch;
+    const kept = "the clips are as they were: each can still be played and downloaded on its own";
+    const downloaded: Uint8Array[] = [];
+    for (const entry of clips) {
+      try {
+        const bytes = await within(tools.fetch(entry.record.job), stitchDownloadTimeoutMs, `no answer within ${stitchDownloadTimeoutMs / 1000} s`);
+        if (bytes.byteLength === 0) {
+          throw new Error("the download was empty");
+        }
+        downloaded.push(bytes);
+      } catch (err) {
+        const reason = withoutQuery(oauth.redact(errorMessage(err, "the download failed")));
+        return { status: 502, body: { error: `nothing was stitched — the clip of episode ${entry.ordinal} could not be downloaded (${reason}); ${kept}`, episode: entry.ordinal } };
+      }
+    }
+    let bytes: Uint8Array;
+    let workDir: string | undefined;
+    try {
+      workDir = await mkdtemp(join(os.tmpdir(), "vivid-stitch-"));
+      bytes = await stitchClips(downloaded, workDir, opts.ffmpeg);
+      if (bytes.byteLength === 0) {
+        throw new Error("ffmpeg wrote an empty file");
+      }
+    } catch (err) {
+      if (err instanceof FfmpegMissingError) {
+        // Not a failure of the clips or of Higgsfield: this machine has no ffmpeg. Said as that, with a word the panel can go by.
+        return { status: 409, body: { error: `nothing was stitched — ${err.message}; ${kept}`, code: STITCH_NEEDS_FFMPEG } };
+      }
+      return { status: 502, body: { error: `nothing was stitched — ${oauth.redact(errorMessage(err, "stitching failed"))}; ${kept}` } };
+    } finally {
+      if (workDir !== undefined) {
+        await rm(workDir, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+    // The login ended, the project was dropped or another render took this one's place meanwhile: a cut of clips that are no longer held.
+    if (epoch !== accountEpoch || studioProjects.get(projectId) !== project || project.render !== render) {
+      return { status: 409, body: { error: "the clips changed while they were being stitched: nothing was kept — ask again for the clips there are now" } };
+    }
+    stitchesMade += 1;
+    project.stitch = { breakdownId: render.breakdownId, bytes, clips: clips.length, at: stitchesMade };
+    // A film is large: only the last few are kept, whichever projects they are of.
+    const held = [...studioProjects.values()].filter((other) => other.stitch !== undefined).sort((a, b) => (b.stitch?.at ?? 0) - (a.stitch?.at ?? 0));
+    for (const other of held.slice(MAX_HELD_STUDIO_STITCHES)) {
+      other.stitch = undefined;
+    }
+    return { status: 200, body: stitchView(projectId, project.stitch) };
+  }
+
+  /**
+   * `POST /studio/render/stitch` `{ projectId, breakdownId }` (brief 030): the finished clips of
+   * the project's render in one MP4. Answers `200 { status: "done", videoUrl, bytes, clips }` —
+   * `videoUrl` is this server's own `/studio/render/video?project=…&breakdown=…`, never an
+   * address of Higgsfield's or a CDN's — once the film is held in memory.
+   *
+   * Refused (`409`) unless the project has a render of that breakdown whose every clip has ended
+   * and at least two of them succeeded: one clip is its own film already. The clips that
+   * succeeded are downloaded in episode order (`stitchable`) and concatenated with ffmpeg on this
+   * machine (`stitchClips`); a clip that failed is left out. A clip that cannot be downloaded is a
+   * `502` that names its episode; a machine without ffmpeg a `409` with `code: "ffmpeg_missing"`.
+   * Whatever goes wrong, nothing is kept and the clips stay as they were.
+   *
+   * Nothing is generated, applied or bought here, however often it is asked: a film that is held
+   * is answered as it is (`resumed: true`), and a request that arrives while one is being made
+   * waits for that one. A film that failed is not remembered: asking again tries again.
+   */
+  async function studioStitch(req: http.IncomingMessage, res: http.ServerResponse, tools: HiggsfieldMcpProvider): Promise<void> {
+    const input = await readJsonObject(req, res);
+    if (!input) {
+      return;
+    }
+    const unknown = Object.keys(input).find((key) => key !== "projectId" && key !== "breakdownId");
+    if (unknown !== undefined) {
+      return sendJson(res, 400, { error: `the body has no field ${JSON.stringify(unknown).slice(0, 60)}: it takes projectId and breakdownId — which clips go into the film, and from where, is not the caller's to name` });
+    }
+    if (!isNonEmptyString(input.breakdownId)) {
+      return sendJson(res, 400, { error: "breakdownId must be a non-empty string: the breakdown whose clips GET /studio/render reported" });
+    }
+    const project = studioProject(input.projectId, res);
+    if (!project) {
+      return;
+    }
+    const projectId = input.projectId as string;
+    const { render } = project;
+    if (!render || render.breakdownId !== input.breakdownId) {
+      return sendJson(res, 409, { error: "nothing was stitched: this server holds no clips for that breakdown of the project (a newer render, a logout or a restart replaces them)" });
+    }
+    if (project.stitch && project.stitch.breakdownId === render.breakdownId) {
+      // Made before: answered as it is held — nothing is downloaded or stitched a second time.
+      return sendJson(res, 200, { ...stitchView(projectId, project.stitch), resumed: true });
+    }
+    if (!render.clips.every((entry) => isTerminal(entry.record.job.status))) {
+      return sendJson(res, 409, { error: "nothing was stitched: the clips are still being made — ask GET /studio/render until every clip has ended" });
+    }
+    const clips = stitchable(render);
+    if (clips.length < 2) {
+      return sendJson(res, 409, { error: `nothing was stitched: ${clips.length === 0 ? "no clip succeeded" : "only one clip succeeded — it is the whole film already, and can be downloaded as it is"}` });
+    }
+    let running = project.stitching;
+    if (!running || running.render !== render) {
+      const started = { render, outcome: stitchRender(tools, projectId, project, render, clips) };
+      project.stitching = started;
+      running = started;
+      void started.outcome.then(() => {
+        if (project.stitching === started) {
+          project.stitching = undefined;
+        }
+      });
+    }
+    const { status, body } = await running.outcome;
+    sendJson(res, status, body);
+  }
+
+  /**
+   * `GET /studio/render/video?project=<id>&breakdown=<id>` (brief 030): the stitched MP4, from
+   * memory — `video/mp4`, with a file name; `&download=1` asks for a save-as answer. `404` for a
+   * project this server does not hold, `409` when no film is held for that breakdown (never
+   * stitched, or discarded since: a newer render, a logout, a restart, or newer films of other
+   * projects). Nothing is asked of Higgsfield, and no address of a clip is in the answer.
+   */
+  function studioStitchedVideo(res: http.ServerResponse, query: string): void {
+    const params = new URLSearchParams(query);
+    const projectId = params.get("project");
+    const project = studioProject(projectId, res);
+    if (!project) {
+      return;
+    }
+    const breakdownId = params.get("breakdown");
+    if (!isNonEmptyString(breakdownId)) {
+      return sendJson(res, 400, { error: "the breakdown is not named: its id, as POST /studio/render/stitch answered it in videoUrl" });
+    }
+    const { stitch } = project;
+    if (!stitch || stitch.breakdownId !== breakdownId) {
+      return sendJson(res, 409, { error: "no stitched video is held for that breakdown of the project: ask POST /studio/render/stitch (it is discarded by a newer render, a logout and a restart)" });
+    }
+    // The id is a caller's word that matched a project: only what is safe in a header and a file name is taken from it.
+    const name = `vivid-${(projectId as string).replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 80)}.mp4`;
+    send(res, 200, "video/mp4", stitch.bytes, {
+      "Content-Disposition": `${params.get("download") === "1" ? "attachment" : "inline"}; filename="${name}"`,
+      "Cache-Control": "no-store",
+    });
   }
 
   /** What an account route says went wrong: an `OAuthError` or `McpError` is written to be shown; anything else is not trusted to be. */
@@ -2385,6 +2612,13 @@ export function createServer(opts: ServerOptions = {}): http.Server {
         }
         req.resume(); // no body is read
         return studioRenderStatus(res, query);
+      }
+      if (path === "/studio/render/stitch") {
+        return studioStitch(req, res, tools);
+      }
+      if (path === "/studio/render/video") {
+        req.resume(); // no body is read
+        return studioStitchedVideo(res, query);
       }
       if (method === "POST") {
         return uploadCharacter(req, res, tools);
