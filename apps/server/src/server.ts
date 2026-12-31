@@ -17,8 +17,8 @@ import {
   parseHiggsfieldCredential,
 } from "../../../packages/providers/src/index.ts";
 import type { ComfyOptions, HiggsfieldMcpModel, HiggsfieldOptions, Job, VideoProvider, VideoRequest } from "../../../packages/providers/src/index.ts";
-import { HIGGSFIELD_MCP_MAX_PROJECT_NAME_CHARS, HIGGSFIELD_MCP_MAX_SCRIPT_CHARS } from "../../../packages/providers/src/higgsfield-mcp.ts";
-import type { HiggsfieldMcpBreakdown } from "../../../packages/providers/src/higgsfield-mcp.ts";
+import { HIGGSFIELD_MCP_BATCH_MAX, HIGGSFIELD_MCP_MAX_PROJECT_NAME_CHARS, HIGGSFIELD_MCP_MAX_SCRIPT_CHARS } from "../../../packages/providers/src/higgsfield-mcp.ts";
+import type { HiggsfieldMcpAppliedState, HiggsfieldMcpBreakdown, HiggsfieldMcpBreakdownCharacter } from "../../../packages/providers/src/higgsfield-mcp.ts";
 import { LAZY_CHARS_PER_SCENE_RANGE, lazySplit } from "./lazy-split.ts";
 import { MAX_CHARACTER_DESCRIPTION_CHARS, MAX_CHARACTER_NAME_CHARS, MAX_PLAN_CHARACTERS, isLoopbackUrl, llmFetch as defaultLlmFetch, splitScenes } from "./llm.ts";
 import type { LlmConfig, LlmUnloader, LocalLlmHint, MatureMode, ScenePlan } from "./llm.ts";
@@ -236,6 +236,134 @@ interface StudioProject {
   breakdownId: string;
   /** The breakdown Higgsfield last reported as `ready`: the only one that may be previewed or applied. `""` until one is. */
   readyBreakdownId: string;
+  /** The folder generations go to so as to land in the project: `default_folder_id`, as `create_project` answered it. Not there for a project that was re-registered. */
+  defaultFolderId?: string;
+  /** The clips generated from the project's breakdown (brief 028): one render per breakdown, started once. */
+  render?: StudioRender;
+  /** A `POST /studio/render` for the project is on its way: a second one is refused, so one press is one batch. */
+  renderStarting?: boolean;
+}
+
+/** Where the words of a clip's prompt came from, besides the episode's title and the characters: the episode's own text, the script (a breakdown of one episode), or nothing more. */
+export type StudioPromptSource = "episode" | "script" | "title";
+
+/** One clip of a render: the episode it is of, and its job — without the prompt it was submitted with (`withoutPrompt`). */
+interface StudioClip {
+  /** Its place among the episodes of the breakdown, from 0. */
+  index: number;
+  ordinal: number;
+  title: string;
+  /** Not there for an episode no prompt could be made for: nothing was submitted for it. */
+  promptSource?: StudioPromptSource;
+  record: JobRecord;
+}
+
+/** The clips of a project's breakdown (brief 028). Memory only, gone with the login. */
+interface StudioRender {
+  breakdownId: string;
+  clips: StudioClip[];
+  /** How many episodes the breakdown has, and how many of them were left out because one render makes at most `STUDIO_RENDER_MAX_CLIPS`. */
+  episodes: number;
+  skipped: number;
+  /** The names of the fields Higgsfield's episode entries carried — never their values. */
+  episodeFields: string[];
+  /** What the state said of the apply when the render was started. */
+  applied: HiggsfieldMcpAppliedState;
+}
+
+/** The clips one render makes at most: what one `generate_video_batch` call takes. Episodes beyond that are not generated, and said. */
+export const STUDIO_RENDER_MAX_CLIPS = HIGGSFIELD_MCP_BATCH_MAX;
+/** The longest prompt a render writes when the account's model list reports no limit for `auto`. A cap of this server's own. */
+export const STUDIO_PROMPT_FALLBACK_CHARS = 2000;
+
+/**
+ * The prompt of one clip of a render (brief 028), made of Higgsfield's own words and nothing
+ * else: the episode's title, what the episode says of itself (`text`) — or, for a breakdown of
+ * exactly one episode, the script, which is then all that episode's (`script`; the caller passes
+ * `""` otherwise) — and the characters Higgsfield described, in its order. No style, no shot
+ * description, no summary of this server's; the only words added are the label `Characters:`.
+ *
+ * Never longer than `max`: the title first; then whole characters, as many as fit into half of
+ * what is left (all of it when there is no other text); the text gets the rest and is cut at its
+ * end — a cut to the model's limit, not a division of the text into parts. `undefined` for an
+ * episode with neither a title nor a text: no prompt is made up for it.
+ */
+export function episodePrompt(
+  episode: { title: string; text: string },
+  characters: readonly HiggsfieldMcpBreakdownCharacter[],
+  script: string,
+  max: number,
+): { prompt: string; source: StudioPromptSource } | undefined {
+  const limit = Math.max(1, Math.floor(max));
+  const own = episode.text.trim();
+  const material = own !== "" ? own : script.trim();
+  const source: StudioPromptSource = own !== "" ? "episode" : material !== "" ? "script" : "title";
+  const head = clip(episode.title.trim(), limit);
+  if (head === "" && material === "") {
+    return undefined;
+  }
+  const glue = "\n\n";
+  const room = limit - head.length;
+  const castRoom = material === "" ? room : Math.floor(room / 2);
+  let cast = "";
+  for (const character of characters) {
+    const description = character.description?.trim() ?? "";
+    if (description === "") {
+      continue; // a name alone says nothing of how a character looks
+    }
+    const next = cast === "" ? `Characters: ${character.name} — ${description}` : `${cast}; ${character.name} — ${description}`;
+    if (next.length + (head === "" ? 0 : glue.length) > castRoom) {
+      break;
+    }
+    cast = next;
+  }
+  const others = [head, cast].filter((part) => part !== "");
+  const bodyRoom = limit - others.reduce((sum, part) => sum + part.length + glue.length, 0);
+  const body = material !== "" && bodyRoom > 0 ? clip(material, bodyRoom) : "";
+  const prompt = [head, body, cast].filter((part) => part !== "").join(glue);
+  return prompt === "" ? undefined : { prompt, source };
+}
+
+/**
+ * `job` without the adapter's copy of what was submitted (`raw.submit`: the `params`, prompt and
+ * all). A render's prompt may hold the owner's text; it is written, handed to Higgsfield and kept
+ * nowhere here. What `poll()` needs to find the job again (`raw.wait`) stays.
+ */
+function withoutPrompt(job: Job): Job {
+  const raw = asRecord(job.raw);
+  if (!raw || !Object.hasOwn(raw, "submit")) {
+    return job;
+  }
+  const { submit: _prompt, ...rest } = raw;
+  return { ...job, raw: rest };
+}
+
+/** The first `limit` characters of `value`, never ending on half a surrogate pair. */
+function clip(value: string, limit: number): string {
+  if (value.length <= limit) {
+    return value;
+  }
+  const code = value.charCodeAt(limit - 1);
+  return value.slice(0, code >= 0xd800 && code <= 0xdbff ? limit - 1 : limit);
+}
+
+/**
+ * Whether a clip's address may be handed to the browser to play and download: a plain `https:`
+ * URL — no credentials in it, no white space or control character, not longer than 2048
+ * characters. Stricter than what the adapter downloads from (`isDownloadable` also takes plain
+ * http from the MCP host): the panel shows nothing else.
+ */
+function isPlayableUrl(value: unknown): value is string {
+  if (typeof value !== "string" || value.length > 2048 || /[\s\x00-\x1f\x7f]/.test(value)) {
+    return false;
+  }
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return false;
+  }
+  return url.protocol === "https:" && url.hostname !== "" && url.username === "" && url.password === "";
 }
 
 /** The Studio projects the server keeps track of at a time; the one made longest ago goes first. */
@@ -398,6 +526,8 @@ const TOOL_ROUTES: Record<string, readonly string[]> = {
   "/studio/adopt": ["POST"],
   "/studio/projects": ["GET"],
   "/studio/apply": ["POST"],
+  // Brief 028: the clips of a project's breakdown — started once (POST), then asked about (GET).
+  "/studio/render": ["GET", "POST"],
 };
 /** The page the browser lands on after the login: nothing may be loaded by it, kept of it, or told by it to another site. */
 const CALLBACK_HEADERS: Record<string, string> = {
@@ -1569,7 +1699,13 @@ export function createServer(opts: ServerOptions = {}): http.Server {
         // Made in the account that was logged in when it began: not this one's to ask about.
         return changed();
       }
-      studioProjects.set(project.projectId, { workspaceId: project.workspaceId, studioUrl: project.studioUrl, breakdownId, readyBreakdownId: "" });
+      studioProjects.set(project.projectId, {
+        workspaceId: project.workspaceId,
+        studioUrl: project.studioUrl,
+        breakdownId,
+        readyBreakdownId: "",
+        ...(project.defaultFolderId === undefined ? {} : { defaultFolderId: project.defaultFolderId }),
+      });
       lastStudioProjectId = project.projectId;
       while (studioProjects.size > MAX_HELD_STUDIO_PROJECTS) {
         const oldest = studioProjects.keys().next().value;
@@ -1811,6 +1947,213 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     sendJson(res, 200, { applied: true, preview, studioUrl: project.studioUrl });
   }
 
+  /**
+   * The longest prompt a render may write for `auto`, as the popup's `promptMaxFor` reads the
+   * account's list: the limit of an entry `auto` itself when there is one, else the smallest limit
+   * any listed model reports — a prompt that fits it fits whichever model Higgsfield picks. When
+   * the list cannot be read, or reports no limit, `STUDIO_PROMPT_FALLBACK_CHARS`.
+   */
+  async function renderPromptMax(tools: HiggsfieldMcpProvider): Promise<number> {
+    try {
+      const models = await modelList(tools);
+      const limits = models.map((model) => model.promptMax).filter((limit): limit is number => limit !== undefined);
+      const max = models.find((model) => model.id === HIGGSFIELD_MCP_MODEL)?.promptMax ?? (limits.length > 0 ? Math.min(...limits) : undefined);
+      if (max !== undefined && max >= 1) {
+        return max;
+      }
+    } catch {
+      // The list is a courtesy here: without it the server's own cap stands.
+    }
+    return STUDIO_PROMPT_FALLBACK_CHARS;
+  }
+
+  /**
+   * What the browser is told of a render: `{ projectId, breakdownId, status, clips, episodes,
+   * skipped, episodeFields, applied }`. A clip is `{ index, jobId, status, episode, title,
+   * promptSource?, url?, error? }` — `url` only for a clip that succeeded and whose address is a
+   * plain https one (`isPlayableUrl`); a clip that succeeded with any other address is `failed`
+   * and says so. No prompt, no `raw`, no token. `status` is `running` until every clip has ended,
+   * then `done` when at least one has a `url`, else `failed`.
+   */
+  function renderView(projectId: string, render: StudioRender): Record<string, unknown> {
+    const clips = render.clips.map((entry) => {
+      const { job } = entry.record;
+      const url = job.status === "succeeded" && isPlayableUrl(job.videoUrl) ? job.videoUrl : undefined;
+      const unplayable = job.status === "succeeded" && url === undefined;
+      const error = unplayable ? "finished, but its video address is not a plain https one: it is not shown" : job.error === undefined ? undefined : oauth.redact(job.error);
+      return {
+        index: entry.index,
+        jobId: job.jobId,
+        status: unplayable ? "failed" : job.status,
+        episode: entry.ordinal,
+        title: entry.title,
+        ...(entry.promptSource === undefined ? {} : { promptSource: entry.promptSource }),
+        ...(url === undefined ? {} : { url }),
+        ...(error === undefined ? {} : { error }),
+      };
+    });
+    const ended = render.clips.every((entry) => isTerminal(entry.record.job.status));
+    return {
+      projectId,
+      breakdownId: render.breakdownId,
+      status: !ended ? "running" : clips.some((entry) => entry.url !== undefined) ? "done" : "failed",
+      clips,
+      episodes: render.episodes,
+      skipped: render.skipped,
+      episodeFields: render.episodeFields,
+      applied: { applied: render.applied.applied, episodes: render.applied.episodes, elements: render.applied.elements },
+    };
+  }
+
+  /**
+   * `POST /studio/render` `{ projectId, breakdownId }` (brief 028): generate the clips of a
+   * project's breakdown — one per episode, at most `STUDIO_RENDER_MAX_CLIPS` — and answer
+   * `201` with the render (`renderView`). This spends the account's credits, so it is started
+   * once: a second request for the same project and breakdown answers `200` with the render that
+   * is held (`resumed: true`) and generates nothing; one that arrives while the first is on its
+   * way is refused (`409`).
+   *
+   * In turn, and nothing is submitted before all of it is read: the breakdown as Higgsfield's
+   * state holds it (`renderMaterial`: `get_project_script`, `view: "state"`), the script only for
+   * a breakdown of one episode that says nothing of itself (`view: "content"`), the prompt limit
+   * (`models_explore`, as far as it can be read). Then one `generate_video_batch` with
+   * `{ model: "auto", prompt, duration, aspect_ratio, folder_id }` per clip — `folder_id` is the
+   * project's `default_folder_id`, without which nothing is generated.
+   *
+   * The prompts are Higgsfield's words (`episodePrompt`): no scene plan of this server's, no
+   * `/split`, no cutting of the text into parts. An episode with neither a title nor a text gets
+   * no clip and no made-up prompt; a breakdown with none that has one is refused (`409`).
+   * The breakdown is the one this server last saw `ready` for the project, as `/studio/apply` has it.
+   */
+  async function studioRender(req: http.IncomingMessage, res: http.ServerResponse, tools: HiggsfieldMcpProvider): Promise<void> {
+    const input = await readJsonObject(req, res);
+    if (!input) {
+      return;
+    }
+    const unknown = Object.keys(input).find((key) => key !== "projectId" && key !== "breakdownId");
+    if (unknown !== undefined) {
+      return sendJson(res, 400, { error: `the body has no field ${JSON.stringify(unknown).slice(0, 60)}: it takes projectId and breakdownId — the prompts, the model and the folder are not the caller's to name` });
+    }
+    if (!isNonEmptyString(input.breakdownId)) {
+      return sendJson(res, 400, { error: "breakdownId must be a non-empty string: the breakdown GET /studio/status reported as ready" });
+    }
+    const project = studioProject(input.projectId, res);
+    if (!project) {
+      return;
+    }
+    const projectId = input.projectId as string;
+    if (project.render && project.render.breakdownId === input.breakdownId) {
+      // Started before: what is held is answered, and nothing is generated a second time.
+      return sendJson(res, 200, { ...renderView(projectId, project.render), resumed: true });
+    }
+    if (project.readyBreakdownId === "" || input.breakdownId !== project.readyBreakdownId) {
+      return sendJson(res, 409, { error: "this breakdown is not one GET /studio/status has reported as ready for the project: nothing was generated" });
+    }
+    if (project.renderStarting) {
+      return sendJson(res, 409, { error: "the clips of this project are already being started: nothing was generated a second time" });
+    }
+    project.renderStarting = true;
+    const epoch = accountEpoch;
+    const changed = (): void => sendJson(res, 409, { error: "the Higgsfield login changed on the way: start again" });
+    try {
+      let step = "the breakdown could not be read";
+      let clips: StudioClip[];
+      let render: StudioRender;
+      try {
+        const material = await tools.renderMaterial(project.workspaceId, projectId, project.readyBreakdownId);
+        if (material.episodes.length === 0) {
+          return sendJson(res, 409, { error: "nothing was generated: Higgsfield's breakdown lists no episodes for this project", episodeFields: material.episodeFields });
+        }
+        const folderId = project.defaultFolderId ?? material.defaultFolderId;
+        if (folderId === undefined) {
+          return sendJson(res, 409, {
+            error:
+              "nothing was generated: this server does not know the project's folder (default_folder_id is answered by create_project, and Higgsfield's state names none for this project) — " +
+              "a project that was re-registered after a restart, or picked from the list, has none. Hand the text over again to make a project whose clips can be placed.",
+          });
+        }
+        const chosen = material.episodes.slice(0, STUDIO_RENDER_MAX_CLIPS);
+        // The script is that of the one episode there is — and only then is it anyone's in particular.
+        const alone = material.episodes.length === 1 && chosen[0].text === "";
+        step = "the script could not be read";
+        const max = await renderPromptMax(tools);
+        const script = alone ? await tools.projectScript(project.workspaceId, projectId, max) : "";
+        if (epoch !== accountEpoch) {
+          return changed();
+        }
+        const written = chosen.map((episode) => episodePrompt(episode, material.characters, script, max));
+        const requests: VideoRequest[] = written.flatMap((entry) => (entry === undefined ? [] : [{ model: HIGGSFIELD_MCP_MODEL, prompt: entry.prompt, providerOptions: { folder_id: folderId } }]));
+        if (requests.length === 0) {
+          return sendJson(res, 409, {
+            error: `nothing was generated: Higgsfield's breakdown gives none of its ${chosen.length} episodes a title or a text, and no prompt is made up for one`,
+            episodeFields: material.episodeFields,
+          });
+        }
+        step = "the clips could not be started";
+        const made = await submitTogether(tools, requests);
+        let next = 0;
+        clips = chosen.map((episode, index) => {
+          const entry = written[index];
+          const job: Job =
+            entry === undefined
+              ? { provider: HIGGSFIELD_MCP_ID, jobId: "", status: "failed", error: "not generated: Higgsfield's breakdown gives this episode neither a title nor a text, and no prompt is made up for it" }
+              : withoutPrompt(made[next++]);
+          return { index, ordinal: episode.ordinal, title: episode.title, ...(entry === undefined ? {} : { promptSource: entry.source }), record: { job, apiKey: "", providerId: HIGGSFIELD_MCP_ID } };
+        });
+        render = {
+          breakdownId: project.readyBreakdownId,
+          clips,
+          episodes: material.episodes.length,
+          skipped: material.episodes.length - chosen.length,
+          episodeFields: material.episodeFields,
+          applied: material.applied,
+        };
+      } catch (err) {
+        const { status, error } = toolFailure(err, step);
+        return sendJson(res, status, { error: status === 401 ? error : `nothing was generated — ${step}: ${error}` });
+      }
+      if (epoch !== accountEpoch) {
+        // Started in the account that was logged in when it began: not this one's to ask about.
+        return changed();
+      }
+      project.render = render;
+      sendJson(res, 201, renderView(projectId, render));
+    } finally {
+      project.renderStarting = false;
+    }
+  }
+
+  /**
+   * `GET /studio/render?project=<id>` (brief 028): how the clips of a project's render stand.
+   * Every clip that has not ended is asked about once (`jobs_wait`, through the adapter's
+   * `poll()`), side by side; nothing is generated. Answers the render (`renderView`); `404` for a
+   * project no render was started for; `502` when a clip could not be asked about — the clips
+   * are kept, and the next request asks again.
+   */
+  async function studioRenderStatus(res: http.ServerResponse, query: string): Promise<void> {
+    const projectId = new URLSearchParams(query).get("project");
+    const project = studioProject(projectId, res);
+    if (!project) {
+      return;
+    }
+    const { render } = project;
+    if (!render) {
+      return sendJson(res, 404, { error: "no clips were started for this Studio project on this server" });
+    }
+    const epoch = accountEpoch;
+    const polls = await Promise.allSettled(render.clips.filter((entry) => !isTerminal(entry.record.job.status)).map((entry) => refreshJob(entry.record)));
+    if (epoch !== accountEpoch) {
+      return sendJson(res, 409, { error: "the Higgsfield login changed while the clips were being asked about: start again" });
+    }
+    for (const poll of polls) {
+      if (poll.status === "rejected") {
+        const { status, error } = toolFailure(poll.reason, "the clips could not be asked about");
+        return sendJson(res, status, { error });
+      }
+    }
+    sendJson(res, 200, renderView(projectId as string, render));
+  }
+
   /** What an account route says went wrong: an `OAuthError` or `McpError` is written to be shown; anything else is not trusted to be. */
   function accountFailure(err: unknown, fallback: string): { status: number; error: string } {
     if (err instanceof OAuthError || err instanceof McpError) {
@@ -1953,6 +2296,13 @@ export function createServer(opts: ServerOptions = {}): http.Server {
       }
       if (path === "/studio/apply") {
         return studioApply(req, res, tools);
+      }
+      if (path === "/studio/render") {
+        if (method === "POST") {
+          return studioRender(req, res, tools);
+        }
+        req.resume(); // no body is read
+        return studioRenderStatus(res, query);
       }
       if (method === "POST") {
         return uploadCharacter(req, res, tools);

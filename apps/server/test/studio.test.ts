@@ -6,7 +6,7 @@ import type { TestContext } from "node:test";
 
 import { HIGGSFIELD_MCP_MAX_SCRIPT_CHARS } from "../../../packages/providers/src/higgsfield-mcp.ts";
 import { isLoopbackUrl } from "../src/llm.ts";
-import { NEED_LOGIN, STUDIO_PENDING, createServer } from "../src/server.ts";
+import { NEED_LOGIN, STUDIO_PENDING, STUDIO_PROMPT_FALLBACK_CHARS, STUDIO_RENDER_MAX_CLIPS, createServer, episodePrompt } from "../src/server.ts";
 import type { ServerOptions } from "../src/server.ts";
 
 // Brief 027: the whole text handed to Higgsfield's Studio — `/studio/start`, `/studio/status`,
@@ -105,6 +105,16 @@ interface Quirks {
   projects?: Record<string, unknown>[];
   /** Awaited before `update_project_script` (`write`) is answered. */
   duringWrite?: () => Promise<void>;
+  /** Brief 028. What `view: "state"` reports as the breakdown instead of `breakdown` (`null`: none in that answer). */
+  stateBreakdown?: Record<string, unknown> | null;
+  /** Brief 028. More fields of the `view: "state"` answer (a `default_folder_id`, say). */
+  stateExtra?: Record<string, unknown>;
+  /** Brief 028. The video models `models_explore` lists. Without it the fake has no such tool. */
+  models?: Record<string, unknown>[];
+  /** Brief 028. What `jobs_wait` says of a job, by its id. Default: `{ status: "pending" }`. */
+  jobs: Record<string, Record<string, unknown>>;
+  /** Brief 028. Awaited before `generate_video_batch` is answered. */
+  duringBatch?: () => Promise<void>;
 }
 
 const READY = {
@@ -128,12 +138,14 @@ async function fakeHiggsfield(t: TestContext) {
     ],
     refuse: {},
     createStatuses: [],
+    jobs: {},
     preview: { apply_preview: { characters: [{ name: "林" }, { name: "Mei" }], episodes: [{ key: "ep-1", title: "風起", scenes: 2 }] } },
   };
   /** Project id by idempotency key: the same key is the same project, as the tool promises. */
   const byKey = new Map<string, string>();
   const scripts = new Map<string, string>();
   let logins = 0;
+  let jobsMade = 0;
   const auth = await listen(t, (seen, res) => {
     if (seen.path === "/.well-known/oauth-authorization-server") {
       return sendJson(res, 200, {
@@ -219,13 +231,28 @@ async function fakeHiggsfield(t: TestContext) {
       }
       const breakdownId = `bd-${String(args.project_id).slice("proj-".length)}`;
       if (args.view === "state") {
-        return answer({ project_id: args.project_id, script: { length: scripts.get(args.project_id)?.length ?? 0 }, ...(quirks.breakdown ? { breakdown: { id: breakdownId, ...quirks.breakdown } } : {}), links: quirks.links ?? {} });
+        const ofState = quirks.stateBreakdown === undefined ? quirks.breakdown : (quirks.stateBreakdown ?? undefined);
+        return answer({ project_id: args.project_id, script: { length: scripts.get(args.project_id)?.length ?? 0 }, ...(ofState ? { breakdown: { id: breakdownId, ...ofState } } : {}), links: quirks.links ?? {}, ...quirks.stateExtra });
       }
       if (args.view === "apply_preview") {
         // As the live tool may: the whole script comes back with it.
         return answer({ script: { content: scripts.get(args.project_id) ?? "" }, ...quirks.preview });
       }
       return answer({ script: { length: scripts.get(args.project_id)?.length ?? 0 }, ...(quirks.breakdown ? { breakdown: { id: breakdownId, ...quirks.breakdown } } : {}), links: quirks.links ?? {} });
+    }
+    // Brief 028: the tools a render generates and waits with. The batch answers as the live tool does — `jobs: [{ index, job_id, status }]`.
+    if (name === "models_explore" && quirks.models) {
+      return answer({ models: quirks.models });
+    }
+    if (name === "generate_video_batch") {
+      return void (async () => {
+        await quirks.duringBatch?.();
+        answer({ jobs: args.requests.map(({ index }: { index: number }) => ({ index, job_id: `job-${++jobsMade}`, status: "pending" })), request_id: "req-1", cost: 5 * args.requests.length });
+      })();
+    }
+    if (name === "jobs_wait") {
+      const jobs = args.jobs.map(({ index, job_id }: { index: number; job_id: string }) => ({ index, job_id, ...(quirks.jobs[job_id] ?? { status: "pending" }) }));
+      return answer({ jobs, all_terminal: jobs.every((job: { status: string }) => ["completed", "failed", "nsfw", "canceled"].includes(job.status)) });
     }
     noSuchTool();
   });
@@ -342,6 +369,9 @@ const ROUTES: { method: string; path: string; body?: unknown }[] = [
   { method: "POST", path: "/studio/adopt", body: { projectId: "proj-1", studioUrl: "https://higgsfield.ai/studio/proj-1" } },
   { method: "GET", path: "/studio/projects" },
   { method: "POST", path: "/studio/apply", body: { projectId: "proj-1", breakdownId: "bd-1", confirm: true } },
+  // Brief 028.
+  { method: "POST", path: "/studio/render", body: { projectId: "proj-1", breakdownId: "bd-1" } },
+  { method: "GET", path: "/studio/render?project=proj-1" },
 ];
 
 test("brief 027, the Studio routes are the account's: served to the extension, the server's own page and a program on this machine — to no one else, and to no one without a login", async (t) => {
@@ -956,6 +986,505 @@ test("POST /studio/restart: supersede a stuck breakdown with the script already 
   assert.equal(fake.calls("update_project_script").filter((call) => call.action.type === "write").length, 1, "the text was not sent twice");
   assert.equal((await h.call("GET", "/studio/last")).json.breakdownId, "bd-1-retry");
   assertNothingKept(h, "/studio/restart");
+});
+
+// ---- Brief 028: the clips of a project's breakdown — POST /studio/render, GET /studio/render --------
+//
+// What the fake's `generate_video_batch` and `jobs_wait` answer is the shape the adapter already
+// reads from the live tools (`jobs: [{ index, job_id, status }]`, `result_url`); what an episode
+// of a breakdown carries beyond `key`, `ordinal` and `title` is not known from a live answer.
+
+/** The prompt the server writes for an episode of `READY` that says nothing of itself: its title, and the one character Higgsfield described. */
+const CAST = "Characters: 林 — 三十多歲的瘦高男子，灰色羊毛大衣。";
+const CDN = "https://cdn.higgsfield.invalid/clips";
+
+/** A project whose breakdown the server has seen ready: `{ projectId, breakdownId }`. */
+async function readyProject(h: Harness, fake: Fake, breakdown: Record<string, unknown> = READY): Promise<{ projectId: string; breakdownId: string }> {
+  const started = await h.call("POST", "/studio/start", START, { Origin: EXTENSION });
+  assert.equal(started.status, 201, started.text);
+  fake.quirks.breakdown = breakdown;
+  assert.equal((await h.call("GET", `/studio/status?project=${started.json.projectId}`)).json.status, "ready");
+  return { projectId: started.json.projectId, breakdownId: started.json.breakdownId };
+}
+
+test("brief 028, episodePrompt: Higgsfield's words and nothing else — the title, the episode's own text (or the script of a one-episode breakdown), the described characters — never longer than the limit, and no prompt for an episode that says nothing", () => {
+  const cast = [{ name: "林", description: "瘦高男子" }, { name: "Mei" }, { name: "老陳", description: "船夫" }];
+  // A title only: said as that. A character without a description is not listed — a name says nothing of a look.
+  assert.deepEqual(episodePrompt({ title: "風起", text: "" }, cast, "", 2000), { prompt: "風起\n\nCharacters: 林 — 瘦高男子; 老陳 — 船夫", source: "title" });
+  // The episode's own text is preferred — over the script too.
+  assert.deepEqual(episodePrompt({ title: "風起", text: "林在河邊等人。" }, cast, "全文", 2000), { prompt: "風起\n\n林在河邊等人。\n\nCharacters: 林 — 瘦高男子; 老陳 — 船夫", source: "episode" });
+  assert.deepEqual(episodePrompt({ title: "風起", text: "" }, [], "  第一章　全文  ", 2000), { prompt: "風起\n\n第一章　全文", source: "script" });
+  assert.deepEqual(episodePrompt({ title: "", text: "林在河邊等人。" }, [], "", 2000), { prompt: "林在河邊等人。", source: "episode" });
+  // Nothing to say: no prompt — the characters alone are not an episode, and nothing is invented.
+  assert.equal(episodePrompt({ title: "", text: "" }, cast, "", 2000), undefined);
+  assert.equal(episodePrompt({ title: "  ", text: " \n" }, cast, "  ", 2000), undefined);
+
+  // The limit holds, whatever the lengths: the text is cut at its end, a character is listed whole or not at all.
+  const long = "夜色很深，風從河面上吹過來。".repeat(400);
+  const bible = Array.from({ length: 30 }, (_, n) => ({ name: `角色${n}`, description: "灰色羊毛大衣，".repeat(12) }));
+  for (const max of [1, 2, 10, 40, 200, 1999, 2000, 5000]) {
+    for (const episode of [{ title: "風起", text: long }, { title: "風起".repeat(40), text: "" }, { title: "", text: long }]) {
+      const made = episodePrompt(episode, bible, long, max);
+      assert.ok(made !== undefined && made.prompt.length <= max && made.prompt.length > 0, `${max}: ${made?.prompt.length}`);
+      for (const piece of made.prompt.split("Characters: ")[1]?.split("; ") ?? []) {
+        assert.match(piece, /^角色\d+ — (灰色羊毛大衣，){12}$/, "a character is never cut");
+      }
+    }
+  }
+  // With a text to tell, the characters get at most half of what the title leaves; the text gets the rest and fills it.
+  const filled = episodePrompt({ title: "風起", text: long }, bible, "", 2000);
+  assert.equal(filled?.prompt.length, 2000);
+  assert.ok((filled?.prompt.split("\n\nCharacters: ")[1]?.length ?? 0) <= 999);
+  assert.equal(filled?.prompt.startsWith(`風起\n\n${long.slice(0, 500)}`), true);
+  // Half a surrogate pair is never left at a cut.
+  assert.equal(episodePrompt({ title: "", text: "😀😀😀" }, [], "", 3)?.prompt, "😀");
+  assert.equal(STUDIO_RENDER_MAX_CLIPS, 12);
+  assert.equal(STUDIO_PROMPT_FALLBACK_CHARS, 2000);
+});
+
+test("brief 028, POST /studio/render: the state read, then ONE generate_video_batch — a request per episode, prompts of Higgsfield's words, the project's folder_id — started once; GET polls the jobs to their end and hands out https addresses only", async (t) => {
+  const fake = await fakeHiggsfield(t);
+  const h = await start(t, fake);
+  await login(h);
+  const render = (body: Record<string, unknown>): Promise<Reply> => h.call("POST", "/studio/render", body, { Origin: EXTENSION });
+  const batches = (): number => fake.calls("generate_video_batch").length;
+
+  // Before the server has seen the breakdown ready — pending, or never polled — nothing is read and nothing generated.
+  const early = await h.call("POST", "/studio/start", START, { Origin: EXTENSION });
+  assert.deepEqual((await render({ projectId: early.json.projectId, breakdownId: early.json.breakdownId })).json, {
+    error: "this breakdown is not one GET /studio/status has reported as ready for the project: nothing was generated",
+  });
+  assert.equal((await h.call("GET", `/studio/render?project=${early.json.projectId}`)).status, 404);
+
+  const { projectId, breakdownId } = await readyProject(h, fake);
+  assert.equal(projectId, "proj-2");
+  // What is not the caller's to say: a prompt, a model, a folder, scenes, a confirm. And what is missing or unknown.
+  for (const field of ["prompt", "prompts", "model", "folder_id", "folderId", "scenes", "workspace_id", "confirm", "durationSec"]) {
+    const res = await render({ projectId, breakdownId, [field]: "x" });
+    assert.equal(res.status, 400, field);
+    assert.deepEqual(res.json, { error: `the body has no field ${JSON.stringify(field)}: it takes projectId and breakdownId — the prompts, the model and the folder are not the caller's to name` });
+  }
+  for (const missing of ["", undefined, 7]) {
+    assert.equal((await render({ projectId, breakdownId: missing })).status, 400, JSON.stringify(missing));
+  }
+  assert.equal((await render({ projectId: "proj-9", breakdownId })).status, 404);
+  assert.equal((await render({ breakdownId })).status, 400);
+  for (const other of ["bd-1", "bd-2 ", "latest"]) {
+    assert.equal((await render({ projectId, breakdownId: other })).status, 409, other);
+  }
+  assert.equal(batches(), 0);
+  assert.equal(fake.tools().includes("get_project_script:state"), false, "nothing was even read for a request that was refused");
+
+  const before = fake.tools().length;
+  const started = await render({ projectId, breakdownId });
+  assert.equal(started.status, 201, started.text);
+  // In order: the breakdown as the state holds it, the prompt limit (this fake has no model list: the server's own cap), one batch.
+  // No script is read for a breakdown of two episodes: no part of it is any one episode's, and none is cut out for one.
+  assert.deepEqual(fake.tools().slice(before), ["get_project_script:state", "models_explore", "generate_video_batch"]);
+  assert.deepEqual(fake.calls("get_project_script").at(-1), { workspace_id: "ws-mine", project_id: "proj-2", view: "state" });
+  // The batch, exactly: `{ requests: [{ index, params }] }`, the model left to Higgsfield, the folder the project's own.
+  assert.deepEqual(fake.calls("generate_video_batch"), [
+    {
+      requests: [
+        { index: 0, params: { model: "auto", prompt: `風起\n\n${CAST}`, duration: 5, aspect_ratio: "16:9", folder_id: "folder-proj-2" } },
+        { index: 1, params: { model: "auto", prompt: `夜雨\n\n${CAST}`, duration: 5, aspect_ratio: "16:9", folder_id: "folder-proj-2" } },
+      ],
+    },
+  ]);
+  assert.deepEqual(started.json, {
+    projectId: "proj-2",
+    breakdownId: "bd-2",
+    status: "running",
+    clips: [
+      { index: 0, jobId: "job-1", status: "queued", episode: 1, title: "風起", promptSource: "title" },
+      { index: 1, jobId: "job-2", status: "queued", episode: 2, title: "夜雨", promptSource: "title" },
+    ],
+    episodes: 2,
+    skipped: 0,
+    // The names of what Higgsfield's episodes carried, for the owner to see on the first live run — no value of theirs.
+    episodeFields: ["key", "ordinal", "title", "scenes"],
+    applied: { applied: false, episodes: 0, elements: 0 },
+  });
+
+  // Asked again — a retry, a second press, a panel reopened: the render that is held, and nothing generated twice.
+  for (let n = 0; n < 3; n += 1) {
+    const again = await render({ projectId, breakdownId });
+    assert.equal(again.status, 200, again.text);
+    assert.deepEqual(again.json, { ...started.json, resumed: true });
+  }
+  assert.equal(batches(), 1, "one press, one batch");
+
+  // GET: each clip that has not ended is asked about once — `jobs_wait`, not waiting — and its status is the job's.
+  const poll = (): Promise<Reply> => h.call("GET", `/studio/render?project=${projectId}`, undefined, { Origin: EXTENSION });
+  fake.quirks.jobs = { "job-2": { status: "visuals" } };
+  let seen = await poll();
+  assert.equal(seen.status, 200, seen.text);
+  assert.deepEqual(seen.json.clips.map((clip: any) => [clip.jobId, clip.status, clip.url]), [["job-1", "queued", undefined], ["job-2", "running", undefined]]);
+  assert.equal(seen.json.status, "running");
+  assert.deepEqual(fake.calls("jobs_wait").map((args) => args).sort((a, b) => a.jobs[0].index - b.jobs[0].index), [
+    { jobs: [{ index: 0, job_id: "job-1" }], timeout_seconds: 0 },
+    { jobs: [{ index: 1, job_id: "job-2" }], timeout_seconds: 0 },
+  ]);
+
+  // One finishes: its address is Higgsfield's own, https — handed out as it is, with no token anywhere near it.
+  fake.quirks.jobs = { "job-1": { status: "completed", result_url: `${CDN}/job-1.mp4` }, "job-2": { status: "visuals" } };
+  seen = await poll();
+  assert.deepEqual(seen.json.clips[0], { index: 0, jobId: "job-1", status: "succeeded", episode: 1, title: "風起", promptSource: "title", url: `${CDN}/job-1.mp4` });
+  assert.equal(seen.json.status, "running");
+  // A clip that has ended is not asked about again.
+  const waits = fake.calls("jobs_wait").length;
+  fake.quirks.jobs["job-2"] = { status: "failed", error: `the model gave up (${ACCESS})` };
+  seen = await poll();
+  assert.equal(fake.calls("jobs_wait").length, waits + 1);
+  assert.deepEqual(fake.calls("jobs_wait").at(-1), { jobs: [{ index: 1, job_id: "job-2" }], timeout_seconds: 0 });
+  assert.deepEqual(seen.json.clips[1], { index: 1, jobId: "job-2", status: "failed", episode: 2, title: "夜雨", promptSource: "title", error: "the model gave up ([redacted])" });
+  // Every clip has ended, one can be played: done. And from here on Higgsfield is not asked again.
+  assert.equal(seen.json.status, "done");
+  assert.deepEqual((await poll()).json, seen.json);
+  assert.equal(fake.calls("jobs_wait").length, waits + 1);
+  assert.equal(batches(), 1);
+
+  // The routes take their methods and no other.
+  const wrong = await h.call("DELETE", "/studio/render?project=proj-2");
+  assert.equal(wrong.status, 405);
+  assert.equal(wrong.headers.get("allow"), "GET,POST,OPTIONS");
+  assert.equal((await h.call("GET", "/studio/render")).status, 400);
+  assert.equal((await h.call("GET", "/studio/render?project=proj-9")).status, 404);
+
+  // Through all of it: no storyboard of this server's, nothing cut — the tools are Studio's, the model list, the batch and the wait.
+  assert.deepEqual([...new Set(fake.tools())].sort(), [
+    "create_project", "generate_video_batch", "get_project_script:breakdown", "get_project_script:state", "jobs_wait", "list_workspaces", "models_explore",
+    "update_project_script:start_breakdown", "update_project_script:write",
+  ]);
+  // Neither a prompt nor the owner's text nor a token is in any answer or log line.
+  assert.equal(h.seen.some((text) => text.includes("Characters:")), false, "a prompt is kept nowhere and answered nowhere");
+  assert.equal(h.logs.some((line) => line.includes("風起") || line.includes("Characters:")), false);
+  assertNothingKept(h, "/studio/render");
+});
+
+test("brief 028, the addresses a render hands out: plain https only — a clip that finished anywhere else is failed and says so, and its address is not shown", async (t) => {
+  const fake = await fakeHiggsfield(t);
+  const h = await start(t, fake);
+  await login(h);
+  const episodes = ["一", "二", "三", "四", "五", "六"].map((title, at) => ({ key: `ep-${at + 1}`, ordinal: at + 1, title }));
+  const { projectId, breakdownId } = await readyProject(h, fake, { ...READY, episodes });
+  assert.equal((await h.call("POST", "/studio/render", { projectId, breakdownId })).status, 201);
+  const mcpHost = new URL(fake.mcp.base).host;
+  fake.quirks.jobs = {
+    "job-1": { status: "completed", result_url: `${CDN}/ok.mp4?sig=abc` },
+    // Plain http from the MCP host itself: the adapter may download from it; a browser is not handed it.
+    "job-2": { status: "completed", result_url: `http://${mcpHost}/clips/2.mp4` },
+    "job-3": { status: "completed", result_url: "javascript:alert(1)" },
+    "job-4": { status: "completed", result_url: `https://user:${ACCESS}@cdn.higgsfield.invalid/4.mp4` },
+    "job-5": { status: "completed" },
+    "job-6": { status: "nsfw" },
+  };
+  const seen = await h.call("GET", `/studio/render?project=${projectId}`);
+  assert.equal(seen.status, 200, seen.text);
+  assert.deepEqual(seen.json.clips.map((clip: any) => [clip.status, clip.url, clip.error]), [
+    ["succeeded", `${CDN}/ok.mp4?sig=abc`, undefined],
+    ["failed", undefined, "finished, but its video address is not a plain https one: it is not shown"],
+    ["failed", undefined, "completed, but its video URL is not one that may be downloaded (https only)"],
+    ["failed", undefined, "finished, but its video address is not a plain https one: it is not shown"],
+    ["failed", undefined, "completed without a video URL"],
+    ["failed", undefined, "rejected by Higgsfield's content moderation (nsfw)"],
+  ]);
+  assert.equal(seen.json.status, "done");
+  // Every address in the answer is one of those: https, without credentials.
+  const urls = seen.json.clips.map((clip: any) => clip.url).filter((url: unknown) => url !== undefined);
+  assert.deepEqual(urls, [`${CDN}/ok.mp4?sig=abc`]);
+  assert.equal(seen.text.includes("javascript:") || seen.text.includes(`http://${mcpHost}`) || seen.text.includes("user:"), false);
+  assertNothingKept(h, "the addresses of a render");
+
+  // None can be played: the render failed, and says so.
+  const none = await readyProject(h, fake, { ...READY, episodes: episodes.slice(0, 1) });
+  fake.quirks.jobs = {};
+  const started = await h.call("POST", "/studio/render", none);
+  assert.equal(started.status, 201, started.text);
+  fake.quirks.jobs = { [started.json.clips[0].jobId]: { status: "failed" } };
+  const failed = await h.call("GET", `/studio/render?project=${none.projectId}`);
+  assert.equal(failed.json.status, "failed");
+  assert.equal(failed.json.clips[0].error, "generation failed (Higgsfield gave no reason)");
+});
+
+test("brief 028, what a prompt is made of: an episode's own text before anything else, the whole script only for a breakdown of one episode, the account's prompt limit — at most 12 clips, and never a made-up prompt", async (t) => {
+  const fake = await fakeHiggsfield(t);
+  const h = await start(t, fake, { modelListTtlMs: 0 });
+  await login(h);
+  const prompts = (): string[] => fake.calls("generate_video_batch").at(-1).requests.map((request: any) => request.params.prompt);
+
+  // Episodes that say what happens in them: that is the prompt's text. The script is not read.
+  let project = await readyProject(h, fake, {
+    ...READY,
+    episodes: [
+      { key: "ep-1", ordinal: 1, title: "風起", summary: "林在河邊等人，夜色很深。" },
+      { key: "ep-2", ordinal: 2, title: "夜雨" },
+      { key: "ep-3", ordinal: 3, title: "", description: "Mei 冒雨趕來。" },
+      // Neither a title nor a text: no clip, and no prompt of this server's making.
+      { key: "ep-4", ordinal: 4 },
+    ],
+  });
+  let before = fake.tools().length;
+  let res = await h.call("POST", "/studio/render", project);
+  assert.equal(res.status, 201, res.text);
+  assert.deepEqual(fake.tools().slice(before), ["get_project_script:state", "models_explore", "generate_video_batch"]);
+  assert.deepEqual(prompts(), [`風起\n\n林在河邊等人，夜色很深。\n\n${CAST}`, `夜雨\n\n${CAST}`, `Mei 冒雨趕來。\n\n${CAST}`]);
+  assert.deepEqual(fake.calls("generate_video_batch").at(-1).requests.map((request: any) => request.index), [0, 1, 2]);
+  assert.deepEqual(res.json.clips.map((clip: any) => [clip.index, clip.jobId, clip.status, clip.promptSource]), [
+    [0, "job-1", "queued", "episode"],
+    [1, "job-2", "queued", "title"],
+    [2, "job-3", "queued", "episode"],
+    [3, "", "failed", undefined],
+  ]);
+  assert.equal(res.json.clips[3].error, "not generated: Higgsfield's breakdown gives this episode neither a title nor a text, and no prompt is made up for it");
+  assert.deepEqual(res.json.episodeFields, ["key", "ordinal", "title", "summary", "description"]);
+  // The clip that was never submitted is never asked about.
+  await h.call("GET", `/studio/render?project=${project.projectId}`);
+  assert.deepEqual(fake.calls("jobs_wait").map((args) => args.jobs[0].job_id).sort(), ["job-1", "job-2", "job-3"]);
+
+  // A breakdown of ONE episode that says nothing of itself: the whole script is that episode's — read once, used from its start.
+  project = await readyProject(h, fake, { ...READY, episodes: [{ key: "ep-1", ordinal: 1, title: "風起" }] });
+  before = fake.tools().length;
+  res = await h.call("POST", "/studio/render", project);
+  assert.equal(res.status, 201, res.text);
+  assert.deepEqual(fake.tools().slice(before), ["get_project_script:state", "models_explore", "get_project_script:content", "generate_video_batch"]);
+  assert.deepEqual(prompts(), [`風起\n\n${`${CHAPTER}${MARK}`.trim()}\n\n${CAST}`]);
+  assert.equal(res.json.clips[0].promptSource, "script");
+  // …and that text went to Higgsfield only: it is in no answer of this server.
+  assertNothingKept(h, "a prompt from the script");
+  // One episode that has a text of its own needs no script.
+  project = await readyProject(h, fake, { ...READY, episodes: [{ key: "ep-1", ordinal: 1, title: "風起", brief: "林在河邊等人。" }] });
+  before = fake.tools().length;
+  assert.equal((await h.call("POST", "/studio/render", project)).status, 201);
+  assert.equal(fake.tools().slice(before).includes("get_project_script:content"), false);
+  assert.deepEqual(prompts(), [`風起\n\n林在河邊等人。\n\n${CAST}`]);
+
+  // The account's model list says how long a prompt may be: `auto`'s own limit, else the smallest any model reports.
+  const long = "夜色很深，風從河面上吹過來。".repeat(300);
+  for (const [models, limit] of [
+    [[{ id: "kling-3.0", parameters: [{ name: "prompt", max: 2500 }] }, { id: "wan-3.0", parameters: [{ name: "prompt", max: 300 }] }, { id: "no-limit" }], 300],
+    [[{ id: "auto", parameters: [{ name: "prompt", max: 800 }] }, { id: "wan-3.0", parameters: [{ name: "prompt", max: 300 }] }], 800],
+    [[{ id: "no-limit" }], STUDIO_PROMPT_FALLBACK_CHARS],
+  ] as [Record<string, unknown>[], number][]) {
+    fake.quirks.models = models;
+    project = await readyProject(h, fake, { ...READY, episodes: [{ key: "ep-1", ordinal: 1, title: "風起", summary: long }, { key: "ep-2", ordinal: 2, title: "夜雨", summary: "短。" }] });
+    assert.equal((await h.call("POST", "/studio/render", project)).status, 201);
+    const [first, second] = prompts();
+    assert.equal(first.length, limit, `filled to the limit of ${limit}`);
+    assert.equal(first.startsWith("風起\n\n夜色很深，"), true);
+    assert.equal(first.endsWith(CAST), true);
+    assert.equal(second, `夜雨\n\n短。\n\n${CAST}`);
+  }
+  fake.quirks.models = undefined;
+
+  // More episodes than one batch takes: the first 12, in order, in ONE call — and the rest said, not silently dropped.
+  const many = Array.from({ length: 15 }, (_, at) => ({ key: `ep-${at + 1}`, ordinal: at + 1, title: `第${at + 1}集` }));
+  project = await readyProject(h, fake, { ...READY, episodes: many });
+  const batchesBefore = fake.calls("generate_video_batch").length;
+  res = await h.call("POST", "/studio/render", project);
+  assert.equal(res.status, 201, res.text);
+  assert.equal(fake.calls("generate_video_batch").length, batchesBefore + 1);
+  assert.equal(fake.calls("generate_video_batch").at(-1).requests.length, 12);
+  assert.deepEqual(prompts().map((prompt) => prompt.split("\n")[0]), many.slice(0, 12).map((episode) => episode.title));
+  assert.deepEqual([res.json.clips.length, res.json.episodes, res.json.skipped], [12, 15, 3]);
+  for (const request of fake.calls("generate_video_batch").at(-1).requests) {
+    assert.equal(request.params.folder_id, `folder-${project.projectId}`);
+    assert.deepEqual(Object.keys(request.params).sort(), ["aspect_ratio", "duration", "folder_id", "model", "prompt"]);
+  }
+
+  // A breakdown none of whose episodes says anything: nothing is generated, and the answer says what the episodes did carry.
+  project = await readyProject(h, fake, { ...READY, episodes: [{ key: "ep-1", ordinal: 1, scenes: [{ id: "s-1" }] }, { key: "ep-2", ordinal: 2, range: [0, 400] }] });
+  const calls = fake.calls("generate_video_batch").length;
+  res = await h.call("POST", "/studio/render", project);
+  assert.equal(res.status, 409, res.text);
+  assert.deepEqual(res.json, {
+    error: "nothing was generated: Higgsfield's breakdown gives none of its 2 episodes a title or a text, and no prompt is made up for one",
+    episodeFields: ["key", "ordinal", "scenes", "range"],
+  });
+  assert.equal(fake.calls("generate_video_batch").length, calls);
+  assert.equal((await h.call("GET", `/studio/render?project=${project.projectId}`)).status, 404, "no render is held for it");
+  // And the fixed-length cut of before was never asked of anyone: there is no tool for it, and no route was called.
+  assert.equal(h.logs.some((line) => /\/split|\/batches|\/generate/.test(line)), false);
+});
+
+test("brief 028, a render that goes wrong says at which step — and nothing is generated before everything was read, or twice", async (t) => {
+  const fake = await fakeHiggsfield(t);
+  const h = await start(t, fake);
+  await login(h);
+  const batches = (): number => fake.calls("generate_video_batch").length;
+
+  // The state cannot be read: nothing is generated.
+  let project = await readyProject(h, fake);
+  fake.quirks.refuse = { "get_project_script:state": "project is locked" };
+  let res = await h.call("POST", "/studio/render", project);
+  assert.equal(res.status, 502);
+  assert.deepEqual(res.json, { error: "nothing was generated — the breakdown could not be read: higgsfield-mcp: get_project_script (state) was refused: project is locked (called with Bearer [redacted])" });
+  // The script of a one-episode breakdown cannot be read: the same.
+  fake.quirks.refuse = { "get_project_script:content": "no script" };
+  fake.quirks.breakdown = { ...READY, episodes: [{ key: "ep-1", ordinal: 1, title: "風起" }] };
+  res = await h.call("POST", "/studio/render", project);
+  assert.equal(res.status, 502);
+  assert.deepEqual(res.json, { error: "nothing was generated — the script could not be read: higgsfield-mcp: get_project_script (content) was refused: no script (called with Bearer [redacted])" });
+  // Higgsfield's state lists no episodes at all — in neither view.
+  fake.quirks.refuse = {};
+  fake.quirks.breakdown = { status: "ready", characters: [], episodes: [] };
+  res = await h.call("POST", "/studio/render", project);
+  assert.equal(res.status, 409);
+  assert.deepEqual(res.json, { error: "nothing was generated: Higgsfield's breakdown lists no episodes for this project", episodeFields: [] });
+  assert.equal(batches(), 0);
+  assert.equal((await h.call("GET", `/studio/render?project=${project.projectId}`)).status, 404);
+  // None of those was a render: the same project can still be rendered once what was wrong is not.
+  // The state need not repeat the episodes: the breakdown itself is then asked for, as the status poll asks.
+  fake.quirks.breakdown = READY;
+  fake.quirks.stateBreakdown = null;
+  const before = fake.tools().length;
+  res = await h.call("POST", "/studio/render", project);
+  assert.equal(res.status, 201, res.text);
+  assert.deepEqual(fake.tools().slice(before), ["get_project_script:state", "get_project_script:breakdown", "models_explore", "generate_video_batch"]);
+  assert.deepEqual(fake.calls("get_project_script").at(-1), { workspace_id: "ws-mine", project_id: project.projectId, view: "breakdown", breakdown_id: project.breakdownId });
+  fake.quirks.stateBreakdown = undefined;
+  assert.equal(batches(), 1);
+
+  // Higgsfield refuses the batch (no credits, say): every clip says why, nothing is asked about, and the batch is not sent again.
+  project = await readyProject(h, fake);
+  fake.quirks.refuse = { generate_video_batch: "not enough credits" };
+  res = await h.call("POST", "/studio/render", project);
+  assert.equal(res.status, 201, res.text);
+  assert.equal(res.json.status, "failed");
+  assert.deepEqual(res.json.clips.map((clip: any) => [clip.jobId, clip.status, clip.error]), [
+    ["", "failed", "not enough credits (called with Bearer [redacted])"],
+    ["", "failed", "not enough credits (called with Bearer [redacted])"],
+  ]);
+  fake.quirks.refuse = {};
+  const sent = batches();
+  assert.equal((await h.call("GET", `/studio/render?project=${project.projectId}`)).json.status, "failed");
+  assert.equal((await h.call("POST", "/studio/render", project)).json.resumed, true);
+  assert.equal(batches(), sent, "a refused batch is not repeated on its own: whether it was accepted is Higgsfield's to say");
+  assert.equal(fake.calls("jobs_wait").length, 0, "a clip without a job is not asked about");
+
+  // The jobs cannot be asked about: said, the clips are kept, and the next request asks again.
+  project = await readyProject(h, fake);
+  assert.equal((await h.call("POST", "/studio/render", project)).status, 201);
+  fake.quirks.refuse = { jobs_wait: "try later" };
+  res = await h.call("GET", `/studio/render?project=${project.projectId}`);
+  assert.equal(res.status, 502);
+  assert.match(res.json.error, /^higgsfield-mcp: jobs_wait failed for job job-\d+: try later \(called with Bearer \[redacted\]\)$/);
+  fake.quirks.refuse = {};
+  res = await h.call("GET", `/studio/render?project=${project.projectId}`);
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.json.clips.map((clip: any) => clip.status), ["queued", "queued"]);
+
+  // Two requests at once — a double click, a retry that crossed the first: ONE batch.
+  project = await readyProject(h, fake);
+  let release: () => void = () => {};
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let reached: () => void = () => {};
+  const inBatch = new Promise<void>((resolve) => {
+    reached = resolve;
+  });
+  fake.quirks.duringBatch = async () => {
+    reached();
+    await held;
+  };
+  const sentBefore = batches();
+  const first = h.call("POST", "/studio/render", project);
+  await inBatch;
+  const second = await h.call("POST", "/studio/render", project);
+  assert.equal(second.status, 409, second.text);
+  assert.deepEqual(second.json, { error: "the clips of this project are already being started: nothing was generated a second time" });
+  release();
+  fake.quirks.duringBatch = undefined;
+  assert.equal((await first).status, 201);
+  assert.equal(batches(), sentBefore + 1);
+  assertNothingKept(h, "a render that goes wrong");
+});
+
+test("brief 028, the folder is the project's own or there is no render: a project taken back after a restart has none unless Higgsfield's state names it — and a render goes with the login", async (t) => {
+  const fake = await fakeHiggsfield(t);
+  const first = await start(t, fake);
+  await login(first);
+  const { projectId, breakdownId } = await readyProject(first, fake);
+
+  // A new server: it never saw create_project answer, so it knows no folder for the project.
+  const again = await start(t, fake);
+  await login(again);
+  assert.equal((await again.call("POST", "/studio/adopt", { projectId, studioUrl: "https://higgsfield.ai/studio/proj-1" }, { Origin: EXTENSION })).status, 200);
+  let res = await again.call("POST", "/studio/render", { projectId, breakdownId });
+  assert.equal(res.status, 409, res.text);
+  assert.match(res.json.error, /^nothing was generated: this server does not know the project's folder \(default_folder_id is answered by create_project, and Higgsfield's state names none for this project\)/);
+  assert.equal(fake.calls("generate_video_batch").length, 0, "no clip is generated into no folder, or into a guessed one");
+  // When the state itself names the folder, that is the project's.
+  fake.quirks.stateExtra = { default_folder_id: "folder-from-state" };
+  res = await again.call("POST", "/studio/render", { projectId, breakdownId });
+  assert.equal(res.status, 201, res.text);
+  assert.deepEqual(fake.calls("generate_video_batch")[0].requests.map((request: any) => request.params.folder_id), ["folder-from-state", "folder-from-state"]);
+  fake.quirks.stateExtra = undefined;
+  // The folder create_project answered wins over the state's on the server that made the project.
+  fake.quirks.stateExtra = { default_folder_id: "folder-other" };
+  assert.equal((await first.call("POST", "/studio/render", { projectId, breakdownId })).status, 201);
+  assert.deepEqual(fake.calls("generate_video_batch")[1].requests.map((request: any) => request.params.folder_id), ["folder-proj-1", "folder-proj-1"]);
+  fake.quirks.stateExtra = undefined;
+
+  // Logged out: the render routes ask for a login, and Higgsfield hears nothing. Logged in again: the render is not this login's.
+  assert.equal((await first.call("POST", "/auth/logout")).status, 200);
+  const asked = fake.tools().length;
+  for (const route of [{ method: "POST", path: "/studio/render", body: { projectId, breakdownId } }, { method: "GET", path: `/studio/render?project=${projectId}` }]) {
+    const out = await first.call(route.method, route.path, route.body);
+    assert.equal(out.status, 401, route.path);
+    assert.deepEqual(out.json, { error: NEED_LOGIN });
+  }
+  await login(first);
+  assert.equal((await first.call("GET", `/studio/render?project=${projectId}`)).status, 404);
+  assert.equal((await first.call("POST", "/studio/render", { projectId, breakdownId })).status, 404);
+  assert.equal(fake.tools().length, asked);
+});
+
+test("brief 028, the whole chain of one press, as the panel drives it: the text handed over once, the breakdown polled to ready, the preview read and the apply confirmed ONCE — an unknown outcome checked against the state, never repeated — then the clips", async (t) => {
+  const fake = await fakeHiggsfield(t);
+  const h = await start(t, fake);
+  await login(h);
+  const ext = { Origin: EXTENSION };
+
+  const started = await h.call("POST", "/studio/start", START, ext);
+  assert.equal(started.status, 201, started.text);
+  const { projectId, breakdownId } = started.json;
+  fake.quirks.breakdown = { status: "episode_split" };
+  assert.equal((await h.call("GET", `/studio/status?project=${projectId}`, undefined, ext)).json.status, "episode_split");
+  fake.quirks.breakdown = READY;
+  assert.equal((await h.call("GET", `/studio/status?project=${projectId}`, undefined, ext)).json.status, "ready");
+
+  // The apply, as it went live: it landed, and its answer was lost. The state is read once; the apply is not sent again.
+  fake.quirks.refuse = { "update_project_script:apply": "Outcome unknown. Check get_project_script before proceeding. Never repeat a script action blindly." };
+  fake.quirks.links = { episodes: { e1: "f-1", e2: "f-2" }, elements: { a: "el-1", b: "el-2", c: "el-3" }, can_undo: true };
+  const applied = await h.call("POST", "/studio/apply", { projectId, breakdownId, confirm: true }, ext);
+  assert.equal(applied.status, 200, applied.text);
+  assert.deepEqual([applied.json.applied, applied.json.verified, applied.json.episodes, applied.json.elements], [true, "state", 2, 3]);
+  fake.quirks.refuse = {};
+
+  const rendered = await h.call("POST", "/studio/render", { projectId, breakdownId }, ext);
+  assert.equal(rendered.status, 201, rendered.text);
+  // The render reads the state too, and says what it shows of the apply.
+  assert.deepEqual(rendered.json.applied, { applied: true, episodes: 2, elements: 3 });
+  fake.quirks.jobs = { "job-1": { status: "completed", result_url: `${CDN}/1.mp4` }, "job-2": { status: "completed", result_url: `${CDN}/2.mp4` } };
+  const done = await h.call("GET", `/studio/render?project=${projectId}`, undefined, ext);
+  assert.deepEqual([done.json.status, ...done.json.clips.map((clip: any) => clip.url)], ["done", `${CDN}/1.mp4`, `${CDN}/2.mp4`]);
+
+  // Every tool that was called, in order — nothing else, nothing twice that changes or spends.
+  assert.deepEqual(fake.tools(), [
+    "list_workspaces", "create_project", "update_project_script:write", "update_project_script:start_breakdown",
+    "get_project_script:breakdown", "get_project_script:breakdown",
+    "get_project_script:apply_preview", "update_project_script:apply", "get_project_script:state",
+    "get_project_script:state", "models_explore", "generate_video_batch",
+    "jobs_wait", "jobs_wait",
+  ]);
+  assert.equal(fake.calls("update_project_script").filter((args) => args.action.type === "write").length, 1, "the text was written once");
+  assert.equal(fake.script(projectId), START.text);
+  assert.equal(fake.calls("update_project_script").filter((args) => args.action.type === "apply").length, 1, "applied once");
+  assert.equal(fake.calls("generate_video_batch").length, 1);
+  assert.equal(fake.calls("generate_video_batch")[0].requests.length <= STUDIO_RENDER_MAX_CLIPS, true);
+  assertNothingKept(h, "the chain of one press");
 });
 
 test("brief 027, nothing in this file tried to leave this machine", () => {
