@@ -6952,6 +6952,13 @@ function studioServer(account, state = {}) {
       state.status = { status: "pending", characters: [], episodes: [], breakdownId: "bd-9" };
       return [200, { breakdownId: "bd-9", status: "pending" }];
     }
+    if (method === "POST" && path === "/studio/adopt") {
+      if (state.adoptStatus !== undefined) {
+        return [state.adoptStatus, { error: "the project is not known on this server" }];
+      }
+      state.status = { status: "ready", characters: [{ name: "林" }], episodes: [{ key: "ep-1", ordinal: 1, title: "風起" }], breakdownId: "bd-1" };
+      return [200, { projectId: body.projectId, breakdownId: "bd-1", status: "ready", studioUrl: body.studioUrl, scriptChars: 42 }];
+    }
     return undefined;
   });
 }
@@ -7408,7 +7415,33 @@ test("brief 027, 重新分析 supersedes a stuck breakdown without re-uploading 
   assert.deepEqual(strayRequests(popup), []);
 });
 
-test("brief 027, 製作影片 sends nothing it should not: no text, too much text, or no login — the settings open on the login instead", async (t) => {
+test("brief 027, after a server restart the panel re-registers its saved project and keeps watching it", async (t) => {
+  const timers = handTimers();
+  const account = { authenticated: true };
+  const state = {};
+  let polls = 0;
+  state.poll = () => (++polls === 1 ? [404, { error: "unknown Studio project" }] : [200, state.status ?? { status: "pending", characters: [], episodes: [], breakdownId: "bd-1" }]);
+  const popup = await openPanel(
+    "studio-adopt",
+    { studioProject: { projectId: "proj-1", base: BASE, breakdownId: "bd-1", studioUrl: STUDIO_URL } },
+    studioServer(account, state),
+    timers.globals,
+  );
+  t.after(popup.close);
+  const said = textsOf(popup.$("studioStatus"));
+  await popup.settle();
+  assert.deepEqual(paths(popup, "/studio"), ["GET /studio/status", "POST /studio/adopt", "GET /studio/status"]);
+  const adoptRequest = popup.requests.find(({ path }) => path === "/studio/adopt");
+  assert.deepEqual(Object.keys(adoptRequest.body).sort(), ["projectId", "studioUrl"]);
+  assert.equal(adoptRequest.body.projectId, "proj-1");
+  assert.equal(adoptRequest.body.studioUrl, STUDIO_URL);
+  assert.equal(popup.$("studioCast").hidden, false, "the adopted project's characters are shown");
+  assert.equal(popup.$("applyStudio").hidden, false, "and it can be applied again");
+  assert.deepEqual(popup.storage.studioProject, { projectId: "proj-1", base: BASE, breakdownId: "bd-1", studioUrl: STUDIO_URL });
+  assert.deepEqual(strayRequests(popup), []);
+});
+
+test("brief 027, 製作影片 sends nothing it should: no text, too much text, or no login — the settings open on the login instead", async (t) => {
   const account = { authenticated: false };
   const popup = await openPanel("studio-refuse", {}, studioServer(account), handTimers().globals);
   t.after(popup.close);
@@ -7558,15 +7591,16 @@ test("brief 027, the panel reopened: the last project is looked at again — and
   popup.close();
 
   // The server was restarted, or the login changed: it does not know the project any more.
-  const gone = await openPanel("studio-gone", stored, studioServer(account, { poll: () => [404, { error: "unknown Studio project" }] }), handTimers().globals);
+  const goneState = { poll: () => [404, { error: "unknown Studio project" }], adoptStatus: 404 };
+  const gone = await openPanel("studio-gone", stored, studioServer(account, goneState), handTimers().globals);
   t.after(gone.close);
-  assert.equal(gone.$("studioStatus").textContent, STUDIO_GONE);
+  assert.equal(gone.$("studioStatus").textContent.includes(STUDIO_GONE), true);
   assert.equal(gone.$("applyStudio").hidden, true, "nothing the server does not hold can be applied");
   assert.equal(gone.$("studioCast").hidden, true);
   assert.equal(gone.$("openStudio").hidden, false, "the project itself is still at Higgsfield");
   await gone.$("openStudio").fire("click");
   assert.deepEqual(gone.tabs, [{ url: STUDIO_URL }]);
-  assert.equal(paths(gone, "/studio").length, 1, "asked once, not in a loop");
+  assert.equal(paths(gone, "/studio").length, 2, "one status check, one failed re-registration — not a loop");
 
   // Logged out on the server: said as that, and the asking stops.
   const out = await openPanel("studio-loggedout", stored, studioServer(account, { poll: () => [401, { error: "請先登入 Higgsfield" }] }), handTimers().globals);

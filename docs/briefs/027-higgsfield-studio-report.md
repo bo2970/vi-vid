@@ -136,6 +136,15 @@ only its answer was lost. The server now treats that refusal as "check, never re
 `get_project_script(view:"state")` once and answers applied with the episode/element counts when
 links exist, or a clear "nothing applied, do not press again" when they do not.
 
+A restart also used to orphan the panel's project: the server forgot it, `/studio/status` answered
+404, and the panel said 「gone」 even though the project was intact at Higgsfield. `POST
+/studio/adopt` now re-registers the SAME project using the id and Studio address the panel already
+keeps: it resolves the workspace, reads `get_project_script(view:"state"|"content")` to prove the
+project and script exist, and restores the breakdown id. The panel does this automatically once on
+a 404. No text is re-uploaded, no project is created, nothing is applied or bought. If the panel's
+storage is cleared or the browser is changed, there is nothing to adopt from — that case still says
+「gone」, with the Studio address kept on screen.
+
 `GET /studio/last` was added as a read-only diagnostic: open it in a
 browser on the same machine to see the last project's id, the written script's character count
 (never its text), and `get_project_script(view:"state")`. It starts/applies/buys nothing.

@@ -395,6 +395,7 @@ const TOOL_ROUTES: Record<string, readonly string[]> = {
   "/studio/status": ["GET"],
   "/studio/last": ["GET"],
   "/studio/restart": ["POST"],
+  "/studio/adopt": ["POST"],
   "/studio/apply": ["POST"],
 };
 /** The page the browser lands on after the login: nothing may be loaded by it, kept of it, or told by it to another site. */
@@ -1605,7 +1606,50 @@ export function createServer(opts: ServerOptions = {}): http.Server {
   }
 
   /**
-   * `POST /studio/restart`: ask Higgsfield to supersede a stuck analysis of the last project.
+   /**
+    * `POST /studio/adopt`: re-register a project this server made before it restarted. The panel
+    * still holds its id and Studio address; reading `get_project_script` proves it is the same
+    * project. Nothing is written, applied, generated or bought.
+    */
+   async function studioAdopt(req: http.IncomingMessage, res: http.ServerResponse, tools: HiggsfieldMcpProvider): Promise<void> {
+     const input = await readJsonObject(req, res);
+     if (!input) {
+       return;
+     }
+     const projectId = input.projectId;
+     const plainId = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+     if (typeof projectId !== "string" || !plainId.test(projectId)) {
+       return sendJson(res, 400, { error: "projectId must be a plain project id: the one /studio/start answered" });
+     }
+     let studioUrl = "";
+     try {
+       const parsed = new URL(typeof input.studioUrl === "string" ? input.studioUrl : "");
+       if (parsed.protocol !== "https:" || !(parsed.hostname === "higgsfield.ai" || parsed.hostname.endsWith(".higgsfield.ai"))) {
+         throw new Error("not a Higgsfield https address");
+       }
+       studioUrl = parsed.href;
+     } catch {
+       return sendJson(res, 400, { error: "studioUrl must be the https Higgsfield address /studio/start answered" });
+     }
+     try {
+       const workspaceId = await tools.selectedWorkspace();
+       const state = await tools.studioState(workspaceId, projectId);
+       if (state.state.project_id !== projectId) {
+         return sendJson(res, 404, { error: "Higgsfield does not know that project for this login: nothing was registered" });
+       }
+       const breakdown = state.state.breakdown && typeof state.state.breakdown === "object" ? state.state.breakdown as Record<string, unknown> : {};
+       const breakdownId = typeof breakdown.id === "string" && plainId.test(breakdown.id) ? breakdown.id : "";
+       const ready = breakdown.status === "ready" && breakdownId !== "";
+       studioProjects.set(projectId, { workspaceId, studioUrl, breakdownId, readyBreakdownId: ready ? breakdownId : "" });
+       lastStudioProjectId = projectId;
+       sendJson(res, 200, { projectId, workspaceId, studioUrl, breakdownId, status: typeof breakdown.status === "string" ? breakdown.status : "pending", scriptChars: state.script.chars });
+     } catch (err) {
+       const { status, error } = toolFailure(err, "the project could not be re-registered");
+       sendJson(res, status, { error });
+     }
+   }
+
+   /** `POST /studio/restart`: ask Higgsfield to supersede a stuck analysis of the last project.
    * The tool's own contract allows `start_breakdown` to replace an active analysis; the script is
    * already on the server side, so nothing is re-uploaded and no generation is started.
    */
@@ -1884,6 +1928,9 @@ export function createServer(opts: ServerOptions = {}): http.Server {
       if (path === "/studio/restart") {
         req.resume();
         return studioRestart(res, tools);
+      }
+      if (path === "/studio/adopt") {
+        return studioAdopt(req, res, tools);
       }
       if (path === "/studio/apply") {
         return studioApply(req, res, tools);

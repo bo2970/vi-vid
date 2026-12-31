@@ -59,6 +59,7 @@ import {
   accountModels,
   authStatus,
   studioRestart,
+  studioAdopt,
   batchVideoUrl,
   buildBodyFor,
   buildQuoteBody,
@@ -2123,6 +2124,7 @@ async function watchStudio() {
   const out = $("studioStatus");
   const started = Date.now();
   let errors = 0;
+  let adopted = false;
   for (;;) {
     let breakdown;
     try {
@@ -2132,6 +2134,33 @@ async function watchStudio() {
         return;
       }
       if (err?.status === 404) {
+        // A restarted server forgets its projects, but the panel kept the id and the Studio
+        // address. Ask the server to re-register the SAME project once — no re-upload.
+        if (!adopted && projectId !== "" && studio.studioUrl !== "") {
+          adopted = true;
+          show(out, "server 重新啟動，正在接回原專案…（不重抓文字、不開新專案）");
+          try {
+            const back = await studioAdopt(base, { projectId, studioUrl: studio.studioUrl });
+            if (run !== studio.run) {
+              return;
+            }
+            studio.breakdownId = back.breakdownId;
+            studio.held = true;
+            saveStudio();
+            updateStudio();
+            continue;
+          } catch (adoptErr) {
+            if (run !== studio.run) {
+              return;
+            }
+            studio.held = false;
+            studio.breakdown = undefined;
+            studio.preview = "";
+            updateStudio();
+            show(out, `${STUDIO_GONE}（接回失敗：${message(adoptErr)}）`, true);
+            return;
+          }
+        }
         studio.held = false;
         studio.breakdown = undefined;
         studio.preview = "";

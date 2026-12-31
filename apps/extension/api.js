@@ -2247,6 +2247,21 @@ export async function studioApply(baseUrl, { projectId, breakdownId, confirm } =
   return { applied: answer.applied === true, preview: isRecord(answer.preview) ? answer.preview : {}, studioUrl: isStudioUrl(answer.studioUrl) ? answer.studioUrl : "" };
 }
 
+/** Re-register a project this server held before it restarted, using the panel's saved id/address. */
+export async function studioAdopt(baseUrl, { projectId, studioUrl } = {}, fetchImpl = fetch) {
+  const answer = await call(fetchImpl, `${serverBase(baseUrl)}/studio/adopt`, {
+    method: "POST",
+    headers: JSON_POST,
+    body: JSON.stringify({ projectId: text(projectId), studioUrl: isStudioUrl(studioUrl) ? studioUrl : "" }),
+  });
+  return {
+    projectId: text(answer.projectId),
+    breakdownId: text(answer.breakdownId),
+    status: text(answer.status) || "pending",
+    studioUrl: isStudioUrl(answer.studioUrl) ? answer.studioUrl : studioUrl,
+  };
+}
+
 /** Ask Higgsfield to supersede a stuck breakdown of the last project; the script already on the server is reused. */
 export async function studioRestart(baseUrl, fetchImpl = fetch) {
   const answer = await call(fetchImpl, `${serverBase(baseUrl)}/studio/restart`, { method: "POST", headers: JSON_POST, body: "{}" });

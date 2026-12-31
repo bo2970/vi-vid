@@ -212,11 +212,14 @@ async function fakeHiggsfield(t: TestContext) {
         // As the live tool may: the whole script, plus its version, comes back in `script`.
         return answer({ script: { content: scripts.get(args.project_id) ?? "", version: "v1" } });
       }
+      const breakdownId = `bd-${String(args.project_id).slice("proj-".length)}`;
+      if (args.view === "state") {
+        return answer({ project_id: args.project_id, script: { length: scripts.get(args.project_id)?.length ?? 0 }, ...(quirks.breakdown ? { breakdown: { id: breakdownId, ...quirks.breakdown } } : {}), links: quirks.links ?? {} });
+      }
       if (args.view === "apply_preview") {
         // As the live tool may: the whole script comes back with it.
         return answer({ script: { content: scripts.get(args.project_id) ?? "" }, ...quirks.preview });
       }
-      const breakdownId = `bd-${String(args.project_id).slice("proj-".length)}`;
       return answer({ script: { length: scripts.get(args.project_id)?.length ?? 0 }, ...(quirks.breakdown ? { breakdown: { id: breakdownId, ...quirks.breakdown } } : {}), links: quirks.links ?? {} });
     }
     noSuchTool();
@@ -331,6 +334,7 @@ const ROUTES: { method: string; path: string; body?: unknown }[] = [
   { method: "GET", path: "/studio/status?project=proj-1" },
   { method: "GET", path: "/studio/last" },
   { method: "POST", path: "/studio/restart", body: {} },
+  { method: "POST", path: "/studio/adopt", body: { projectId: "proj-1", studioUrl: "https://higgsfield.ai/studio/proj-1" } },
   { method: "POST", path: "/studio/apply", body: { projectId: "proj-1", breakdownId: "bd-1", confirm: true } },
 ];
 
@@ -704,6 +708,35 @@ test("brief 027, POST /studio/apply: apply_preview first, always — and the bre
   // Through all of it: nothing was generated, nothing bought, no other tool called.
   assert.deepEqual([...new Set(fake.tools())].sort(), ["create_project", "get_project_script:apply_preview", "get_project_script:breakdown", "list_workspaces", "update_project_script:apply", "update_project_script:start_breakdown", "update_project_script:write"]);
   assertNothingKept(h, "/studio/apply");
+});
+
+test("POST /studio/adopt: a restarted server takes back the panel's project from Higgsfield state", async (t) => {
+  const fake = await fakeHiggsfield(t);
+  const first = await start(t, fake);
+  await login(first);
+  fake.quirks.breakdown = READY;
+  const started = await first.call("POST", "/studio/start", { text: `${CHAPTER}${MARK}` }, { Origin: EXTENSION });
+  assert.equal(started.status, 201, started.text);
+
+  // A new server has forgotten everything; the panel still has the id and its Studio address.
+  const again = await start(t, fake);
+  await login(again);
+  assert.equal((await again.call("GET", "/studio/status?project=proj-1")).status, 404);
+  const bad = await again.call("POST", "/studio/adopt", { projectId: "proj-1", studioUrl: "https://evil.example/studio" }, { Origin: EXTENSION });
+  assert.equal(bad.status, 400, bad.text);
+
+  const beforeAdopt = fake.tools().length;
+  const adopted = await again.call("POST", "/studio/adopt", { projectId: "proj-1", studioUrl: "https://higgsfield.ai/studio/proj-1" }, { Origin: EXTENSION });
+  assert.equal(adopted.status, 200, adopted.text);
+  assert.equal(adopted.json.projectId, "proj-1");
+  assert.equal(adopted.json.breakdownId, "bd-1");
+  assert.equal(adopted.json.status, "ready");
+  assert.equal(adopted.json.scriptChars, CHAPTER.length + MARK.length);
+  assert.equal((await again.call("GET", "/studio/status?project=proj-1")).json.status, "ready");
+  assert.equal((await again.call("GET", "/studio/last")).json.projectId, "proj-1");
+  // Nothing was written, applied or generated — only script views and the workspace check.
+  assert.deepEqual([...new Set(fake.tools().slice(beforeAdopt, beforeAdopt + 3))].sort(), ["get_project_script:content", "get_project_script:state", "list_workspaces"]);
+  assert.equal(fake.script("proj-1")?.length, CHAPTER.length + MARK.length);
 });
 
 test("POST /studio/apply with an 'Outcome unknown' refusal reads state once — never repeats the apply", async (t) => {
