@@ -1814,6 +1814,133 @@ test("brief 027, applyPreview and applyBreakdown: view \"apply_preview\" shows w
   assert.equal(fake.calls("generate_video").length + fake.calls("generate_image").length, 0);
 });
 
+// ---- Brief 028: what a render of a Studio project is made from -------------------------------------
+//
+// Read-only: `get_project_script` and nothing else. Which fields an episode carries beyond `key`,
+// `ordinal` and `title` is not known from a live answer; the fake carries some, and nothing here
+// says the real server does.
+
+test("brief 028, renderMaterial: one read of view \"state\" — Higgsfield's characters and episodes, each episode's own text when it carries one, the field names it had, the apply's links and the folder", async (t) => {
+  const state = structured({
+    project_id: "proj-1",
+    default_folder_id: "folder-9",
+    script: { length: 120 },
+    breakdown: {
+      id: "bd-1",
+      status: "ready",
+      characters: [{ name: "林", description: `瘦高男子，\n灰色大衣 ${TOKEN}` }, { name: "Mei" }],
+      episodes: [
+        { key: "ep-1", ordinal: 1, title: "風起", summary: "林在河邊等人。\n夜色很深。", scenes: [{ id: "s-1" }] },
+        { key: "ep-2", ordinal: 2, title: "夜雨", synopsis: "", description: "Mei 冒雨趕來。" },
+        { key: "ep-3", ordinal: 3, title: "天亮", summary: 7 },
+        { summary: "an entry with neither key nor title is no episode" },
+      ],
+    },
+    links: { episodes: { "ep-1": "f1", "ep-2": "f2" }, elements: { a: 1, b: 2, c: 3 }, can_undo: true },
+  });
+  const fake = await withTools(t, { get_project_script: () => state });
+  const material = await provider(fake).renderMaterial("ws-1", "proj-1", "bd-1");
+  assert.deepEqual(material, {
+    breakdownId: "bd-1",
+    status: "ready",
+    characters: [{ name: "林", description: "瘦高男子， 灰色大衣 [redacted]" }, { name: "Mei" }],
+    episodes: [
+      { key: "ep-1", ordinal: 1, title: "風起", text: "林在河邊等人。 夜色很深。" },
+      // The first text field that holds a text: an empty one is passed over.
+      { key: "ep-2", ordinal: 2, title: "夜雨", text: "Mei 冒雨趕來。" },
+      // A field that is not a text is not one: this episode says nothing of itself, and nothing is put there for it.
+      { key: "ep-3", ordinal: 3, title: "天亮", text: "" },
+    ],
+    // Names only — what the first live run will show of the answer's shape. Never a value.
+    episodeFields: ["key", "ordinal", "title", "summary", "scenes", "synopsis", "description"],
+    applied: { applied: true, episodes: 2, elements: 3, canUndo: true },
+    defaultFolderId: "folder-9",
+  });
+  // One call, a read: nothing started, applied or generated; the script was not asked for.
+  assert.deepEqual(fake.calls("get_project_script"), [{ workspace_id: "ws-1", project_id: "proj-1", view: "state" }]);
+  assert.deepEqual(fake.rpc("tools/call").map((request) => request.body.params.name), ["get_project_script"]);
+});
+
+test("brief 028, renderMaterial: a state that does not list the episodes of the breakdown asked about is followed by view \"breakdown\" with its id — and refusals are said, not papered over", async (t) => {
+  const breakdown = { id: "bd-2", status: "ready", characters: [{ name: "林" }], episodes: [{ key: "ep-1", ordinal: 1, title: "風起" }] };
+  for (const [what, ofState] of [
+    ["no breakdown in the state", {}],
+    ["a breakdown with no episodes", { breakdown: { id: "bd-2", status: "ready", episodes: [] } }],
+    ["another breakdown's", { breakdown: { id: "bd-1", status: "ready", episodes: [{ key: "old", title: "the one before" }] } }],
+  ] as [string, Record<string, unknown>][]) {
+    const fake = await withTools(t, { get_project_script: (args: { view: string }) => structured(args.view === "state" ? { ...ofState, links: {} } : { breakdown }) });
+    const material = await provider(fake).renderMaterial("ws-1", "proj-1", "bd-2");
+    assert.deepEqual(fake.calls("get_project_script"), [
+      { workspace_id: "ws-1", project_id: "proj-1", view: "state" },
+      { workspace_id: "ws-1", project_id: "proj-1", view: "breakdown", breakdown_id: "bd-2" },
+    ], what);
+    assert.deepEqual(material, {
+      breakdownId: "bd-2",
+      status: "ready",
+      characters: [{ name: "林" }],
+      episodes: [{ key: "ep-1", ordinal: 1, title: "風起", text: "" }],
+      episodeFields: ["key", "ordinal", "title"],
+      applied: { applied: false, episodes: 0, elements: 0, canUndo: false },
+    }, what);
+  }
+  // Neither view lists an episode: none is made up.
+  const none = await withTools(t, { get_project_script: () => structured({ links: {} }) });
+  assert.deepEqual((await provider(none).renderMaterial("ws-1", "proj-1", "bd-2")).episodes, []);
+
+  const refused = await withTools(t, { get_project_script: () => refusal("project not found") });
+  const p = provider(refused);
+  await assert.rejects(p.renderMaterial("ws-1", "proj-1", "bd-2"), (err: Error) => err.message === "higgsfield-mcp: get_project_script (state) was refused: project not found ([redacted])");
+  // An id that is not one is refused before anything is sent.
+  const asked = refused.requests.length;
+  for (const id of ["", "bd 1", undefined, "https://x.example/bd"]) {
+    await assert.rejects(p.renderMaterial("ws-1", "proj-1", id as unknown as string), /^Error: higgsfield-mcp: the breakdown id is not a usable id$/, JSON.stringify(id));
+  }
+  assert.equal(refused.requests.length, asked);
+});
+
+test("brief 028, projectScript: view \"content\", the script as it was written — cut at its end to what was asked for, never anything else of the answer", async (t) => {
+  const written = `第一章　風起\n\n「你來了。」林說。${TOKEN}`;
+  let answer: ToolAnswer = structured({ script: { content: written, version: "v7" } });
+  const fake = await withTools(t, { get_project_script: () => answer });
+  const p = provider(fake);
+  assert.equal(await p.projectScript("ws-1", "proj-1"), written.replace(TOKEN, "[redacted]"));
+  assert.deepEqual(fake.calls("get_project_script"), [{ workspace_id: "ws-1", project_id: "proj-1", view: "content" }]);
+  assert.equal(await p.projectScript("ws-1", "proj-1", 6), "第一章　風起");
+  // The other places the text may be; an answer with none is no script — nothing stands in for it.
+  for (const [output, expected] of [
+    [{ script: { text: "a" } }, "a"],
+    [{ content: "b" }, "b"],
+    [{ text: "c" }, "c"],
+    [{ script: { length: 9, version: "v1" } }, ""],
+    [{ script: { content: 7 } }, ""],
+  ] as [Record<string, unknown>, string][]) {
+    answer = structured(output);
+    assert.equal(await p.projectScript("ws-1", "proj-1"), expected, JSON.stringify(output));
+  }
+  answer = refusal("no script");
+  await assert.rejects(p.projectScript("ws-1", "proj-1"), (err: Error) => err.message === "higgsfield-mcp: get_project_script (content) was refused: no script ([redacted])");
+  assert.equal(fake.calls("update_project_script").length + fake.calls("generate_video").length + fake.calls("generate_video_batch").length, 0, "reading changes and generates nothing");
+});
+
+test("brief 028, submitBatch: a render's requests go out as one generate_video_batch — { requests: [{ index, params }] }, each with the project's folder_id in params", async (t) => {
+  const fake = await withTools(t, {
+    generate_video_batch: (args: { requests: { index: number }[] }) => structured({ jobs: args.requests.map(({ index }) => ({ index, job_id: `job-${index + 1}`, status: "pending" })) }),
+  });
+  const jobs = await provider(fake).submitBatch([
+    { model: "auto", prompt: "風起", providerOptions: { folder_id: "folder-1" } },
+    { model: "auto", prompt: "夜雨", providerOptions: { folder_id: "folder-1" } },
+  ]);
+  assert.deepEqual(fake.calls("generate_video_batch"), [
+    {
+      requests: [
+        { index: 0, params: { model: "auto", prompt: "風起", duration: 5, aspect_ratio: "16:9", folder_id: "folder-1" } },
+        { index: 1, params: { model: "auto", prompt: "夜雨", duration: 5, aspect_ratio: "16:9", folder_id: "folder-1" } },
+      ],
+    },
+  ]);
+  assert.deepEqual(jobs.map(({ jobId, status }) => [jobId, status]), [["job-1", "queued"], ["job-2", "queued"]]);
+});
+
 test("these tests never left this machine", () => {
   assert.deepEqual(LEFT_THE_MACHINE, []);
 });

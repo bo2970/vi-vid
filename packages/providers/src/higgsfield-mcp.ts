@@ -44,6 +44,15 @@ const MAX_BREAKDOWN_CHARACTERS = 100;
 const MAX_BREAKDOWN_EPISODES = 500;
 const MAX_BREAKDOWN_NAME_CHARS = 200;
 const MAX_BREAKDOWN_DESCRIPTION_CHARS = 2000;
+/** What is kept of the text an episode of a breakdown carries about itself (`renderMaterial()`), and of a script read back (`projectScript()`). A cap of this adapter's own. */
+const MAX_EPISODE_TEXT_CHARS = 60_000;
+/**
+ * Where an episode of a breakdown may say what happens in it, most likely first (`renderMaterial()`).
+ * NOT VERIFIED against a live answer: the owner's tool list names `key`, `ordinal` and `title` and
+ * nothing more. A field that is not there is simply not read; which fields an episode did carry is
+ * reported by name (`episodeFields`), so the first live run shows what there is.
+ */
+const EPISODE_TEXT_FIELDS: readonly string[] = ["summary", "synopsis", "description", "brief", "logline", "outline", "content", "text", "script"];
 
 /**
  * How the tools besides `generate_video` and `jobs_wait` are called — the one place their
@@ -100,7 +109,7 @@ const TOOL_ARGUMENTS = {
 /** What `update_project_script` is asked to do with a project's script. */
 type ScriptAction = { type: "write"; content: string } | { type: "start_breakdown" } | { type: "apply"; breakdown_id: string };
 /** What `get_project_script` is asked to show. */
-type ScriptView = "state" | "breakdown" | "apply_preview";
+type ScriptView = "state" | "content" | "breakdown" | "apply_preview";
 
 /** `jobs_wait` statuses of a job that has not started. */
 const QUEUED_STATUSES: readonly string[] = ["pending", "waiting", "queued"];
@@ -210,6 +219,32 @@ export interface HiggsfieldMcpBreakdown {
   error?: string;
 }
 
+/** One episode of a breakdown as a render reads it (brief 028): what the breakdown lists, and the episode's own words about itself. */
+export interface HiggsfieldMcpRenderEpisode extends HiggsfieldMcpBreakdownEpisode {
+  /** What the episode entry itself says happens in it — the first of `EPISODE_TEXT_FIELDS` it carries as a text. `""` when it carries none. */
+  text: string;
+}
+
+/**
+ * What a render of a Studio project is made from (brief 028): Higgsfield's own breakdown — its
+ * characters and episodes — whether it was applied, and the folder the project's generations go
+ * to when the state names one. Nothing of it is this adapter's.
+ */
+export interface HiggsfieldMcpRenderMaterial {
+  /** The breakdown the material was read from. */
+  breakdownId: string;
+  /** Its status, in the tool's own word. */
+  status: string;
+  characters: HiggsfieldMcpBreakdownCharacter[];
+  episodes: HiggsfieldMcpRenderEpisode[];
+  /** The names of the fields the episode entries carry — never their values. What a first live run shows of the answer's shape. */
+  episodeFields: string[];
+  /** Whether the state shows the breakdown applied (`links`), as `appliedState()` reads it. */
+  applied: HiggsfieldMcpAppliedState;
+  /** `default_folder_id` of the state, when it names one. */
+  defaultFolderId?: string;
+}
+
 /** What every request of a session carries besides the token. */
 type SessionHeaders = Record<string, string>;
 
@@ -253,7 +288,8 @@ class NoAnswer extends Error {}
  *   The Studio methods (brief 027) call four more: `selectedWorkspace()` `list_workspaces`,
  *   `createStudioProject()` `create_project`, `writeProjectScript()`, `startBreakdown()` and
  *   `applyBreakdown()` `update_project_script`, `projectBreakdown()` and `applyPreview()`
- *   `get_project_script`. No other tool is ever called.
+ *   `get_project_script`. `renderMaterial()` and `projectScript()` (brief 028) read through `get_project_script` too.
+ *   No other tool is ever called.
  * - **Auth**: `Authorization: Bearer <token>` on the MCP requests only — never on the download
  *   of the finished clip, and never to a redirect (none is followed). The token is not part of
  *   `Job.raw`, and is cut out of every error message and job error this adapter produces.
@@ -913,6 +949,69 @@ export class HiggsfieldMcpProvider implements VideoProvider {
     const elements = Object.keys(asRecord(links?.elements) ?? {}).length;
     const canUndo = links?.can_undo === true;
     return { applied: episodes > 0 || elements > 0 || canUndo, episodes, elements, canUndo };
+  }
+
+  /**
+   * Not part of the contract (brief 028): what a render of the project is made from. Read-only —
+   * nothing is started, applied, generated or bought:
+   * - `get_project_script` with `view: "state"`: the breakdown (characters, episodes), the links
+   *   an apply left, and `default_folder_id` when the state names it;
+   * - only when that answer holds no episodes for the breakdown that was asked about: the same
+   *   tool with `view: "breakdown"` and its id — the call `projectBreakdown()` makes.
+   * The script itself is not read here (`projectScript()`). Throws when the tool refuses or
+   * answers with nothing to read.
+   */
+  async renderMaterial(workspaceId: string, projectId: string, breakdownId: string): Promise<HiggsfieldMcpRenderMaterial> {
+    if (!isId(breakdownId)) {
+      throw new Error("higgsfield-mcp: the breakdown id is not a usable id");
+    }
+    const { token, output: state } = await this.#scriptView(workspaceId, projectId, "state");
+    const links = asRecord(state.links);
+    const linkedEpisodes = Object.keys(asRecord(links?.episodes) ?? {}).length;
+    const linkedElements = Object.keys(asRecord(links?.elements) ?? {}).length;
+    const canUndo = links?.can_undo === true;
+    const applied: HiggsfieldMcpAppliedState = { applied: linkedEpisodes > 0 || linkedElements > 0 || canUndo, episodes: linkedEpisodes, elements: linkedElements, canUndo };
+    const folder = [state.default_folder_id, asRecord(state.project)?.default_folder_id].find((value) => isId(value));
+
+    let source = state;
+    const ofState = asRecord(state.breakdown);
+    const sameBreakdown = ofState !== undefined && (typeof ofState.id !== "string" || ofState.id === breakdownId);
+    if (!sameBreakdown || !Array.isArray(ofState.episodes) || ofState.episodes.length === 0) {
+      // The state does not list the episodes of this breakdown: ask for the breakdown itself, as the status poll does.
+      source = (await this.#scriptView(workspaceId, projectId, "breakdown", breakdownId)).output;
+    }
+    const breakdown = breakdownOf(source, token, breakdownId);
+    const raw = asRecord(source.breakdown);
+    const entries = (Array.isArray(raw?.episodes) ? raw.episodes : []).map(asRecord);
+    const episodeFields = [...new Set(entries.flatMap((entry) => Object.keys(entry ?? {})))].filter((name) => /^[\w.-]{1,60}$/.test(name)).slice(0, 40);
+    // `breakdownOf` leaves out an entry with neither key nor title; the same rule here keeps the two lists in step.
+    const texts = entries
+      .filter((entry) => breakdownText(typeof entry?.key === "number" ? String(entry.key) : entry?.key, token, MAX_BREAKDOWN_NAME_CHARS) !== "" || breakdownText(entry?.title, token, MAX_BREAKDOWN_NAME_CHARS) !== "")
+      .map((entry) => EPISODE_TEXT_FIELDS.map((field) => breakdownText(entry?.[field], token, MAX_EPISODE_TEXT_CHARS)).find((value) => value !== "") ?? "");
+    const episodes: HiggsfieldMcpRenderEpisode[] = breakdown.episodes.map((episode, at) => ({ ...episode, text: texts[at] ?? "" }));
+
+    return {
+      breakdownId: breakdown.id === "" ? breakdownId : breakdown.id,
+      status: breakdown.status,
+      characters: breakdown.characters,
+      episodes,
+      episodeFields,
+      applied,
+      ...(isId(folder) ? { defaultFolderId: folder } : {}),
+    };
+  }
+
+  /**
+   * Not part of the contract (brief 028): the script a project holds, as it was written —
+   * `get_project_script` with `view: "content"`, read where `studioState()` reads it
+   * (`script.content`, else `script.text`, `content`, `text`). One read-only call. Resolves to at
+   * most `maxChars` characters from its start, and to `""` when the answer holds no text.
+   */
+  async projectScript(workspaceId: string, projectId: string, maxChars: number = MAX_EPISODE_TEXT_CHARS): Promise<string> {
+    const { token, output } = await this.#scriptView(workspaceId, projectId, "content");
+    const holder = asRecord(output.script) ?? output;
+    const written = [holder.content, holder.text, output.content, output.text].find((value) => typeof value === "string" && value !== "");
+    return typeof written === "string" ? redact(written, token).slice(0, Math.max(0, Math.floor(maxChars))) : "";
   }
 
   /**
