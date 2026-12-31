@@ -232,6 +232,17 @@ on this machine; `403` to anyone else, `401 {"error": "請先登入 Higgsfield"}
   /studio/render?project=<id>` → the same shape, after asking Higgsfield once about every clip
   that has not ended (`status`: `running`, then `done` when at least one clip has a `url`, else
   `failed`). A `url` is a plain `https` address of Higgsfield's, or it is not there.
+- `POST /studio/render/stitch` `{projectId, breakdownId}` (brief 030 — see "One film of the
+  clips" below) → `200 {status: "done", videoUrl, bytes, clips}`: the clips of that render that
+  succeeded, downloaded in episode order and concatenated with ffmpeg on this machine.
+  `videoUrl` is this server's own `/studio/render/video?project=<id>&breakdown=<id>` — never an
+  address of Higgsfield's. `409` unless the project has a render of that breakdown whose every
+  clip has ended and at least two succeeded; `409` with `code: "ffmpeg_missing"` when there is
+  no `ffmpeg` on the `PATH`; `502` when a clip cannot be downloaded (it names the episode) or
+  ffmpeg fails. **It spends nothing**: no tool of Higgsfield's is called; asked again it answers
+  the film it holds (`resumed: true`). `GET /studio/render/video?project=<id>&breakdown=<id>` →
+  the film from memory, `video/mp4` with a file name (`&download=1` → as an attachment); `409`
+  when none is held for that breakdown. Both are account routes, like the rest of `/studio/*`.
 - `GET /studio/projects` → `{projects: [{projectId, name, studioUrl, defaultFolderId}]}`: the
   account's Studio projects, read with `list_projects` — nothing else is called. `defaultFolderId`
   (brief 029 — see "A loaded project" below) is the entry's `default_folder_id` when it is a
@@ -270,12 +281,22 @@ Local models and memory (brief 014 — see "Zero keys" below):
 | `LLM_UNLOAD_KIND` | `ollama` | `ollama`: `GET /api/ps`, then `POST /api/generate {model, keep_alive: 0}` per loaded model, then `/api/ps` again until it is empty. `post`: one `POST` to `LLM_UNLOAD_URL` with `LLM_UNLOAD_BODY` (JSON, default `{}`); 2xx counts as unloaded — for llama.cpp's router mode or a script of your own |
 | `LLM_TIMEOUT_SEC` | `120`, local `600` | how long `/split` waits for the LLM. Above 300 it only takes effect for a plain-`http` LLM on this machine: any other goes through Node's `fetch`, which gives up after 300 s without response headers |
 
-Stitching needs **ffmpeg** on the `PATH` (e.g. `brew install ffmpeg`); without it
-`POST /batches/{id}/stitch` answers `501`. Nothing else needs it — the tests that use the real
-ffmpeg skip themselves when it is missing.
+Stitching needs **ffmpeg** on the `PATH` of the machine the server runs on (e.g.
+`brew install ffmpeg`; it is not bundled and not a Node dependency). Without it
+`POST /studio/render/stitch` — what the panel's one button ends with since brief 030 — answers
+`409` with `code: "ffmpeg_missing"` and the panel says so, leaving the clips playable one by
+one; `POST /batches/{id}/stitch` answers `501`. Nothing else needs it — the tests that use the
+real ffmpeg skip themselves when it is missing.
 
 ## `apps/extension`
 
+> **Since brief 030 (2026-12-31) a press ends with one film.** When the clips of 「一鍵產出影片」
+> have ended and two or more succeeded, the panel asks the server to stitch them in episode
+> order and shows that one MP4 first — a player and 「下載合併影片」 — with the clips' own rows
+> folded under it (「個別影片」). The owner's question: 「分開生成後沒有合併嗎？」. **The server's
+> machine needs `ffmpeg` on its `PATH`**; without it the panel says so and the clips stay as
+> they were. See "One film of the clips (brief 030)".
+>
 > **Since brief 029 (2026-12-31) the one button also renders a project that was loaded.**
 > 進階 → 其他專案… → 載入這個專案, then 「一鍵產出影片」: that project's breakdown is applied (once)
 > and its clips are generated — no new project, no text sent. The owner's question:
@@ -1410,6 +1431,134 @@ project from the text instead:**
   time to check it. So it is the last resort: it never replaces the folder `create_project`
   answered, and Higgsfield's state is used first when it names one. A wrong id can only name
   a folder Higgsfield accepts for the account that is logged in.
+
+## One film of the clips (brief 030)
+
+**When the clips of 「一鍵產出影片」 have ended, the panel asks the server to put the ones that
+succeeded together, in episode order, and shows that one MP4 first: a player and
+「下載合併影片」.** The owner asked 「分開生成後沒有合併嗎？」 — until now a press ended with up
+to twelve separate clips. No button was added: the merge follows the press on its own.
+
+> **The stitch itself is real and was run here; the clips it was run on were not Higgsfield's.**
+> The route was run with the real ffmpeg on two clips made on this machine
+> (`apps/server/test/studio.test.ts`, skipped where there is no ffmpeg), and the panel was run
+> in a real Chrome against a stub server that served a film stitched by `stitchClips()`
+> (`docs/briefs/030-stitched-render-report.md`). **No clip of a real Higgsfield render has been
+> downloaded or stitched by this code** — see "Not verified" below.
+
+### What you need
+
+**`ffmpeg` on the `PATH` of the machine the ViVid server runs on** — `brew install ffmpeg` on
+macOS, `sudo apt install ffmpeg` on Debian/Ubuntu; on Windows, any build that puts
+`ffmpeg.exe` on the `PATH`. It is not bundled with ViVid and it is not a Node dependency. Check with `ffmpeg -version` in the
+terminal the server is started from. Without it nothing breaks: the press still makes its
+clips, the panel says 「沒有合併成一支影片：server 那台電腦找不到 ffmpeg…」, and every clip can be
+played and downloaded on its own as before.
+
+Install it **before** the press when you can. After a failed merge, installing ffmpeg and
+reopening the panel merges the same clips (nothing is generated again) — but only while the
+server is still running: if the server has to be restarted to see the new `PATH`, it forgets
+the clips it was following (they are still in the project's folder at Higgsfield), and that
+press can only be downloaded clip by clip.
+
+### What happens
+
+1. The press runs as before (briefs 028/029) until every clip has ended.
+2. With **two or more** clips that succeeded, the status line keeps its `5/5 完成（…）` and adds
+   「正在合併…」 under it. The panel sends `POST /studio/render/stitch {projectId, breakdownId}`
+   — once per press, and once when a panel is reopened on clips that are done.
+3. The server downloads the succeeded clips **in episode order** (by the episode's number,
+   then by its place in Higgsfield's list), each with a bare `GET` — no `Authorization`, no
+   header at all, redirects followed only to `https` — and concatenates them with ffmpeg:
+   a stream copy first, a re-encode (`libx264` + `aac`) when the clips cannot be copied
+   together. A clip that failed, or finished at an address the panel is not shown, is left out.
+4. The film is kept **in the server's memory**, on the project, and served at
+   `GET /studio/render/video?project=<id>&breakdown=<id>`. The panel reads it whole and shows
+   it from those bytes: one player and 「下載合併影片」 (saved as `vivid-<project id>.mp4`). The
+   clips' own rows — each still with its player and its link — are folded under it as
+   「個別影片（N 支）」.
+
+With **one** clip that succeeded nothing is merged: that clip is the film, shown as before.
+
+### When it cannot be merged
+
+The line of the finished press stays (`5/5 完成（…）` — the clips were made), and under it:
+「沒有合併成一支影片：」 with the reason, 「下面每一支影片還是可以個別播放和下載」, and that
+reopening the panel tries again without generating anything. No player and no link is shown
+for a film that does not exist — the panel only ever shows a film from bytes it has read.
+
+| What went wrong | Server answers | The panel says |
+| --- | --- | --- |
+| No `ffmpeg` on the server's `PATH` | `409`, `code: "ffmpeg_missing"` | that ffmpeg is missing, and how to install it |
+| A clip's address expired or was refused | `502`, names the episode and the HTTP status | the server's reason |
+| A clip's download does not answer within 2 minutes | `502`, `no answer within 120 s` | the server's reason |
+| What was downloaded is not an MP4 file (a web page, a playlist) | `502`, `what was downloaded is not an MP4 file` | the server's reason |
+| A clip larger than 256 MB, or clips of more than 1 GB together | `502`, with the sizes | the server's reason |
+| A clip that begins as an MP4 but cannot be read (a download cut short) | `502`, the end of ffmpeg's own error — it names the clip by its place in the film (`clip-001.mp4` is the second) | the server's reason |
+| ffmpeg ran and failed (copy and re-encode) | `502`, the end of ffmpeg's own error | the server's reason |
+| A server older than brief 030 | `404` | `not found` |
+
+A download that stalls on this machine is usually **LuLu** asking whether `node` may reach
+Higgsfield's CDN: answer the prompt and reopen the panel.
+
+### What it does not do
+
+- **It spends nothing.** Stitching calls no tool of Higgsfield's: no clip is generated, polled,
+  applied or bought by it, however often it is asked. Asked again for a film it holds, the
+  server answers that film (`resumed: true`) and downloads nothing.
+- **No address of anyone else's is ever shown as the film.** The server's answer names its own
+  route; the panel builds that route from the project and breakdown ids itself and refuses an
+  answer that names any other address.
+- **No token goes to the CDN**, and none is in any answer or log line (the log has the path,
+  never the query).
+- **Nothing but an MP4 file is handed to ffmpeg.** ffmpeg goes by what a file holds, not by
+  its name; a download that does not begin as an MP4 does (a first box named `ftyp`, of a size
+  such a box has, followed by another box) is refused before ffmpeg sees it, so a playlist or
+  a script cannot send ffmpeg to other files or hosts. And ffmpeg itself is run with
+  `-protocol_whitelist file -format_whitelist concat,mov,mp4,m4a,3gp,3g2,mj2`: it opens local
+  files only and reads them as MP4 only, whatever a file was made to look like.
+- **No film of fewer clips than it says.** ffmpeg left to itself skips a clip it cannot open,
+  exits 0 and leaves a film of the others; the stitch runs it with `-xerror`, so a clip that
+  cannot be read ends the stitch with an error and no film is kept (run with the real ffmpeg
+  on a clip cut short, `apps/server/test/studio.test.ts`).
+- **Nothing is written to disk to stay.** ffmpeg works in a temporary directory that is
+  removed afterwards; the film lives in memory.
+
+### Limits
+
+- **The film is gone with the server's memory**: a logout, a new login, a restart — or a new
+  render of the same project (a breakdown analysed again) — discards it. The server keeps the
+  last **3** films over all projects; an older one is stitched again when it is asked for.
+  The downloaded file is yours.
+- **Whole clips, hard cuts.** No transitions, no narration, no subtitles, no trimming: the
+  clips are joined end to end as Higgsfield made them.
+- **The panel holds the whole film in memory** to play and save it — as large as its clips
+  together; how large that is for a real render is not known yet.
+- **The button waits while the film is being made** (downloads, then ffmpeg — up to 3 minutes
+  per ffmpeg attempt before it is given up on).
+
+### Not verified
+
+- **Against a live account, nothing of this brief.** Whether a real render's `result_url`s can
+  be downloaded by the server minutes after the clips finish (they may be signed and expire),
+  and whether Higgsfield's clips share codec and parameters so that the fast stream copy
+  works — or the slower re-encode is taken — is not known. To see it: finish a real press with
+  two or more clips and read the status line; `POST /studio/render/stitch` in the server's log
+  says `200`, `409` or `502`.
+- **That a real clip begins with an `ftyp` box**, which the server requires before ffmpeg sees
+  a download. Every MP4 written by a current encoder does; no clip of Higgsfield's was looked
+  at here. If one does not, the merge is refused with 「what was downloaded is not an MP4
+  file」 and the clips stay as they were.
+- **How large a real film is**, and so how much memory three of them take — and whether the
+  limits (256 MB a clip, 1 GB a film) are generous enough. A clip's size is only known once
+  the server has read it whole: a download that never ends is given up on after 2 minutes,
+  but is not cut off (that needs a change in the provider adapter's `fetch()`).
+- **A clip that is damaged but still readable to its end** — one ffmpeg reads without an
+  error. `-xerror` catches a clip that cannot be opened or breaks off; the film's length is not
+  measured against its clips afterwards (that would take `ffprobe`).
+- **An ffmpeg older than the one run here** (9.0.2). `-xerror` and the two whitelists have been
+  in ffmpeg for years, but no older build was tried.
+- **Windows.** The route uses `ffmpeg` from the `PATH` through `execFile`; only macOS was run.
 
 ## Zero keys: everything on one DGX Spark
 

@@ -3,6 +3,70 @@
 Product and design calls for ViVid, newest first. The owner makes these calls; agents record
 them here so briefs can cite them.
 
+## 2026-12-31 — A one-click render ends with one stitched MP4 (brief 030)
+
+Owner question, verbatim: 「分開生成後沒有合併嗎？」. The orchestrator froze the fewest-buttons
+answer in the brief:
+
+- **After a one-click render finishes, the panel asks the server to stitch the succeeded clips,
+  in episode order, into one MP4 — on its own, with no new button** — and shows that one player
+  and 「下載合併影片」 first. The per-clip list stays, secondary.
+- **A failed stitch is an honest message**: ffmpeg missing, an expired clip address, a refused
+  download. The clips stay playable and downloadable one by one. **A merged link that does not
+  exist is never shown.**
+- **`ffmpeg` comes from the `PATH` of the server's machine.** It is not bundled and no Node
+  dependency is added; `FfmpegMissingError` is a normal, explained outcome.
+- **The film is the server's own**: `POST /studio/render/stitch` answers
+  `/studio/render/video?project=…&breakdown=…`, served from memory, account-only like every
+  `/studio/*` route. Never a CDN address as the merged result; no token in a request or an answer.
+- **Stitching spends nothing and regenerates nothing**; a new render discards the old film.
+- **`stitch.ts` is reused as it is; the provider contract is unchanged; no live MCP call.**
+
+Calls made by the coding agent where the brief was silent — the owner may overrule any of them:
+
+- **One clip is not stitched.** The brief allowed either. With a single succeeded clip the panel
+  asks for nothing and the server refuses (`409`): that clip is already the film, and a machine
+  without ffmpeg would otherwise show a merge failure about a press that needs no merge.
+- **"Episode order" is the episode's number, then its place in Higgsfield's list.** The two are
+  the same whenever Higgsfield lists its episodes in order; when it does not, the film follows
+  the numbers while the rows in the panel stay in the list's order.
+- **The per-clip rows are folded, not moved under 進階.** They are built by the panel into a
+  closed 「個別影片（N 支）」 fold once the film is shown. `app.html` gains one empty box
+  (`#oneClickMerged`) and nothing else: still one fold and no player in the markup. While the
+  clips are being made, and whenever there is no film, the rows are shown as before.
+- **The panel plays and saves the film from bytes it read, not from the server's address.** It
+  fetches `/studio/render/video` and shows a `blob:` of its own. So a player and a link exist
+  only for a film that exists — and the film's request is one the account routes' guard is
+  known to serve (Chrome sends an extension page's `GET` without an `Origin`, as
+  `Sec-Fetch-Site: none`; a `<video src>` or a download link pointed at the route would be a
+  different kind of request, which was not tried).
+- **No ffmpeg is `409` with `code: "ffmpeg_missing"`**, not the `501` of the dormant
+  `/batches/{id}/stitch`: the brief names 409/502, and the code lets the panel explain it in
+  its own words without reading the server's sentence.
+- **A stitch that failed is not remembered**: asking again tries again (ffmpeg was installed, a
+  firewall prompt was answered). Reopening the panel is how the owner asks again.
+- **Limits added where memory or waiting had none** (`stitchLimits`): the server keeps the last
+  3 films over all projects, gives one clip 2 minutes to download before it gives up on the
+  film — on this machine a stalled download is LuLu's prompt — and takes no clip over 256 MB
+  and no film over 1 GB.
+- **Only an MP4 file is handed to ffmpeg.** A download must begin with an `ftyp` box; anything
+  else is refused before ffmpeg sees it. ffmpeg decides what a file is by its content, and a
+  text it took for a playlist would send it to other files or hosts. Raised by the automated
+  security review of this brief's diff; `stitch.ts` itself is unchanged, as the brief asks.
+  For the same reason ffmpeg is run with `-protocol_whitelist file` and
+  `-format_whitelist concat,mov,mp4,m4a,3gp,3g2,mj2` for this route.
+- **ffmpeg is run with `-xerror` for this route.** Found with the real ffmpeg (9.0.2): the
+  concat demuxer skips a clip it cannot open, exits 0, and leaves a film of the others — which
+  the server answered as the film of all (`clips: 2` for a film of one). That is the merged
+  link that does not exist in another form, so a clip that cannot be read now ends the stitch.
+  The three flags are put in front of what `stitchClips` asks for by wrapping the runner in
+  `server.ts`; `stitch.ts` is unchanged, and so the dormant `/batches/{id}/stitch` still runs
+  ffmpeg without them — for the owner to decide (see the report).
+- **Two requests for the same film at once are one stitch**: the second waits for the first.
+- **The copy of the one button's note is unchanged.** It still says the clips play and download
+  below, which is true; it does not mention the merge. An existing test forbids the word 合併
+  anywhere in `app.html` (it guarded the removal of the old batch UI) and was left as it is.
+
 ## 2026-12-31 — A loaded Studio project is what the one button renders (brief 029)
 
 Owner question, verbatim: 「為啥不能載入專案生成」. The owner did not answer the choice prompt; the
