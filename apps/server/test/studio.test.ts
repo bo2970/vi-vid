@@ -1787,8 +1787,15 @@ test("brief 029, the server keeps track of at most 20 Studio projects when they 
 // the real one, on clips made here, and skips itself where there is none.
 
 const HAS_FFMPEG = ["ffmpeg", "ffprobe"].every((tool) => spawnSync(tool, ["-version"]).status === 0);
-/** A clip for these tests: it begins as an MP4 file does — a first box named `ftyp` — and the rest is `label`, so a film says which clips it is made of, in which order. */
-const bytesOfText = (label: string): Uint8Array => Buffer.concat([Buffer.from([0, 0, 0, 16]), Buffer.from("ftypisom\0\0\0\0", "latin1"), Buffer.from(label, "utf8")]);
+const FTYP = Buffer.concat([Buffer.from([0, 0, 0, 16]), Buffer.from("ftypisom\0\0\0\0", "latin1")]);
+/** A clip for these tests: it begins as an MP4 file does — a box named `ftyp`, then another (`free`) — and what that one holds is `label`, so a film says which clips it is made of, in which order. */
+const bytesOfText = (label: string): Uint8Array => {
+  const held = Buffer.from(label, "utf8");
+  const header = Buffer.alloc(8);
+  header.writeUInt32BE(8 + held.byteLength, 0);
+  header.write("free", 4, "latin1");
+  return Buffer.concat([FTYP, header, held]);
+};
 /** What `glue` makes of the clips `labels`, read as text. */
 const filmOf = (...labels: string[]): string => Buffer.concat(labels.map(bytesOfText)).toString("utf8");
 
@@ -2006,8 +2013,22 @@ test("brief 030, a stitch that cannot be made says why and keeps nothing: a clip
   assert.equal(stalled.status, 502);
   assert.deepEqual(stalled.json, { error: `nothing was stitched — the clip of episode 2 could not be downloaded (no answer within 0.005 s); ${KEPT}`, episode: 2 });
   // What comes back is not a video: a playlist, which ffmpeg would read and follow to other files and hosts; a web page; an MP4 cut short.
-  for (const notMp4 of ["#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:1.0,\nfile:///etc/passwd\n#EXT-X-ENDLIST\n", "ffconcat version 1.0\nfile /etc/passwd\n", "<!doctype html><title>Access denied</title>", "\0\0\0\u0010ftyp"]) {
-    cdn.files[urls[1]] = new TextEncoder().encode(notMp4);
+  // …or one that only begins with the four letters: a first box and nothing after, a first box and then a playlist, a first box said to be longer than the file, or of a size no such box has.
+  const first = FTYP.toString("latin1");
+  const notMp4s = [
+    "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:1.0,\nfile:///etc/passwd\n#EXT-X-ENDLIST\n",
+    "ffconcat version 1.0\nfile /etc/passwd\n",
+    "<!doctype html><title>Access denied</title>",
+    "\0\0\0\u0010ftyp",
+    first,
+    `${first}#EXTM3U\n#EXTINF:1.0,\nfile:///etc/passwd\n`,
+    `${first}\0\0\0\u0004free`,
+    `\0\0\u0001\0ftypisom\0\0\0\0\0\0\0\u0008free`,
+    `\0\0\0\u0011ftypisom\0\0\0\0!\0\0\0\u0008free`,
+    `\0\0\0\u000cftypisom\0\0\0\u0008free\0\0\0\u0008free`,
+  ];
+  for (const notMp4 of notMp4s) {
+    cdn.files[urls[1]] = Buffer.from(notMp4, "latin1");
     const refusedFile = await stitchOf(h, body);
     assert.equal(refusedFile.status, 502, notMp4.slice(0, 12));
     assert.deepEqual(refusedFile.json, { error: `nothing was stitched — the clip of episode 2 could not be downloaded (what was downloaded is not an MP4 file); ${KEPT}`, episode: 2 });
@@ -2258,6 +2279,81 @@ test("brief 030, with the real ffmpeg: two clips made here, served by the stand-
   const probe = await run("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", out]);
   const seconds = Number(probe.stdout.trim());
   assert.ok(seconds > 1.8 && seconds < 2.3, `the film lasts ${seconds} s`);
+});
+
+test("brief 030, with the real ffmpeg: a clip that begins as an MP4 but cannot be read is no film of the others — ffmpeg left to itself skips it and exits 0", async (t) => {
+  if (!HAS_FFMPEG) {
+    return t.skip("ffmpeg/ffprobe not installed");
+  }
+  const run = promisify(execFile);
+  const dir = await mkdtemp(path.join(os.tmpdir(), "vivid-studio-stitch-test-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const fake = await fakeHiggsfield(t);
+  const cdn = cdnOf();
+  const h = await start(t, fake, { mcp: { fetch: cdn.fetch } });
+  await login(h);
+  const body = await readyProject(h, fake);
+  const started = await h.call("POST", "/studio/render", body, { Origin: EXTENSION });
+  const clips: Uint8Array[] = [];
+  for (const color of ["red", "blue"]) {
+    const file = path.join(dir, `${color}.mp4`);
+    await run("ffmpeg", ["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", `color=c=${color}:s=160x120:r=10:d=1`, "-pix_fmt", "yuv420p", file]);
+    clips.push(new Uint8Array(await readFile(file)));
+  }
+  const urls = [`${CDN}/red.mp4`, `${CDN}/blue.mp4`];
+  cdn.files[urls[0]] = clips[0];
+  // The second download stopped early: its first boxes are there (`ftyp`, the start of the next), the film itself is not.
+  cdn.files[urls[1]] = clips[1].subarray(0, 64);
+  await endRender(h, fake, body.projectId, started.json, urls);
+  const cut = await stitchOf(h, body);
+  assert.equal(cut.status, 502, `a film of one clip was answered as the film of two: ${cut.text}`);
+  assert.match(cut.json.error, /^nothing was stitched — ffmpeg exited with code \d+: .*; the clips are as they were: each can still be played and downloaded on its own$/s);
+  assert.match(cut.json.error, /Impossible to open 'clip-001\.mp4'/, "the clip is said by its place in the film");
+  assert.equal(cut.text.includes(os.tmpdir()) || cut.text.includes("vivid-stitch-"), false, "no path of this machine in the answer");
+  assert.equal((await download(h, videoPath(body.projectId, body.breakdownId))).status, 409);
+  // Cut in the middle instead: the same.
+  cdn.files[urls[1]] = clips[1].subarray(0, Math.floor(clips[1].byteLength / 2));
+  assert.equal((await stitchOf(h, body)).status, 502);
+  assert.equal((await download(h, videoPath(body.projectId, body.breakdownId))).status, 409);
+  // Whole again: the film of both.
+  cdn.files[urls[1]] = clips[1];
+  const whole = await stitchOf(h, body);
+  assert.equal(whole.status, 200, whole.text);
+  assert.equal(whole.json.clips, 2);
+});
+
+test("brief 030, ffmpeg is told to stop at the first error, to open local files only and to read them as MP4 only — on the copy and on the re-encode", async (t) => {
+  const fake = await fakeHiggsfield(t);
+  const cdn = cdnOf();
+  const ran: string[][] = [];
+  const h = await start(t, fake, {
+    mcp: { fetch: cdn.fetch },
+    ffmpeg: async (args) => {
+      ran.push(args);
+      // The copy fails, as it does for clips that differ: the re-encode is held to the same.
+      if (ran.length === 1) {
+        throw new FfmpegError("ffmpeg exited with code 1");
+      }
+      return glue(args);
+    },
+  });
+  await login(h);
+  const body = await readyProject(h, fake);
+  const started = await h.call("POST", "/studio/render", body, { Origin: EXTENSION });
+  const urls = [`${CDN}/a.mp4`, `${CDN}/b.mp4`];
+  cdn.files[urls[0]] = bytesOfText("<a>");
+  cdn.files[urls[1]] = bytesOfText("<b>");
+  await endRender(h, fake, body.projectId, started.json, urls);
+  const stitched = await stitchOf(h, body);
+  assert.equal(stitched.status, 200, stitched.text);
+  assert.equal(ran.length, 2);
+  for (const args of ran) {
+    const input = args.indexOf("-i");
+    assert.deepEqual(args.slice(0, 5), ["-xerror", "-protocol_whitelist", "file", "-format_whitelist", "concat,mov,mp4,m4a,3gp,3g2,mj2"]);
+    assert.ok(input > 4, "the three come before the input they are about");
+    assert.deepEqual(args.slice(5, input), ["-y", "-f", "concat", "-safe", "0"], "the rest is what stitchClips asks for, unchanged");
+  }
+  assert.deepEqual([ran[0].slice(-3, -1), ran[1].slice(-5, -1)], [["-c", "copy"], ["-c:v", "libx264", "-c:a", "aac"]]);
 });
 
 test("brief 027, nothing in this file tried to leave this machine", () => {

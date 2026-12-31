@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 
 import {
   COMFY_MODEL,
@@ -28,7 +28,7 @@ import { MODEL_FAMILIES, ModelLoaderError } from "./model-loader.ts";
 import type { ModelLoader } from "./model-loader.ts";
 import { HIGGSFIELD_MCP_URL, OAuthError, createOAuthClient, isLoopbackAddress } from "./oauth.ts";
 import type { OAuthOptions } from "./oauth.ts";
-import { FfmpegMissingError, stitchClips } from "./stitch.ts";
+import { FfmpegMissingError, runFfmpeg, stitchClips } from "./stitch.ts";
 import type { FfmpegRunner } from "./stitch.ts";
 import { TEST_PAGE } from "./testpage.ts";
 
@@ -400,12 +400,40 @@ function within<T>(work: Promise<T>, ms: number, what: string): Promise<T> {
 }
 
 /**
- * Whether `bytes` begin as an MP4 file does: a first box named `ftyp` (ISO base media file format).
- * What a stitch hands to ffmpeg is held to this — a text that ffmpeg would take for a playlist or
- * a concat script, and follow to other files or hosts, does not begin so.
+ * Whether `bytes` begin as an MP4 file does (ISO base media file format): a first box named `ftyp`
+ * of a size such a box has — its header, a brand, a version and whole brands after, so 16 bytes
+ * at least and a multiple of four — that lies within the file and is followed by the header of
+ * another box. What a stitch hands to ffmpeg is held to this: a text that ffmpeg would take for a
+ * playlist or a concat script, and follow to other files or hosts, does not begin so. It says
+ * nothing of what comes after — whether the film in it can be read is ffmpeg's to find.
  */
 function isMp4(bytes: Uint8Array): boolean {
-  return bytes.byteLength >= 12 && bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70;
+  if (bytes.byteLength < 24 || bytes[4] !== 0x66 || bytes[5] !== 0x74 || bytes[6] !== 0x79 || bytes[7] !== 0x70) {
+    return false;
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const size = view.getUint32(0);
+  if (size < 16 || size % 4 !== 0 || size + 8 > bytes.byteLength) {
+    return false;
+  }
+  // The next box: a size that a box can have (0: to the end of the file; 1: a 64-bit size follows), and a name of four printable characters.
+  const next = view.getUint32(size);
+  const named = [4, 5, 6, 7].every((at) => bytes[size + at] >= 0x20 && bytes[size + at] <= 0x7e);
+  return named && (next === 0 || next === 1 || next >= 8);
+}
+
+/** What ffmpeg is told before its input when it stitches clips that were downloaded (`heldToMp4`). */
+const STITCH_FFMPEG_GUARD = ["-xerror", "-protocol_whitelist", "file", "-format_whitelist", "concat,mov,mp4,m4a,3gp,3g2,mj2"];
+
+/**
+ * `runner`, held to what a stitch of downloaded clips may do. `-xerror`: a clip that cannot be
+ * read ends the run with an error — left to itself ffmpeg skips it, exits 0 and leaves a film of
+ * the others, which would be answered as the film of all. The two whitelists: nothing is opened
+ * but local files, and they are read as the list they are named in or as MP4 and its kin —
+ * whatever else a file may be made to look like, it is not followed to another file or host.
+ */
+function heldToMp4(runner: FfmpegRunner): FfmpegRunner {
+  return (args) => runner([...STITCH_FFMPEG_GUARD, ...args]);
 }
 
 /** `bytes` in MB (2^20), to one decimal place at most. */
@@ -2375,7 +2403,7 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     let workDir: string | undefined;
     try {
       workDir = await mkdtemp(join(os.tmpdir(), "vivid-stitch-"));
-      bytes = await stitchClips(downloaded, workDir, opts.ffmpeg);
+      bytes = await stitchClips(downloaded, workDir, heldToMp4(opts.ffmpeg ?? runFfmpeg));
       if (bytes.byteLength === 0) {
         throw new Error("ffmpeg wrote an empty file");
       }
@@ -2384,7 +2412,9 @@ export function createServer(opts: ServerOptions = {}): http.Server {
         // Not a failure of the clips or of Higgsfield: this machine has no ffmpeg. Said as that, with a word the panel can go by.
         return { status: 409, body: { error: `nothing was stitched — ${err.message}; ${kept}`, code: STITCH_NEEDS_FFMPEG } };
       }
-      return { status: 502, body: { error: `nothing was stitched — ${oauth.redact(errorMessage(err, "stitching failed"))}; ${kept}` } };
+      // What ffmpeg said names its files where they lay: said by their names alone (`clip-001.mp4` is the second clip of the film), not by a folder of this machine that is gone again.
+      const said = oauth.redact(errorMessage(err, "stitching failed"));
+      return { status: 502, body: { error: `nothing was stitched — ${workDir === undefined ? said : said.replaceAll(workDir + sep, "")}; ${kept}` } };
     } finally {
       if (workDir !== undefined) {
         await rm(workDir, { recursive: true, force: true }).catch(() => {});
