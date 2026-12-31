@@ -3,6 +3,79 @@
 Product and design calls for ViVid, newest first. The owner makes these calls; agents record
 them here so briefs can cite them.
 
+## 2026-12-31 — Lazy mode is the default: one button from the text to clips in the panel (brief 028)
+
+Owner decision, verbatim: 「用戶就是要可以在插件裡直接產出，不要這麼多按鈕。要可以直接產出影片，什麼套用分鏡什麼的
+可以放在進階，預設就是懶人模式。還要跳到 studio操作太麻煩了」. Frozen in the brief:
+
+- **Default ② is one button, 「一鍵產出影片」.** One press does the whole chain with no further
+  question: the full text to Higgsfield Studio, wait for its breakdown, apply it, generate the
+  clips, show them in the panel with play and download links.
+- **The press is the owner's approval to apply** (and to spend on the clips). The apply still
+  reads `apply_preview` first, is sent once, and is verified against Higgsfield's state — never
+  repeated blindly.
+- **No jump to Studio in lazy mode.** 在 Studio 開啟, 其他專案, 重新分析, 套用分鏡, 確認套用 and the
+  character / episode lists move into one collapsed `<details id="studioAdvanced">` (進階),
+  closed by default. They keep working. The one button stays visible while 進階 is open.
+- **Progress names the stage** — 建立專案 / Higgsfield analyzing / 套用 / generating / 完成 —
+  with the elapsed time, on the existing 3 s poll and 60-minute cap.
+- **Results are Higgsfield's own https addresses**, validated; the panel never holds a token
+  and never shows an unvalidated URL.
+- **Mechanical splitting is never reintroduced.** No `/split-lazy`, no fixed-length chunks, no
+  1.5B / WebGPU storyboard. The breakdown is Higgsfield's; prompts come from its episodes and
+  characters. If the live tools cannot produce clips without guessing prompts, that is a
+  blocked report — not a button that pretends.
+- **`POST /studio/render` `{projectId, breakdownId}`**, account-only: ≤ 12
+  `generate_video_batch` requests with `params.folder_id` = the project's `default_folder_id`,
+  then `jobs_wait` to terminal. Existing routes, adapters and the OAuth flow are unchanged.
+
+Calls the coding agent made where the brief was silent (the owner may overrule any of them):
+
+- **Two routes, not one long request.** The brief sketches `POST /studio/render` as "submit,
+  then `jobs_wait` to terminal, and answer". A generation takes minutes; one HTTP request held
+  that long gives the panel nothing to show and loses everything when it drops. `POST` starts
+  the clips and answers at once; `GET /studio/render?project=<id>` asks about them, and the
+  panel polls it every 3 s (60-minute cap) — the same pattern as `/studio/status`.
+- **A render is started once per project and breakdown.** A repeat answers the held render
+  (`resumed: true`); a concurrent second request is refused; a refused batch is not resent.
+  To generate again, press the button again: a new project.
+- **What a prompt is made of**: the episode's title, the episode's own text when its entry
+  carries one, and the characters Higgsfield described — whole characters only, in at most half
+  of the room when there is a text. The only added words are the label `Characters:`.
+- **The script is assigned to an episode in one case only: a breakdown of exactly one episode.**
+  With several, nothing in the known tool answer says which part of the script belongs to
+  which episode, so no part is assigned — that would be our own cut. The prompt is then title
+  + characters, and the panel says how many clips were made that way.
+- **Which episode fields are read as its text** (`summary`, `synopsis`, `description`, `brief`,
+  `logline`, `outline`, `content`, `text`, `script`) is a lenient guess at names, harmless when
+  absent; the answer reports the field names the episodes really carried (`episodeFields`) so
+  the first live run settles it.
+- **An episode with neither a title nor a text is not generated**; a breakdown with none that
+  has one is refused (`409`) rather than rendered from character descriptions alone.
+- **More than 12 episodes: the first 12**, in one batch, and the rest counted (`skipped`) and
+  said in the panel — not a second batch nobody approved.
+- **No folder, no render.** `default_folder_id` is remembered from `create_project`; for a
+  project re-registered after a restart it is read from Higgsfield's state if that names it,
+  else the render is refused. Clips are not generated into no folder or a guessed one.
+- **The render does not require the state to show the apply.** The apply is the panel's step
+  before it and fails the press when it fails; the render reports what the state shows
+  (`applied`) but does not block on it — whether the links appear at once after a live apply
+  is not known.
+- **Prompt limit**: the account's own for `auto` (`models_explore`), else 2000 characters.
+- **5 s, 16:9, `auto`** — the adapter's defaults; lazy mode offers no choice.
+- **The step-by-step hand-over button stays, inside 進階.** Without it 套用分鏡 / 確認套用 would
+  have nothing of their own to work on, and every existing test of that path would lose its
+  entry point.
+- **Buttons of 進階 wait while a press runs** — including 重新分析. Simpler and safer than two
+  flows changing one project; the cost is that a stalled analysis holds the press until the cap.
+- **A reopened panel only looks.** If clips were started it follows them again; it never
+  continues an interrupted press (that would apply and spend without a press).
+- **The new code is named "one click", not "lazy"** — `lazy` is the name of the mechanical
+  cut (`/split-lazy`, `LAZY_*`) that existing tests forbid the panel to mention.
+- **`.src` of a `<video>` and `href` of an `<a>` are set from a clip's address** only past
+  `isStudioUrl` (plain https, no credentials). The link opens a tab: `download` is ignored by
+  Chrome for another origin, and the `downloads` permission is not in the manifest.
+
 ## 2026-12-30 — The whole text goes to Higgsfield Studio, and that is the only thing on screen (brief 027)
 
 Owner decision, verbatim: 「複雜的UI也都去掉吧…什麼本機LLM的…用不到的都砍」. ViVid's own storyboards

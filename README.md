@@ -221,6 +221,17 @@ on this machine; `403` to anyone else, `401 {"error": "請先登入 Higgsfield"}
   `confirm: true`, `200 {applied: true, preview, studioUrl}` with it. The project must be one
   this server made under this login (`404` otherwise) and the breakdown the one
   `/studio/status` reported `ready` (`409` otherwise). No text is written to disk.
+- `POST /studio/render` `{projectId, breakdownId}` (brief 028 — see "One click from the text to
+  clips" below) → `201 {projectId, breakdownId, status, clips: [{index, jobId, status, episode,
+  title, promptSource?, url?, error?}], episodes, skipped, episodeFields, applied}`: one clip per
+  episode of Higgsfield's breakdown (at most 12), submitted in one `generate_video_batch` into the
+  project's folder — **this spends credits**. Started once: the same request again answers
+  `200` with the render that is held and `resumed: true`; no other field is taken (`400`), the
+  breakdown must be the one `/studio/status` reported `ready` (`409`), and `409` also when the
+  project's folder is not known or no episode has a title or a text. `GET
+  /studio/render?project=<id>` → the same shape, after asking Higgsfield once about every clip
+  that has not ended (`status`: `running`, then `done` when at least one clip has a `url`, else
+  `failed`). A `url` is a plain `https` address of Higgsfield's, or it is not there.
 
 Local models and memory (brief 014 — see "Zero keys" below):
 
@@ -252,6 +263,12 @@ ffmpeg skip themselves when it is missing.
 
 ## `apps/extension`
 
+> **Since brief 028 (2026-12-31) ② is one button — 「一鍵產出影片」 — and the clips play in the
+> panel.** The owner's call: 「用戶就是要可以在插件裡直接產出，不要這麼多按鈕…預設就是懶人模式。還要跳到
+> studio操作太麻煩了」. What brief 027 put on screen (交給 Higgsfield Studio（全文）, 其他專案, the
+> character and episode lists, 在 Studio 開啟, 套用分鏡 / 確認套用, 重新分析) is all still there,
+> folded into one closed **進階**. See "One click from the text to clips (brief 028)".
+>
 > **Since brief 027 (2026-12-30) the panel has one path: the whole text goes to Higgsfield
 > Studio.** The owner's call: 「複雜的UI也都去掉吧…什麼本機LLM的…用不到的都砍」. `app.html` is now
 > two cards — ① 抓出文本 (unchanged) and ② 製作影片 with one button, 「交給 Higgsfield Studio
@@ -1128,6 +1145,12 @@ working the thumbnail breaks; the media id the server holds is not affected.
 
 ## The whole text to Higgsfield Studio (brief 027)
 
+> **Since brief 028 this is what 進階 holds.** The default of ② is now one button that does
+> all of it and generates the clips as well — "One click from the text to clips (brief 028)",
+> right after this section. What follows describes the step-by-step path as it still works
+> inside 進階; where it says the videos are made only in Studio, read: on this path. (Where it
+> says the panel waits 15 minutes: the wait is 60 minutes now, `STUDIO_WAIT_MS`.)
+
 **One button — 「交給 Higgsfield Studio（全文）」 — hands the whole text, unchanged, to
 Higgsfield's Cinematic Studio. Higgsfield reads all of it and works out the characters and
 the episodes; ViVid shows them and a link. The videos are generated and downloaded in
@@ -1208,6 +1231,90 @@ settings (engine, LLM address, plan drafts) are left, unread.
   project; 在 Studio 開啟 still opens it, 套用分鏡 needs a new hand-over (or do it in Studio).
 - **The preview is shown as Higgsfield returns it**, as an outline of at most 40 lines — its
   shape is not known, so it is not interpreted.
+
+## One click from the text to clips (brief 028)
+
+**② is one button: 「一鍵產出影片」. One press hands the whole text to Higgsfield, waits for its
+breakdown, applies it, generates one clip per episode and shows the clips in the panel — a
+player and a link each. No second question, no trip to Studio.**
+
+> **Never run against Higgsfield, and not in a real Chrome.** Every answer below is a
+> stand-in's (`apps/server/test/studio.test.ts`, the stub DOM of `apps/extension/test/api.test.js`):
+> no project, no breakdown, no clip, no credit. The argument shapes of `generate_video_batch`
+> and `jobs_wait` are the ones the adapter already uses; **what an episode of a real breakdown
+> carries besides `key`, `ordinal` and `title` is not known** — and that decides how much a
+> clip's prompt has to go on. See `docs/briefs/028-lazy-render-report.md`, "Unverified".
+
+**What you do**
+
+1. ⚙ → 「用 Higgsfield 登入」 (once per server start).
+2. ① 抓取全章, or paste the text.
+3. ② **一鍵產出影片**. The line under the button says which of five stages the press is in and
+   how long it has taken:
+   `1/5 建立專案` → `2/5 Higgsfield analyzing` → `3/5 套用` → `4/5 generating` → `5/5 完成`.
+4. The clips appear under it as they are started: each with its episode's number and title and
+   how it stands; a finished one gets a player and 「下載／在新分頁開啟」. A clip that failed
+   says why. Where the press stops, the line names the stage and the reason.
+
+**Pressing the button is the approval** to apply the breakdown and to spend credits on the
+clips: the note above the button says so. Every press makes a new Studio project. While a
+press runs, the button and the buttons of 進階 wait.
+
+**What the server does**, after `/studio/start`, `/studio/status` and `/studio/apply` (brief
+027, unchanged — the apply still reads `apply_preview` first, is sent once, and checks
+Higgsfield's state itself when the outcome is unknown):
+
+- `POST /studio/render` reads Higgsfield's state (`get_project_script`, `view: "state"`; and
+  `view: "breakdown"` when the state does not list the episodes), then writes **one prompt per
+  episode from Higgsfield's own words** — the episode's title, the episode's own text when
+  its entry carries one (`summary`, `synopsis`, `description`, `brief`, `logline`, `outline`,
+  `content`, `text`, `script` — whichever is there), and the characters Higgsfield described.
+  The only words of ViVid's in a prompt are the label `Characters:`.
+- **Nothing is cut into scenes.** No `/split`, no `/split-lazy`, no storyboard model. The
+  script itself is read (`view: "content"`) in one case only: a breakdown of exactly one
+  episode that says nothing of itself — then the whole script is that episode's, and the
+  prompt takes it from its start up to the prompt limit. With several episodes no part of the
+  script is assigned to any of them, because nothing says which part is whose.
+- **An episode with neither a title nor a text gets no clip** and no made-up prompt; if none
+  has one, nothing is generated and the answer names the fields the episodes did carry
+  (`episodeFields`) — that is the "which field is missing" report.
+- The prompt is never longer than the account's limit for `auto` (`models_explore`: `auto`'s
+  own, else the smallest any model reports; 2000 characters when the list says nothing).
+- **One `generate_video_batch`**, at most 12 requests, each `{model: "auto", prompt, duration,
+  aspect_ratio, folder_id}` with `folder_id` = the project's `default_folder_id` (from
+  `create_project`; a project re-registered after a restart has it only if Higgsfield's state
+  names it — otherwise `409`, nothing generated). Episodes beyond the twelfth are not
+  generated and are counted in `skipped`.
+- **Started once.** A repeat of the request returns the render that is held; a second one
+  that arrives while the first is on its way is refused. A batch Higgsfield refused is not
+  sent again on its own.
+- `GET /studio/render?project=<id>` asks `jobs_wait` once per clip that has not ended. A
+  clip's `url` is handed out only when it is a plain `https` address without credentials;
+  anything else makes the clip `failed`. The panel checks the address again before it makes a
+  player or a link of it, and holds no token at any point.
+- The prompts are not kept, logged or answered; the render is in memory with the login.
+
+**進階** (closed by default, the one button stays in sight when it is open): the step-by-step
+path of brief 027 — 交給 Higgsfield Studio（全文）, 其他專案…, the lists of characters and
+episodes, 在 Studio 開啟, 套用分鏡 / 確認套用, 重新分析. The lists are filled by a one-click
+press too, so what Higgsfield made of the text can be read there afterwards.
+
+**Limits**
+
+- **A prompt is only as rich as Higgsfield's episode entry.** If the entries carry a title and
+  nothing else, each clip is made from that title and the character descriptions; the last
+  line then says how many clips that was. This is the first thing to check on a live run.
+- **12 clips per press**, 5 seconds, 16:9, model `auto`: no choice in the panel.
+- **No cost shown.** Whatever the batch's answer says of credits, the panel shows none: the
+  cost is on Higgsfield's bill.
+- **Closing the panel ends the press.** Clips that were already started are looked at again
+  when the panel is reopened (a read — nothing is applied or generated by opening it). A press
+  that was closed before stage 4 is not continued: the project is in 進階, the clips need a
+  new press.
+- **A breakdown that stalls** (seen live under brief 027) holds the press at stage 2 until
+  the 60-minute cap; 重新分析 is in 進階 but waits while a press runs.
+- **After a server restart or a new login** the server holds no clips: the panel says so;
+  clips already started finish in the project's folder at Higgsfield.
 
 ## Zero keys: everything on one DGX Spark
 
