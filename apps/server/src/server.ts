@@ -236,12 +236,15 @@ interface StudioProject {
   breakdownId: string;
   /** The breakdown Higgsfield last reported as `ready`: the only one that may be previewed or applied. `""` until one is. */
   readyBreakdownId: string;
-  /**
-   * The folder generations go to so as to land in the project: `default_folder_id`, as
-   * `create_project` answered it — or, for a project that was loaded (brief 029), as the picker
-   * read it from `list_projects` and `POST /studio/adopt` was handed it. Not there when neither named one.
-   */
+  /** The folder generations go to so as to land in the project: `default_folder_id`, as `create_project` answered it. Not there for a project this server did not make. */
   defaultFolderId?: string;
+  /**
+   * The folder `POST /studio/adopt` was handed for a project that was loaded (brief 029): the
+   * `default_folder_id` the picker read from `list_projects`. A caller relayed it, so it is the
+   * last word on the folder, not the first: it never stands in for what `create_project`
+   * answered, and Higgsfield's state is asked before it is used (`studioRender`).
+   */
+  listedFolderId?: string;
   /**
    * Taken back through `POST /studio/adopt` (brief 029): what was done to it before — in Studio,
    * or by a server that has since restarted — is not this server's to know, so Higgsfield's state
@@ -1778,9 +1781,11 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     * applied, generated or bought.
     *
     * `defaultFolderId` (brief 029) is the folder `list_projects` named for the project, as the
-    * picker read it: kept on the record, it is where `/studio/render` places the project's clips.
+    * picker read it: kept on the record (`listedFolderId`), it is where `/studio/render` places
+    * the project's clips when neither `create_project` nor Higgsfield's state names the folder.
     * It is taken as a plain id or not at all, and never made up — a project loaded without one is
-    * rendered only if Higgsfield's state names its folder.
+    * rendered only if Higgsfield's state names its folder. It comes from the caller, so it never
+    * replaces a folder this server was told by Higgsfield itself.
     *
     * A project this server already holds stays the same record: the folder it knew and the clips
     * it started are kept, so loading a project again is not a way to generate it twice.
@@ -1839,7 +1844,7 @@ export function createServer(opts: ServerOptions = {}): http.Server {
        project.readyBreakdownId = ready ? breakdownId : "";
        project.adopted = true;
        if (folderId !== undefined) {
-         project.defaultFolderId = folderId;
+         project.listedFolderId = folderId;
        }
        holdStudioProject(projectId, project);
        sendJson(res, 200, { projectId, workspaceId, studioUrl: project.studioUrl, breakdownId, status: typeof breakdown.status === "string" ? breakdown.status : "pending", scriptChars: state.script.chars });
@@ -2092,8 +2097,8 @@ export function createServer(opts: ServerOptions = {}): http.Server {
    * (`models_explore`, as far as it can be read). Then one `generate_video_batch` with
    * `{ model: "auto", prompt, duration, aspect_ratio, folder_id }` per clip — `folder_id` is the
    * project's `default_folder_id`, without which nothing is generated: what `create_project`
-   * answered, what `POST /studio/adopt` was handed for a project that was loaded (brief 029), or
-   * what the state names — in that order, and never a guess.
+   * answered, else what the state names, else what `POST /studio/adopt` was handed for a
+   * project that was loaded (brief 029) — in that order, and never a guess.
    *
    * The prompts are Higgsfield's words (`episodePrompt`): no scene plan of this server's, no
    * `/split`, no cutting of the text into parts. An episode with neither a title nor a text gets
@@ -2139,7 +2144,8 @@ export function createServer(opts: ServerOptions = {}): http.Server {
         if (material.episodes.length === 0) {
           return sendJson(res, 409, { error: "nothing was generated: Higgsfield's breakdown lists no episodes for this project", episodeFields: material.episodeFields });
         }
-        const folderId = project.defaultFolderId ?? material.defaultFolderId;
+        // Higgsfield's own word first — what create_project answered, then what the state names — and only then the id a caller relayed from the list.
+        const folderId = project.defaultFolderId ?? material.defaultFolderId ?? project.listedFolderId;
         if (folderId === undefined) {
           return sendJson(res, 409, {
             error:

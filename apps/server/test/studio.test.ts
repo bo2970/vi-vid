@@ -1644,6 +1644,34 @@ test("brief 029, a project this server made and then loaded from the picker keep
   assert.equal((await h.call("POST", "/studio/adopt", { projectId: other.projectId }, ext)).status, 200);
   assert.equal((await h.call("POST", "/studio/render", other, ext)).status, 201);
   assert.deepEqual(fake.calls("generate_video_batch")[1].requests.map((request: any) => request.params.folder_id), ["folder-proj-2", "folder-proj-2"]);
+
+  // And a folder a caller hands over for a project this server made does not replace the one Higgsfield answered when it was made.
+  const third = await readyProject(h, fake);
+  assert.equal((await h.call("POST", "/studio/adopt", { projectId: third.projectId, defaultFolderId: "folder-of-the-callers-choosing" }, ext)).status, 200);
+  assert.equal((await h.call("POST", "/studio/render", third, ext)).status, 201);
+  assert.deepEqual(fake.calls("generate_video_batch")[2].requests.map((request: any) => request.params.folder_id), ["folder-proj-3", "folder-proj-3"]);
+});
+
+test("brief 029, whose word the folder is: what create_project answered, else what Higgsfield's state names, else — last — what /studio/adopt was handed from the list", async (t) => {
+  const fake = await fakeHiggsfield(t);
+  const { h, projectId, breakdownId } = await forgottenProject(t, fake);
+  const ext = { Origin: EXTENSION };
+  const folders = (): string[] => fake.calls("generate_video_batch").at(-1).requests.map((request: any) => request.params.folder_id);
+
+  // The state names the project's folder: that is Higgsfield's own word, and it is used — not the id a caller relayed.
+  assert.equal((await h.call("POST", "/studio/adopt", { projectId, studioUrl: STUDIO_ADDRESS, defaultFolderId: "folder-from-list" }, ext)).status, 200);
+  fake.quirks.stateExtra = { default_folder_id: "folder-from-state" };
+  assert.equal((await h.call("POST", "/studio/render", { projectId, breakdownId }, ext)).status, 201);
+  assert.deepEqual(folders(), ["folder-from-state", "folder-from-state"]);
+  fake.quirks.stateExtra = undefined;
+
+  // The state names none: the folder the picker read from Higgsfield's list is what is left — on a server that has not rendered it yet.
+  const again = await start(t, fake);
+  await login(again);
+  assert.equal((await again.call("POST", "/studio/adopt", { projectId, studioUrl: STUDIO_ADDRESS, defaultFolderId: "folder-from-list" }, ext)).status, 200);
+  assert.equal((await again.call("POST", "/studio/render", { projectId, breakdownId }, ext)).status, 201);
+  assert.deepEqual(folders(), ["folder-from-list", "folder-from-list"]);
+  assert.equal(fake.calls("generate_video_batch").length, 2);
 });
 
 test("brief 029, POST /studio/apply for a loaded project asks Higgsfield's state first: a breakdown that was applied before is not applied a second time", async (t) => {
