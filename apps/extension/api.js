@@ -2406,6 +2406,8 @@ function readRender(answer) {
     const status = ["queued", "running", "succeeded", "failed"].includes(entry.status) ? entry.status : "failed";
     // An address that is not a plain https one is not kept at all: nothing of it can reach the page.
     const url = status === "succeeded" && isStudioUrl(entry.url) ? entry.url : "";
+    const failed = status === "failed" || (status === "succeeded" && url === "");
+    const promptMax = typeof entry.promptMax === "number" && Number.isInteger(entry.promptMax) && entry.promptMax > 0 ? entry.promptMax : 0;
     clips.push({
       index: typeof entry.index === "number" && Number.isFinite(entry.index) ? entry.index : clips.length,
       jobId: text(entry.jobId),
@@ -2416,6 +2418,10 @@ function readRender(answer) {
       episode: typeof entry.episode === "number" && Number.isFinite(entry.episode) ? entry.episode : clips.length + 1,
       title: typeof entry.title === "string" ? entry.title.trim() : "",
       promptSource: ["episode", "script", "title"].includes(entry.promptSource) ? entry.promptSource : "",
+      // Brief 031: the prompt a failed clip was sent with — a text, held to its limit — and how long an edit of it may be.
+      // Only from a server that sends one: without it there is nothing to correct, and no retry is offered.
+      ...(failed && typeof entry.prompt === "string" ? { prompt: clipText(entry.prompt, promptMax || RETRY_PROMPT_CAP), promptMax } : {}),
+      ...(entry.edited === true ? { edited: true } : {}),
     });
   }
   const ended = clips.every((clip) => clip.status === "succeeded" || clip.status === "failed");
@@ -2577,6 +2583,86 @@ export function describeStitchFailure(err) {
   return `沒有合併成一支影片：${reason}。${kept}。${again}。`;
 }
 
+// ---- Brief 031: a failed clip, sent again with the prompt the owner corrected -------------------
+
+/** The button in the row of a failed clip. */
+export const RETRY_BUTTON = "修改後重試這一集";
+/** Said under that button, always: what a retry does, what it leaves alone, and that it costs. */
+export const RETRY_NOTE = "可以修改上面的 prompt 再送一次：只會重新產出這一集，其他已經完成的影片不會重做，也不會建立新專案。每重試一次都會花費 Higgsfield credits，費用以 Higgsfield 帳單為準。";
+/** Said in the row between the press and the server's answer. */
+export const RETRY_SENDING = "正在把這一集重新送給 Higgsfield…（只有這一集）";
+/** Said where the merged film was, once a clip that was sent again has succeeded: that film is without it. */
+export const RETRY_STALE = "已修改，請重新合併";
+/** The button under it: the merge of brief 030, asked for again. */
+export const RETRY_REMERGE = "重新合併";
+/** Said under that button. */
+export const RETRY_STALE_NOTE = "重試成功的那一集不在先前合併的影片裡，所以那支影片已經移除。按「重新合併」會把現在完成的每一支影片重新合併成一支：不會重新產出影片，也不會花費 credits。";
+/** Said in the line of a finished press that has a clip to correct: where to look. */
+export const RETRY_HINT = "失敗的那幾集可以在下面修改 prompt 後重試（只重做那一集，每次重試都會花費 credits）。";
+/** The longest prompt the panel keeps of a server that names no limit: a text field, not a store. */
+export const RETRY_PROMPT_CAP = 20000;
+
+/** Whether `clip` is one to offer a retry for: it failed, has no address — and the server sent the prompt it was made from (a server of before brief 031 sends none, and has no route to send it back to). */
+export function canRetry(clip) {
+  return clip?.status === "failed" && text(clip.url) === "" && typeof clip.prompt === "string";
+}
+
+/** Why `prompt` cannot be sent for a retry, or `""` when it can: nothing in it, or longer than the server takes (`max`; 0: the server did not say). */
+export function retryPromptProblem(prompt, max = 0) {
+  const written = text(prompt).trim();
+  if (written === "") {
+    return "請先在上面寫這一集的 prompt，再按重試。沒有送出，也沒有花費。";
+  }
+  return max > 0 && written.length > max ? `prompt 太長：現在 ${written.length} 字，這次最多 ${max} 字。請縮短後再按重試。沒有送出，也沒有花費。` : "";
+}
+
+/**
+ * `POST {baseUrl}/studio/render/retry` with `{ projectId, breakdownId, index, prompt }` and
+ * nothing else — no model, no folder, no address: the server sends that one failed clip to
+ * Higgsfield again with the corrected prompt, into the project's own folder. This spends the
+ * account's credits; it is asked once per press. Resolves to the render as `studioRender`
+ * reads it — the clip is `queued` again when Higgsfield took it, still `failed` (with the new
+ * reason) when it refused. Rejects — before anything is asked — for clips that cannot be named
+ * or a prompt with nothing in it; else with the server's reason (`.status`).
+ */
+export async function studioRetry(baseUrl, { projectId, breakdownId, index, prompt } = {}, fetchImpl = fetch) {
+  const base = serverBase(baseUrl);
+  if (text(projectId) === "" || text(breakdownId) === "") {
+    throw new Error("server did not say which breakdown these clips are of");
+  }
+  if (typeof index !== "number" || !Number.isInteger(index) || index < 0) {
+    throw new Error("this clip has no index to name it by");
+  }
+  if (text(prompt).trim() === "") {
+    throw new Error("the prompt is empty");
+  }
+  const answer = await call(fetchImpl, `${base}/studio/render/retry`, {
+    method: "POST",
+    headers: JSON_POST,
+    body: JSON.stringify({ projectId: text(projectId), breakdownId: text(breakdownId), index, prompt: text(prompt) }),
+  });
+  if (!Array.isArray(answer.clips) || answer.clips.length === 0) {
+    throw new Error("server did not return any clip");
+  }
+  return readRender(answer);
+}
+
+/** Said in the row of a clip whose retry the server did not take: its reason, and that the prompt can be corrected again. */
+export function describeRetryFailure(err) {
+  const reason = err instanceof Error && err.message !== "" ? err.message : text(err) || "沒有說明原因";
+  return `重試沒有送出成功：${reason}。可以修改 prompt 後再按一次。`;
+}
+
+/** The status line once the clips that were sent again have ended: the counts as they are now. */
+export function describeRetryEnd(render) {
+  return `重試結束（${describeClipCounts(render)}）`;
+}
+
+/** Which clips of `render` succeeded, by their jobs, in order: two renders with the same answer here have the same film. */
+export function finishedClipsKey(render) {
+  return JSON.stringify((Array.isArray(render?.clips) ? render.clips : []).filter((clip) => clip?.status === "succeeded").map((clip) => [clip.index, clip.jobId]));
+}
+
 /** Minutes and seconds for a wait: 「45 秒」, 「3 分 05 秒」. */
 function waited(seconds) {
   const total = Math.max(0, Math.round(typeof seconds === "number" && Number.isFinite(seconds) ? seconds : 0));
@@ -2680,22 +2766,25 @@ export function describeClipCounts(render) {
  * characters alone. Said, because such a clip can only be as specific as its title.
  */
 export function describeOneClickResult(render) {
-  const thin = (Array.isArray(render?.clips) ? render.clips : []).filter((clip) => clip.status === "succeeded" && clip.promptSource === "title").length;
+  // (Brief 031: a clip made from a prompt the owner corrected is not one made from a title alone, whatever it was first written from.)
+  const thin = (Array.isArray(render?.clips) ? render.clips : []).filter((clip) => clip.status === "succeeded" && clip.promptSource === "title" && clip.edited !== true).length;
   return `${describeClipCounts(render)}${thin > 0 ? `；其中 ${thin} 支的 prompt 只有 Higgsfield 給的集名和角色描述（Higgsfield 沒有給這幾集的內容）` : ""}`;
 }
 
 /** One clip as the panel lists it: its episode's number and title, and how it stands — with the reason when it failed. */
 export function describeClip(clip) {
   const head = `${text(clip?.episode)}. ${text(clip?.title) || "（Higgsfield 沒有給這一集標題）"}`;
+  // Brief 031: a clip that was sent again with a corrected prompt says so while it is made, and when it failed again.
+  const again = clip?.edited === true;
   switch (clip?.status) {
     case "succeeded":
       return `${head} — 完成`;
     case "failed":
-      return `${head} — 失敗：${text(clip.error) || "沒有說明原因"}`;
+      return `${head} — ${again ? "重試失敗" : "失敗"}：${text(clip.error) || "沒有說明原因"}`;
     case "running":
-      return `${head} — 製作中…`;
+      return `${head} — ${again ? "已修改 prompt，重試製作中…" : "製作中…"}`;
     default:
-      return `${head} — 排隊中…`;
+      return `${head} — ${again ? "已修改 prompt，重試排隊中…" : "排隊中…"}`;
   }
 }
 

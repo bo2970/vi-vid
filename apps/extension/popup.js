@@ -66,6 +66,19 @@ import {
   studioProjects,
   ONE_CLICK_ALREADY_APPLIED,
   ONE_CLICK_RESUMED,
+  RETRY_BUTTON,
+  RETRY_HINT,
+  RETRY_NOTE,
+  RETRY_REMERGE,
+  RETRY_SENDING,
+  RETRY_STALE,
+  RETRY_STALE_NOTE,
+  canRetry,
+  describeRetryEnd,
+  describeRetryFailure,
+  finishedClipsKey,
+  retryPromptProblem,
+  studioRetry,
   STITCH_LINK,
   STITCH_WORKING,
   describeClipFold,
@@ -2409,12 +2422,48 @@ const press = {
   rows: [],
   /** The address of the merged film that is on the page (brief 030) — a `blob:` of the panel's own — or `""`. */
   merged: "",
+  /** Brief 031. Whose clips the rows are — `{ base, projectId }` — so a failed one can be sent again; `undefined` when none are followed. */
+  following: undefined,
+  /** Brief 031. The render the rows last showed. */
+  render: undefined,
+  /** Brief 031. The run (`run`) whose clips are being asked about right now, or 0: a retry that is taken starts a wait of its own only when none is. */
+  watching: 0,
 };
+
+/**
+ * Brief 031 — what the row of a failed clip holds besides its line: the prompt it was sent with,
+ * in a text field (set as its value: a text, whatever is in it), 修改後重試這一集, and the note that
+ * a retry costs credits. Pressing sends that one clip again (`retryClip`); nothing else of the
+ * panel waits for it.
+ */
+function retryParts(clip) {
+  const field = document.createElement("textarea");
+  field.spellcheck = false;
+  field.value = clip.prompt;
+  if (clip.promptMax > 0) {
+    field.maxLength = clip.promptMax;
+  }
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = RETRY_BUTTON;
+  const note = document.createElement("div");
+  note.className = "note";
+  note.textContent = RETRY_NOTE;
+  const said = document.createElement("div");
+  const box = document.createElement("div");
+  box.className = "retry";
+  box.append(field, button, note, said);
+  button.addEventListener("click", () => void retryClip(clip, { field, button, said }));
+  return box;
+}
 
 /** What a clip's row holds: how it stands — and, for one that is done, a player and a link. Only a plain https address is ever put on the page. */
 function clipParts(clip) {
   const line = document.createElement("div");
   line.textContent = describeClip(clip);
+  if (canRetry(clip)) {
+    return [line, retryParts(clip)];
+  }
   if (clip.status !== "succeeded" || !isStudioUrl(clip.url)) {
     return [line];
   }
@@ -2435,12 +2484,14 @@ function clipParts(clip) {
 function showClips(render) {
   const box = $("oneClickClips");
   const clips = render?.clips ?? [];
+  press.render = render;
   if (clips.length < press.rows.length) {
     press.rows = [];
     box.replaceChildren();
   }
   clips.forEach((clip, at) => {
-    const now = JSON.stringify([clip.status, clip.url, clip.error, clip.episode, clip.title]);
+    // (The prompt of a failed clip is not in it: what the owner is typing into the row is not replaced by a look at the clips.)
+    const now = JSON.stringify([clip.status, clip.url, clip.error, clip.episode, clip.title, clip.edited === true, canRetry(clip)]);
     let row = press.rows[at];
     if (!row) {
       row = { element: document.createElement("div"), shown: "" };
@@ -2488,6 +2539,8 @@ function showMerged(film, projectId) {
   box.replaceChildren(player, link);
   box.hidden = false;
   const fold = document.createElement("details");
+  // Brief 031: a failed clip that can be corrected is not folded out of sight.
+  fold.open = (press.render?.clips ?? []).some((clip) => canRetry(clip));
   const label = document.createElement("summary");
   label.textContent = describeClipFold(press.rows.length);
   fold.append(label, ...press.rows.map((row) => row.element));
@@ -2525,6 +2578,121 @@ async function mergeClips(base, projectId, render, run, line) {
   }
 }
 
+// Brief 031 — a failed clip, sent again. The row of a clip that failed holds its prompt; the owner
+// corrects it and presses 修改後重試這一集. That one clip goes to Higgsfield again (one request, one
+// press — it costs credits); only its row waits. Once Higgsfield has taken it, the clip is asked
+// about like any other until it has ended. When it succeeded, the film that was merged before is
+// without it: it is taken off the page, and 重新合併 asks for the merge of brief 030 again.
+
+/**
+ * 修改後重試這一集, pressed in the row of `clip`: send that clip again with what the field holds.
+ * While the server is asked, the field and the button of this row — and nothing else — wait, and
+ * the row says so. A refusal is said in the row, with the prompt still there to correct. When the
+ * server answered, the rows show what it said: the clip queued again, or failed with the new reason.
+ */
+async function retryClip(clip, { field, button, said }) {
+  const target = press.following;
+  const breakdownId = press.render?.breakdownId;
+  if (!target || button.disabled) {
+    return;
+  }
+  const problem = retryPromptProblem(field.value, clip.promptMax);
+  if (problem !== "") {
+    show(said, problem, true);
+    return;
+  }
+  const run = press.run;
+  field.disabled = true;
+  button.disabled = true;
+  show(said, RETRY_SENDING);
+  let render;
+  try {
+    render = await studioRetry(target.base, { projectId: target.projectId, breakdownId, index: clip.index, prompt: field.value });
+  } catch (err) {
+    field.disabled = false;
+    button.disabled = false;
+    show(said, describeRetryFailure(err), true);
+    return;
+  }
+  if (run !== press.run) {
+    return;
+  }
+  // The row is built anew from the answer, whatever it showed: a clip refused with the same words as before is still a new answer.
+  const row = press.rows[render.clips.findIndex((entry) => entry.index === clip.index)];
+  if (row) {
+    row.shown = "";
+  }
+  const before = finishedClipsKey(press.render);
+  showClips(render);
+  if (press.watching !== run && render.status === "running") {
+    void followRetry(target, render, run, before);
+  }
+}
+
+/**
+ * The clips that were sent again, asked about until each has ended (`watchRender`: a read every
+ * 3 s). Then the line says how they stand; and when the clips that succeeded are no longer the
+ * ones of `before`, the film merged of those is not their film: `showRemerge`.
+ */
+async function followRetry(target, first, run, before) {
+  const out = $("oneClickStatus");
+  let render;
+  try {
+    render = await watchRender(target.base, target.projectId, first, run, () => {});
+  } catch (err) {
+    if (run === press.run) {
+      show(out, describeOneClickFailure("generate", message(err)), true);
+    }
+    return;
+  }
+  if (render === undefined) {
+    return;
+  }
+  if (render.status === "running") {
+    showOneClickEnd(render, 0); // the 60 minutes of every wait are over: said as a press says it — still being made, not done and not failed
+    return;
+  }
+  const line = describeRetryEnd(render);
+  show(out, line);
+  if (finishedClipsKey(render) !== before) {
+    showRemerge(target, render, run, line);
+  }
+}
+
+/**
+ * A clip that was sent again has succeeded: the film on the page, if there is one, is without it.
+ * It is taken off — its bytes let go — the rows come out of their fold, and where the film was it
+ * says 已修改，請重新合併, with 重新合併: the merge of brief 030, asked for again by `mergeClips`
+ * (a download and a cut on the server; nothing is made or bought). With fewer than two clips
+ * that succeeded there is nothing to merge, and nothing is offered.
+ */
+function showRemerge(target, render, run, line) {
+  clearMerged();
+  $("oneClickClips").replaceChildren(...press.rows.map((row) => row.element));
+  if (!shouldStitch(render)) {
+    return;
+  }
+  const said = document.createElement("div");
+  said.textContent = RETRY_STALE;
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = RETRY_REMERGE;
+  const note = document.createElement("div");
+  note.className = "note";
+  note.textContent = RETRY_STALE_NOTE;
+  button.addEventListener("click", async () => {
+    if (button.disabled || run !== press.run) {
+      return;
+    }
+    button.disabled = true;
+    await mergeClips(target.base, target.projectId, render, run, line);
+    button.disabled = false; // still there only when the merge could not be made: it can be asked for again
+  });
+  const box = $("oneClickMerged");
+  box.replaceChildren(said, button, note);
+  box.hidden = false;
+}
+
 /**
  * Ask the server how the clips stand every 3 s until each has ended — or for 60 minutes. Shows
  * them as they change and tells `report` each time. Resolves to the last answer; to `undefined`
@@ -2535,34 +2703,42 @@ async function watchRender(base, projectId, first, run, report) {
   const began = Date.now();
   let render = first;
   let errors = 0;
-  for (;;) {
-    showClips(render);
-    report(render);
-    if (render.status !== "running" || Date.now() - began >= STUDIO_WAIT_MS) {
-      return render;
-    }
-    await sleep(STUDIO_POLL_MS);
-    if (run !== press.run) {
-      return undefined;
-    }
-    try {
-      render = await studioRenderStatus(base, projectId);
-      errors = 0;
-    } catch (err) {
+  press.watching = run;
+  try {
+    for (;;) {
+      showClips(render);
+      report(render);
+      if (render.status !== "running" || Date.now() - began >= STUDIO_WAIT_MS) {
+        return render;
+      }
+      await sleep(STUDIO_POLL_MS);
       if (run !== press.run) {
         return undefined;
       }
-      if (err?.status === 404) {
-        storeRemove(ONE_CLICK_KEY);
-        throw new Error(ONE_CLICK_GONE);
+      try {
+        render = await studioRenderStatus(base, projectId);
+        errors = 0;
+      } catch (err) {
+        if (run !== press.run) {
+          return undefined;
+        }
+        if (err?.status === 404) {
+          storeRemove(ONE_CLICK_KEY);
+          throw new Error(ONE_CLICK_GONE);
+        }
+        errors += 1;
+        if (err?.status === 401 || errors > MAX_POLL_ERRORS) {
+          throw err;
+        }
       }
-      errors += 1;
-      if (err?.status === 401 || errors > MAX_POLL_ERRORS) {
-        throw err;
+      if (run !== press.run) {
+        return undefined;
       }
     }
-    if (run !== press.run) {
-      return undefined;
+  } finally {
+    // Brief 031: this wait is over — a retry taken from here on starts one of its own. (A wait of a later run is not this one's to end.)
+    if (press.watching === run) {
+      press.watching = 0;
     }
   }
 }
@@ -2577,12 +2753,14 @@ function showOneClickEnd(render, seconds, notes = []) {
     show(out, `4/5 generating：已經等了 ${Math.round(STUDIO_WAIT_MS / 60000)} 分鐘，面板停止自動檢查（${describeClipCounts(render)}）。影片還在 Higgsfield 製作：重新開啟這個面板會再檢查一次。`, true);
     return "";
   }
+  // Brief 031: a clip that failed and can be corrected is said to be so, where the press ends.
+  const hint = render.clips.some((clip) => canRetry(clip)) ? `\n${RETRY_HINT}` : "";
   if (render.status === "failed") {
-    show(out, describeOneClickFailure("generate", `沒有一支影片成功（${describeClipCounts(render)}）。原因列在下面每一支的後面`), true);
+    show(out, `${describeOneClickFailure("generate", `沒有一支影片成功（${describeClipCounts(render)}）。原因列在下面每一支的後面`)}${hint}`, true);
     return "";
   }
   // `notes` (brief 029): what this press did not do again — an apply, the clips — said first, so "done" is not read as "made again".
-  const line = describeOneClickStage("done", seconds, [...notes, describeOneClickResult(render)].join("；"));
+  const line = `${describeOneClickStage("done", seconds, [...notes, describeOneClickResult(render)].join("；"))}${hint}`;
   show(out, line);
   return line;
 }
@@ -2689,6 +2867,7 @@ async function oneClickVideo() {
     storeRemove(ONE_CLICK_KEY);
     showClips(undefined);
     clearMerged();
+    press.following = undefined;
 
     let projectId;
     let breakdownId;
@@ -2760,6 +2939,7 @@ async function oneClickVideo() {
     show(out, describeOneClickStage("generate", seconds(), notes.join("；")));
     const first = await studioRender(base, { projectId, breakdownId });
     storeSet(ONE_CLICK_KEY, { projectId, base });
+    press.following = { base, projectId };
     if (first.resumed === true) {
       // Clips the server already held for this breakdown: it started none.
       notes.push(ONE_CLICK_RESUMED);
@@ -2809,6 +2989,7 @@ async function resumeOneClick(kept) {
     if (run !== press.run) {
       return;
     }
+    press.following = { base: kept.base, projectId: kept.projectId };
     const render = await watchRender(kept.base, kept.projectId, first, run, (now) => {
       if (now.status === "running") {
         show(out, describeOneClickStage("generate", seconds(), describeClipCounts(now)));

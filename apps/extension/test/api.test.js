@@ -7021,6 +7021,10 @@ function studioServer(account, state = {}) {
     if (method === "GET" && path === "/studio/render/video") {
       return state.film ? state.film() : [200, FILM];
     }
+    // Brief 031: one failed clip sent again — `state.retry` answers; a stand-in that has none is a server of before, without the route.
+    if (method === "POST" && path === "/studio/render/retry") {
+      return state.retry ? state.retry(body) : [404, { error: "not found" }];
+    }
     return undefined;
   });
 }
@@ -9013,8 +9017,12 @@ test("brief 030, a merge belongs to the look that asked for it: a press that tak
   assert.equal(mergeJs.split("run !== press.run").length - 1, 2, "let go of after each of its two requests when another press took over");
   assert.match(mergeJs, /if \(line === "" \|\| !shouldStitch\(render\)\) \{\n    return;\n  \}/);
   assert.equal(/studioStart|studioApply|studioRender\(|studioAdopt/.test(mergeJs), false, "a merge starts nothing");
-  // It is called twice — by the press, after its clips have ended, and by a reopened panel's look — each time with the line of a finished press.
-  assert.equal(POPUP_JS.split("await mergeClips(").length - 1, 2);
+  // It is called by the press, after its clips have ended, and by a reopened panel's look — each time with the line of a finished press —
+  // and, since brief 031, by 重新合併: a third caller, behind a button that is only there once a clip that was sent again has succeeded.
+  assert.equal(POPUP_JS.split("await mergeClips(").length - 1, 3);
+  const remergeJs = POPUP_JS.slice(POPUP_JS.indexOf("function showRemerge(")).split("\n}\n")[0];
+  assert.equal(remergeJs.split("await mergeClips(").length - 1, 1);
+  assert.match(remergeJs, /button\.addEventListener\("click", async \(\) => \{\n    if \(button\.disabled \|\| run !== press\.run\) \{\n      return;\n    \}\n    button\.disabled = true;\n    await mergeClips\(target\.base, target\.projectId, render, run, line\);/, "only on a press, once at a time, and only for the look it belongs to");
   const oneClickJs = POPUP_JS.slice(POPUP_JS.indexOf("async function oneClickVideo() {")).split("\n}\n")[0];
   assert.match(oneClickJs, /const render = await watchRender\([\s\S]*?\n    if \(render === undefined\) \{\n      return;\n    \}\n[\s\S]*?await mergeClips\(base, projectId, render, run, showOneClickEnd\(render, seconds\(\), notes\)\);\n  \} catch/);
   const watchRenderJs = POPUP_JS.slice(POPUP_JS.indexOf("async function watchRender(")).split("\n}\n")[0];
@@ -9026,6 +9034,524 @@ test("brief 030, a merge belongs to the look that asked for it: a press that tak
   // The page itself still has no player, no link and no second button: the film's box is empty until the panel fills it.
   assert.match(PANEL_HTML, /<div id="oneClickMerged" hidden><\/div>/);
   assert.equal(/<video|<a\b/.test(PANEL_HTML), false);
+});
+
+// ---- Brief 031: a failed clip, its prompt corrected, sent again — that clip only -------------------
+//
+// The stand-in answers `/studio/render/retry` as the real route does (apps/server/test/studio.test.ts):
+// the render, with the clip queued again under `edited: true`, or still failed with the new reason.
+
+import {
+  RETRY_BUTTON,
+  RETRY_HINT,
+  RETRY_NOTE,
+  RETRY_PROMPT_CAP,
+  RETRY_REMERGE,
+  RETRY_SENDING,
+  RETRY_STALE,
+  RETRY_STALE_NOTE,
+  canRetry,
+  describeRetryEnd,
+  describeRetryFailure,
+  finishedClipsKey,
+  retryPromptProblem,
+  studioRetry,
+} from "../api.js";
+
+const NSFW = "rejected by Higgsfield's content moderation (nsfw)";
+/** The prompt the server wrote for the second episode — with something in it that would be markup, were it ever treated as such. */
+const PROMPT_2 = "夜雨\n\n<img src=x onerror=alert(1)> Characters: 林 — 三十多歲的瘦高男子，灰色羊毛大衣。";
+const EDITED_2 = "夜雨，林撐著傘走過石橋。";
+/** The second clip, failed, as a server of brief 031 answers it: with its prompt and how long an edit may be. */
+const failedClip = (more = {}) => queuedClip(1, "夜雨", { status: "failed", error: NSFW, prompt: PROMPT_2, promptMax: 2000, ...more });
+/** Two clips done, the one between them failed — and it can be sent again. */
+const ONE_TO_RETRY = renderOf([THREE_CLIPS.clips[0], failedClip(), THREE_CLIPS.clips[2]]);
+const withSecond = (clip) => renderOf([THREE_CLIPS.clips[0], clip, THREE_CLIPS.clips[2]]);
+const HINTED_LINE = `${DONE_LINE}\n${RETRY_HINT}`;
+/** What the row of the clip at `at` holds for a retry — `field` is `undefined` for a row that offers none. */
+const retryOfRow = (popup, at) => {
+  const [line, box] = clipRowElements(popup)[at].children;
+  const [field, button, note, said] = box?.tagName === "DIV" ? box.children : [];
+  return { line, box, field, button, note, said };
+};
+const retryPosts = (popup) => popup.requests.filter(({ method, path }) => method === "POST" && path === "/studio/render/retry");
+/** A panel whose press has ended with `clips` — merged, when two of them succeeded. */
+async function endedPanel(t, name, state, clips = ONE_TO_RETRY) {
+  const timers = handTimers();
+  const urls = blobUrls();
+  Object.assign(state, { status: STUDIO_READY, clips });
+  const popup = await openPanel(`retry-${name}`, { mainText: CHAPTER_TEXT }, studioServer({ authenticated: true }, state), { ...timers.globals, ...urls.globals });
+  t.after(popup.close);
+  await popup.$("oneClick").fire("click");
+  await popup.settle();
+  return { popup, timers, urls, $: popup.$, line: () => popup.$("oneClickStatus").textContent };
+}
+
+test("brief 031, the retry client: a failed clip keeps the prompt the server sent — a text, held to its limit — and no other clip does; studioRetry posts the project, its breakdown, the clip's index and the prompt, and nothing else; the lines say what a retry costs and what came of it", async () => {
+  // What is read of a render: `prompt` and `promptMax` on a clip that failed, when the server sends a text; `edited` when it says so.
+  const read = async (clips) => (await studioRenderStatus(BASE, "proj-1", fakeFetch([reply(200, renderOf(clips))]))).clips;
+  const clips = await read([
+    queuedClip(0, "風起", { status: "succeeded", url: CLIP_URL, prompt: "never shown", promptMax: 2000 }),
+    failedClip(),
+    queuedClip(2, "三", { status: "running", prompt: "never shown", promptMax: 2000, edited: true }),
+    // Finished at an address that may not be shown: failed as the panel sees it — and so one to correct.
+    queuedClip(3, "四", { status: "succeeded", url: "http://cdn.higgsfield.example/4.mp4", prompt: "四", promptMax: 2000 }),
+    // No prompt could be made for it: an empty one, to be written.
+    queuedClip(4, "", { status: "failed", error: "not generated", prompt: "", promptMax: 2000 }),
+    // A prompt that is not a text is no prompt; a limit that is no whole number above 0 is no limit.
+    queuedClip(5, "六", { status: "failed", prompt: { html: "<b>x</b>" }, promptMax: 2000 }),
+    queuedClip(6, "七", { status: "failed", prompt: "七", promptMax: "2000", edited: "yes" }),
+    // A server of before sends neither.
+    queuedClip(7, "八", { status: "failed", error: NSFW }),
+  ]);
+  assert.deepEqual(clips.map((clip) => [clip.status, clip.prompt, clip.promptMax, clip.edited]), [
+    ["succeeded", undefined, undefined, undefined],
+    ["failed", PROMPT_2, 2000, undefined],
+    ["running", undefined, undefined, true],
+    ["failed", "四", 2000, undefined],
+    ["failed", "", 2000, undefined],
+    ["failed", undefined, undefined, undefined],
+    ["failed", "七", 0, undefined],
+    ["failed", undefined, undefined, undefined],
+  ]);
+  assert.deepEqual(clips.map((clip) => canRetry(clip)), [false, true, false, true, true, false, true, false]);
+  assert.equal("prompt" in clips[0] || "prompt" in clips[2] || "prompt" in clips[7], false);
+  // The text is held to the limit the server names — else to the panel's own — never cut inside a surrogate pair.
+  const [held] = await read([failedClip({ prompt: "雨".repeat(50), promptMax: 40 })]);
+  assert.equal(held.prompt, "雨".repeat(40));
+  const [unlimited] = await read([failedClip({ prompt: "雨".repeat(RETRY_PROMPT_CAP + 5), promptMax: undefined })]);
+  assert.deepEqual([unlimited.prompt.length, unlimited.promptMax], [RETRY_PROMPT_CAP, 0]);
+  assert.equal((await read([failedClip({ prompt: "😀😀", promptMax: 3 })]))[0].prompt, "😀");
+  for (const nothing of [undefined, null, {}, { status: "failed" }, { status: "failed", url: "", prompt: 7 }, { status: "succeeded", url: "", prompt: "x" }, { status: "failed", url: CLIP_URL, prompt: "x" }]) {
+    assert.equal(canRetry(nothing), false, JSON.stringify(nothing));
+  }
+
+  // The request: four fields, the prompt as it was written.
+  const asked = fakeFetch([reply(201, withSecond(queuedClip(1, "夜雨", { edited: true })))]);
+  const render = await studioRetry(`${BASE}/`, { projectId: "proj-1", breakdownId: "bd-1", index: 1, prompt: EDITED_2, model: "x", folderId: "f", url: CLIP_URL }, asked);
+  assert.equal(asked.calls.length, 1);
+  assert.equal(asked.calls[0].url, `${BASE}/studio/render/retry`);
+  assert.equal(asked.calls[0].init.method, "POST");
+  assert.deepEqual(JSON.parse(asked.calls[0].init.body), { projectId: "proj-1", breakdownId: "bd-1", index: 1, prompt: EDITED_2 });
+  assert.deepEqual(render.clips.map((clip) => [clip.status, clip.edited]), [["succeeded", undefined], ["queued", true], ["succeeded", undefined]]);
+  assert.equal(render.status, "running");
+  // Nothing is asked for a clip that cannot be named, or with nothing to say.
+  for (const [target, said] of [
+    [{ breakdownId: "bd-1", index: 1, prompt: "x" }, /which breakdown/],
+    [{ projectId: "proj-1", index: 1, prompt: "x" }, /which breakdown/],
+    [{ projectId: "proj-1", breakdownId: "bd-1", prompt: "x" }, /no index/],
+    [{ projectId: "proj-1", breakdownId: "bd-1", index: "1", prompt: "x" }, /no index/],
+    [{ projectId: "proj-1", breakdownId: "bd-1", index: -1, prompt: "x" }, /no index/],
+    [{ projectId: "proj-1", breakdownId: "bd-1", index: 1, prompt: " \n " }, /the prompt is empty/],
+    [{ projectId: "proj-1", breakdownId: "bd-1", index: 1 }, /the prompt is empty/],
+    [undefined, /which breakdown/],
+  ]) {
+    const none = fakeFetch([reply(201, ONE_TO_RETRY)]);
+    await assert.rejects(studioRetry(BASE, target, none), said, JSON.stringify(target));
+    assert.equal(none.calls.length, 0);
+  }
+  // A refusal carries the server's words and status; an answer without clips is not a retry that was taken.
+  await assert.rejects(
+    studioRetry(BASE, { projectId: "proj-1", breakdownId: "bd-1", index: 0, prompt: "x" }, fakeFetch([reply(409, { error: "nothing was generated: the clip of episode 1 succeeded — only a clip that failed is sent again" })])),
+    (err) => err.status === 409 && err.message.startsWith("nothing was generated: the clip of episode 1 succeeded"),
+  );
+  await assert.rejects(studioRetry(BASE, { projectId: "proj-1", breakdownId: "bd-1", index: 1, prompt: "x" }, fakeFetch([reply(201, { clips: [] })])), /^Error: server did not return any clip$/);
+
+  // The words. A retry costs credits, and says so where it is pressed.
+  assert.equal(RETRY_BUTTON, "修改後重試這一集");
+  for (const said of ["只會重新產出這一集", "其他已經完成的影片不會重做", "不會建立新專案", "每重試一次都會花費 Higgsfield credits", "費用以 Higgsfield 帳單為準"]) {
+    assert.ok(RETRY_NOTE.includes(said), said);
+  }
+  assert.ok(RETRY_SENDING.includes("只有這一集"));
+  assert.equal(RETRY_STALE, "已修改，請重新合併");
+  assert.equal(RETRY_REMERGE, "重新合併");
+  for (const said of ["已經移除", "不會重新產出影片", "也不會花費 credits"]) {
+    assert.ok(RETRY_STALE_NOTE.includes(said), said);
+  }
+  assert.ok(RETRY_HINT.includes("修改 prompt 後重試") && RETRY_HINT.includes("花費 credits"));
+  assert.equal(retryPromptProblem(EDITED_2, 2000), "");
+  assert.equal(retryPromptProblem(`  ${"雨".repeat(40)}\n`, 40), "", "what the server trims away does not count");
+  assert.equal(retryPromptProblem("雨".repeat(41), 0), "", "no limit named: the server's to say");
+  assert.match(retryPromptProblem(" \n", 2000), /^請先在上面寫這一集的 prompt.*沒有送出，也沒有花費。$/);
+  assert.equal(retryPromptProblem(undefined, 2000), retryPromptProblem("", 2000));
+  assert.equal(retryPromptProblem("雨".repeat(41), 40), "prompt 太長：現在 41 字，這次最多 40 字。請縮短後再按重試。沒有送出，也沒有花費。");
+  assert.equal(describeRetryFailure(Object.assign(new Error("nothing was generated: the clip of episode 2 is still being made"), { status: 409 })), "重試沒有送出成功：nothing was generated: the clip of episode 2 is still being made。可以修改 prompt 後再按一次。");
+  assert.equal(describeRetryFailure(undefined), "重試沒有送出成功：沒有說明原因。可以修改 prompt 後再按一次。");
+  assert.equal(describeRetryEnd(ONE_TO_RETRY), "重試結束（3 支影片：2 支完成、1 支失敗）");
+  // A clip that was sent again says so while it is made and when it failed again; one that succeeded is a clip like any other.
+  assert.equal(describeClip({ episode: 2, title: "夜雨", status: "queued", edited: true }), "2. 夜雨 — 已修改 prompt，重試排隊中…");
+  assert.equal(describeClip({ episode: 2, title: "夜雨", status: "running", edited: true }), "2. 夜雨 — 已修改 prompt，重試製作中…");
+  assert.equal(describeClip({ episode: 2, title: "夜雨", status: "failed", error: NSFW, edited: true }), `2. 夜雨 — 重試失敗：${NSFW}`);
+  assert.equal(describeClip({ episode: 2, title: "夜雨", status: "succeeded", edited: true }), "2. 夜雨 — 完成");
+  // And it is no longer a clip "made from a title alone": its prompt is the owner's.
+  assert.equal(describeOneClickResult({ clips: [{ status: "succeeded", promptSource: "title", edited: true }, { status: "succeeded", promptSource: "episode" }] }), "2 支影片：2 支完成");
+  assert.equal(describeOneClickResult({ clips: [{ status: "succeeded", promptSource: "title", edited: true }, { status: "succeeded", promptSource: "title" }] }), "2 支影片：2 支完成；其中 1 支的 prompt 只有 Higgsfield 給的集名和角色描述（Higgsfield 沒有給這幾集的內容）");
+  // Which clips a film is of: the ones that succeeded, by their jobs — a clip that succeeded since, or under another job, makes it another film.
+  assert.equal(finishedClipsKey(ONE_TO_RETRY), JSON.stringify([[0, "job-1"], [2, "job-3"]]));
+  assert.equal(finishedClipsKey(withSecond(failedClip({ error: "another reason", edited: true }))), finishedClipsKey(ONE_TO_RETRY));
+  assert.notEqual(finishedClipsKey(withSecond(queuedClip(1, "夜雨", { status: "succeeded", url: CLIP_URL, jobId: "job-4" }))), finishedClipsKey(ONE_TO_RETRY));
+  assert.equal(finishedClipsKey(undefined), "[]");
+});
+
+test("brief 031, 修改後重試這一集: the row of a failed clip — and no other — holds its prompt in a text field, the button and the note that a retry costs credits; a press sends that one clip again while only its row waits; when it succeeds the clip is shown like any other, the film of before is taken off, and 重新合併 asks for the merge again", async (t) => {
+  let during;
+  const state = {
+    retry: (body) => {
+      during?.(body);
+      state.clips = withSecond(queuedClip(1, "夜雨", { jobId: "job-4", edited: true }));
+      return [201, state.clips];
+    },
+  };
+  const { popup, timers, urls, $, line } = await endedPanel(t, "succeeds", state);
+
+  // The press has ended as before — two clips done, one failed, the film of the two merged — and says where the failed one can be corrected.
+  assert.equal(line(), mergedLine(HINTED_LINE));
+  assert.deepEqual(mergedParts(popup), ["VIDEO blob:vivid-test/1", "A blob:vivid-test/1"]);
+  // The rows are under the film's fold — which is open: a clip that can be corrected is not folded out of sight.
+  const [fold] = $("oneClickClips").children;
+  assert.deepEqual([fold.tagName, fold.open, fold.children[0].textContent], ["DETAILS", true, "個別影片（3 支）"]);
+  // The failed row: its line, then the prompt in a text field — as its value, markup and all, a text — the button, the note, and an empty line for what comes of a press.
+  const row = retryOfRow(popup, 1);
+  assert.equal(row.line.textContent, `2. 夜雨 — 失敗：${NSFW}`);
+  assert.deepEqual(row.box.children.map((part) => part.tagName), ["TEXTAREA", "BUTTON", "DIV", "DIV"]);
+  assert.deepEqual([row.field.value, row.field.maxLength, row.field.disabled], [PROMPT_2, 2000, false]);
+  assert.deepEqual([row.button.textContent, row.button.type, row.button.disabled], [RETRY_BUTTON, "button", false]);
+  assert.equal(row.note.textContent, RETRY_NOTE);
+  assert.ok(row.note.textContent.includes("每重試一次都會花費 Higgsfield credits"));
+  assert.equal(row.said.textContent, "");
+  assert.equal(row.box.children.some((part) => part.tagName === "IMG" || part.children.length > 0), false, "the prompt made no element");
+  // The rows of the clips that succeeded hold what they held: a line, a player, a link — nothing to edit, nothing to press.
+  for (const at of [0, 2]) {
+    assert.deepEqual(clipRowElements(popup)[at].children.map((part) => part.tagName), ["DIV", "VIDEO", "A"]);
+    assert.equal(retryOfRow(popup, at).field, undefined);
+  }
+  // Nothing was sent by showing it.
+  assert.deepEqual(retryPosts(popup), []);
+  assert.equal(timers.pending.size, 0);
+
+  // The owner corrects the wording and presses. While the server is asked: this row waits and says so — and nothing else of the panel does.
+  const firstRows = clipRowElements(popup);
+  const firstPlayer = firstRows[0].children[1];
+  let seenDuring;
+  during = () => {
+    seenDuring = {
+      row: [row.field.disabled, row.button.disabled, row.said.textContent],
+      panel: [$("oneClick").disabled, $("makeVideo").disabled, $("switchProject").disabled, line()],
+      film: mergedParts(popup),
+    };
+  };
+  row.field.value = `  ${EDITED_2}\n`;
+  const from = popup.requests.length;
+  await row.button.fire("click");
+  await popup.settle();
+  assert.deepEqual(seenDuring, {
+    row: [true, true, RETRY_SENDING],
+    panel: [false, false, false, mergedLine(HINTED_LINE)],
+    film: ["VIDEO blob:vivid-test/1", "A blob:vivid-test/1"],
+  });
+  // One request: the project, its breakdown, the clip's index, the prompt as it stands in the field. Nothing else — and nothing else was asked.
+  assert.deepEqual(askedSince(popup, from), ["POST /studio/render/retry"]);
+  assert.deepEqual(popup.requests[from].body, { projectId: "proj-1", breakdownId: "bd-1", index: 1, prompt: `  ${EDITED_2}\n` });
+  // Higgsfield took it: the row says it is being made again — no field, no button while it is — and the other rows are the same elements.
+  assert.deepEqual(clipRows(popup), [
+    ["1. 風起 — 完成", `VIDEO ${CLIP_URL}`, `A ${CLIP_URL}`],
+    ["2. 夜雨 — 已修改 prompt，重試排隊中…"],
+    ["3. 三 — 完成", `VIDEO ${CLIP_URL}&n=3`, `A ${CLIP_URL}&n=3`],
+  ]);
+  assert.equal(clipRowElements(popup)[0], firstRows[0]);
+  assert.equal(clipRowElements(popup)[0].children[1], firstPlayer, "a clip that is playing is not rebuilt by another clip's retry");
+  // The film of before is still the film of the clips that are done; the one button is free; one wait is on the clock — the retry's.
+  assert.deepEqual(mergedParts(popup), ["VIDEO blob:vivid-test/1", "A blob:vivid-test/1"]);
+  assert.equal($("oneClick").disabled, false);
+  assert.equal(timers.pending.size, 1);
+  assert.equal([...timers.pending.values()][0].ms, STUDIO_POLL_MS);
+
+  // 3 s later it is being made; the panel asked how the clips stand — a read.
+  state.clips = withSecond(queuedClip(1, "夜雨", { jobId: "job-4", status: "running", edited: true }));
+  await timers.fire();
+  await popup.settle();
+  assert.deepEqual(clipRows(popup)[1], ["2. 夜雨 — 已修改 prompt，重試製作中…"]);
+  assert.deepEqual(askedSince(popup, from), ["POST /studio/render/retry", "GET /studio/render"]);
+  assert.deepEqual(mergedParts(popup), ["VIDEO blob:vivid-test/1", "A blob:vivid-test/1"]);
+
+  // It succeeds: shown like any other clip — a player and a link on its own https address.
+  const RETRIED_URL = `${CLIP_URL}&n=2-again`;
+  state.clips = withSecond(queuedClip(1, "夜雨", { jobId: "job-4", status: "succeeded", url: RETRIED_URL, edited: true }));
+  await timers.fire();
+  await popup.settle();
+  assert.deepEqual(clipRows(popup), [
+    ["1. 風起 — 完成", `VIDEO ${CLIP_URL}`, `A ${CLIP_URL}`],
+    ["2. 夜雨 — 完成", `VIDEO ${RETRIED_URL}`, `A ${RETRIED_URL}`],
+    ["3. 三 — 完成", `VIDEO ${CLIP_URL}&n=3`, `A ${CLIP_URL}&n=3`],
+  ]);
+  assert.equal(clipRowElements(popup)[0].children[1], firstPlayer);
+  assert.equal(line(), "重試結束（3 支影片：3 支完成）");
+  assert.equal(timers.pending.size, 0);
+  // The film of before was of two clips: it is off the page, its bytes let go — and in its place it says so, with the way to merge again.
+  assert.deepEqual(urls.revoked, ["blob:vivid-test/1"]);
+  assert.equal($("oneClickMerged").hidden, false);
+  assert.deepEqual($("oneClickMerged").children.map((part) => [part.tagName, part.textContent]), [["DIV", RETRY_STALE], ["BUTTON", RETRY_REMERGE], ["DIV", RETRY_STALE_NOTE]]);
+  assert.equal($("oneClickMerged").children.some((part) => part.tagName === "VIDEO" || part.tagName === "A"), false, "no player and no link for a film that is no longer the film");
+  assert.equal($("oneClickClips").children.some((child) => child.tagName === "DETAILS"), false, "the rows are out of the fold: there is no film above them");
+  // Nothing was merged by itself: one merge so far — the press's.
+  assert.equal(popup.requests.filter(({ path }) => path === "/studio/render/stitch").length, 1);
+  assert.deepEqual(askedSince(popup, from), ["POST /studio/render/retry", "GET /studio/render", "GET /studio/render"]);
+
+  // 重新合併: the merge of brief 030 — the same route, the same two ids — and the film of the three clips is shown.
+  state.stitch = (body) => [200, { status: "done", videoUrl: `/studio/render/video?project=${body.projectId}&breakdown=${body.breakdownId}`, bytes: FILM.byteLength, clips: 3 }];
+  const merge = popup.requests.length;
+  const [, remerge] = $("oneClickMerged").children;
+  await remerge.fire("click");
+  await popup.settle();
+  assert.deepEqual(askedSince(popup, merge), ["POST /studio/render/stitch", "GET /studio/render/video"]);
+  assert.deepEqual(popup.requests[merge].body, { projectId: "proj-1", breakdownId: "bd-1" });
+  assert.deepEqual(mergedParts(popup), ["VIDEO blob:vivid-test/2", "A blob:vivid-test/2"]);
+  assert.equal(line(), mergedLine("重試結束（3 支影片：3 支完成）", 3));
+  const [again] = $("oneClickClips").children;
+  assert.deepEqual([again.tagName, again.open, again.children[0].textContent], ["DETAILS", false, "個別影片（3 支）"]);
+
+  // Counted over all of it: one project, one apply, one batch, one retry — and what is kept is what was kept before: no prompt.
+  for (const [method, path, count] of [["POST", "/studio/start", 1], ["POST", "/studio/apply", 1], ["POST", "/studio/render", 1], ["POST", "/studio/render/retry", 1], ["POST", "/studio/render/stitch", 2]]) {
+    assert.equal(popup.requests.filter((request) => request.method === method && request.path === path).length, count, `${method} ${path}`);
+  }
+  assert.deepEqual(Object.keys(popup.storage).sort(), ["mainText", "oneClickRender", "studioProject"]);
+  assert.equal(JSON.stringify(popup.storage).includes("石橋") || JSON.stringify(popup.storage).includes("onerror"), false);
+  assert.deepEqual(legacyAsks(popup), []);
+  assert.deepEqual(strayRequests(popup), []);
+  assert.equal($("studioAdvanced").open, false);
+  assert.deepEqual(popup.tabs, []);
+});
+
+test("brief 031, a retry that does not come off says why beside the row and keeps the prompt to correct again: nothing written, too long, a refusal of the server, a refusal of Higgsfield, a clip that failed again — the film of the other clips stays, and one press is one request", async (t) => {
+  const state = {};
+  const { popup, timers, urls, $, line } = await endedPanel(t, "fails", state);
+  const film = ["VIDEO blob:vivid-test/1", "A blob:vivid-test/1"];
+  /** Nothing of the film changed: the same player and link, nothing let go, no merge asked for again. */
+  const filmStays = (what) => {
+    assert.deepEqual(mergedParts(popup), film, what);
+    assert.deepEqual(urls.revoked, [], what);
+    assert.equal(popup.requests.filter(({ path }) => path === "/studio/render/stitch").length, 1, what);
+  };
+  let row = retryOfRow(popup, 1);
+
+  // Nothing written, or more than the server takes: said in the row, and nothing is asked — nothing is spent.
+  row.field.value = " \n ";
+  await row.button.fire("click");
+  await popup.settle();
+  assert.equal(row.said.textContent, retryPromptProblem("", 2000));
+  row.field.value = "雨".repeat(2001);
+  await row.button.fire("click");
+  await popup.settle();
+  assert.equal(row.said.textContent, "prompt 太長：現在 2001 字，這次最多 2000 字。請縮短後再按重試。沒有送出，也沒有花費。");
+  assert.deepEqual([row.field.disabled, row.button.disabled], [false, false]);
+  assert.deepEqual(retryPosts(popup), []);
+
+  // The server refuses (the clip is not one to send again, say) — and a second press while the first is on its way does nothing.
+  state.retry = () => {
+    void row.button.fire("click");
+    return [409, { error: "nothing was generated a second time: the clip of episode 2 is already being sent again" }];
+  };
+  row.field.value = EDITED_2;
+  await row.button.fire("click");
+  await popup.settle();
+  assert.equal(retryPosts(popup).length, 1, "one press, one request");
+  assert.equal(row.said.textContent, "重試沒有送出成功：nothing was generated a second time: the clip of episode 2 is already being sent again。可以修改 prompt 後再按一次。");
+  assert.deepEqual([row.field.value, row.field.disabled, row.button.disabled], [EDITED_2, false, false], "the edit is still there, and can be sent again");
+  assert.equal(clipRowElements(popup)[1].children[1], row.box, "the row is as it was");
+  assert.equal(timers.pending.size, 0);
+  filmStays("a refusal of the server");
+  // A server of before has no such route: said as that.
+  state.retry = undefined;
+  await row.button.fire("click");
+  await popup.settle();
+  assert.equal(row.said.textContent, "重試沒有送出成功：not found。可以修改 prompt 後再按一次。");
+
+  // Higgsfield refuses the prompt at once — with the very words of the failure before: the row is built anew from the answer all the same,
+  // with the prompt the server kept (the edit, as it sent it), and no wait is started for a clip that is not being made.
+  state.retry = (body) => {
+    state.clips = withSecond(failedClip({ jobId: "", prompt: body.prompt.trim(), edited: true }));
+    return [200, state.clips];
+  };
+  row.field.value = `${EDITED_2}  `;
+  await row.button.fire("click");
+  await popup.settle();
+  const refused = retryOfRow(popup, 1);
+  assert.notEqual(refused.box, row.box, "a new answer, a new row");
+  assert.equal(refused.line.textContent, `2. 夜雨 — 重試失敗：${NSFW}`);
+  assert.deepEqual([refused.field.value, refused.field.disabled, refused.button.disabled, refused.said.textContent], [EDITED_2, false, false, ""]);
+  assert.equal(timers.pending.size, 0);
+  filmStays("a refusal of Higgsfield");
+  // Refused a second time, in exactly the same words: nothing of the clip's line changed — and still the row is not left waiting.
+  refused.field.value = "夜雨，再改一次。";
+  await refused.button.fire("click");
+  await popup.settle();
+  const refusedAgain = retryOfRow(popup, 1);
+  assert.notEqual(refusedAgain.box, refused.box, "built anew from the second answer");
+  assert.equal(refusedAgain.line.textContent, `2. 夜雨 — 重試失敗：${NSFW}`);
+  assert.deepEqual([refusedAgain.field.value, refusedAgain.field.disabled, refusedAgain.button.disabled], ["夜雨，再改一次。", false, false], "it can be corrected and pressed again");
+  filmStays("a second refusal of Higgsfield");
+  row = refusedAgain;
+
+  // Corrected again: taken, made — and failed at Higgsfield. The reason is beside the row, the second edit is in the field, and the film stays.
+  state.retry = (body) => {
+    state.clips = withSecond(queuedClip(1, "夜雨", { jobId: "job-5", edited: true }));
+    state.sent = body.prompt;
+    return [201, state.clips];
+  };
+  row.field.value = "夜雨，第二次修改。";
+  await row.button.fire("click");
+  await popup.settle();
+  assert.deepEqual(clipRows(popup)[1], ["2. 夜雨 — 已修改 prompt，重試排隊中…"]);
+  state.clips = withSecond(failedClip({ jobId: "job-5", error: "the model gave up", prompt: state.sent, edited: true }));
+  await timers.fire();
+  await popup.settle();
+  const failedAgain = retryOfRow(popup, 1);
+  assert.equal(failedAgain.line.textContent, "2. 夜雨 — 重試失敗：the model gave up");
+  assert.deepEqual([failedAgain.field.value, failedAgain.button.textContent, failedAgain.note.textContent], ["夜雨，第二次修改。", RETRY_BUTTON, RETRY_NOTE]);
+  assert.equal(line(), "重試結束（3 支影片：2 支完成、1 支失敗）");
+  assert.equal(timers.pending.size, 0);
+  filmStays("a retry that failed at Higgsfield");
+  assert.equal($("oneClickMerged").children.some((part) => part.tagName === "BUTTON"), false, "nothing to merge again: the film is still the film of the clips that are done");
+  // Every press that reached the server was one request, with that press's words; no project, no apply and no batch were made by any of them.
+  assert.deepEqual(retryPosts(popup).map(({ body }) => body.prompt), [EDITED_2, EDITED_2, `${EDITED_2}  `, "夜雨，再改一次。", "夜雨，第二次修改。"]);
+  for (const path of ["/studio/start", "/studio/apply", "/studio/render"]) {
+    assert.equal(popup.requests.filter((request) => request.method === "POST" && request.path === path).length, 1, path);
+  }
+  assert.equal($("oneClick").disabled, false);
+});
+
+test("brief 031, where a retry is offered and what follows it: not for a server that sends no prompt; during a press the press's own wait carries it — no second one — and its end merges once; on a reopened panel it names the clips that were kept; a retry that makes a second finished clip offers the merge there was none of; and the wiring sends one clip, once, outside every loop", async (t) => {
+  // A server of before brief 031: a failed clip comes without a prompt — its row is a line, as it was, and nothing can be pressed.
+  const old = await endedPanel(t, "oldserver", {}, THREE_CLIPS);
+  assert.deepEqual(clipRows(old.popup)[1], [`2. 夜雨 — 失敗：${NSFW}`]);
+  assert.equal(retryOfRow(old.popup, 1).field, undefined);
+  assert.equal(old.line(), mergedLine(DONE_LINE), "and nothing is said of a retry");
+  assert.equal(old.$("oneClickClips").children[0].open, false);
+
+  // During a press: one clip is still being made, another has failed. Its retry is taken — and the press's own wait goes on asking: one timer, not two.
+  const state = {
+    retry: () => {
+      state.clips = renderOf([queuedClip(0, "風起", { status: "running" }), queuedClip(1, "夜雨", { jobId: "job-4", edited: true }), THREE_CLIPS.clips[2]]);
+      return [201, state.clips];
+    },
+  };
+  const running = await endedPanel(t, "midpress", state, renderOf([queuedClip(0, "風起", { status: "running" }), failedClip(), THREE_CLIPS.clips[2]]));
+  assert.equal(running.line().startsWith("4/5 generating"), true);
+  assert.equal(running.timers.pending.size, 1);
+  const mid = retryOfRow(running.popup, 1);
+  mid.field.value = EDITED_2;
+  await mid.button.fire("click");
+  await running.popup.settle();
+  assert.equal(retryPosts(running.popup).length, 1);
+  assert.equal(running.timers.pending.size, 1, "the press is already asking about the clips");
+  assert.deepEqual(clipRows(running.popup)[1], ["2. 夜雨 — 已修改 prompt，重試排隊中…"]);
+  assert.equal(running.$("oneClick").disabled, true, "the press itself is still running");
+  // All three end well: the press ends as a press does — its own line, one merge, of the three.
+  state.clips = renderOf([THREE_CLIPS.clips[0], queuedClip(1, "夜雨", { jobId: "job-4", status: "succeeded", url: `${CLIP_URL}&n=2`, edited: true }), THREE_CLIPS.clips[2]]);
+  await running.timers.fire();
+  await running.popup.settle();
+  assert.equal(running.line(), mergedLine("5/5 完成（3 支影片：3 支完成）（共 0 秒）"));
+  assert.deepEqual(mergedParts(running.popup), ["VIDEO blob:vivid-test/1", "A blob:vivid-test/1"]);
+  assert.equal(running.popup.requests.filter(({ path }) => path === "/studio/render/stitch").length, 1);
+  assert.equal(running.timers.pending.size, 0);
+  assert.equal(running.$("oneClick").disabled, false);
+
+  // A panel that was reopened on clips that had ended: the failed one can be sent again — for the project and the server that were kept.
+  const reopenState = { status: STUDIO_READY, clips: ONE_TO_RETRY, retry: () => [201, withSecond(queuedClip(1, "夜雨", { jobId: "job-4", edited: true }))] };
+  const timers = handTimers();
+  const stored = { mainText: CHAPTER_TEXT, studioProject: { projectId: "proj-1", base: BASE, breakdownId: "bd-1", studioUrl: STUDIO_URL }, oneClickRender: { projectId: "proj-1", base: BASE } };
+  const reopened = await openPanel("retry-reopened", stored, studioServer({ authenticated: true }, reopenState), { ...timers.globals, ...blobUrls().globals });
+  t.after(reopened.close);
+  assert.deepEqual(studioPaths(reopened).toSorted(), ["GET /studio/render", "GET /studio/render/video", "GET /studio/status", "POST /studio/render/stitch"], "reads, and the merge of brief 030 — nothing made");
+  const kept = retryOfRow(reopened, 1);
+  assert.equal(kept.field.value, PROMPT_2);
+  kept.field.value = EDITED_2;
+  await kept.button.fire("click");
+  await reopened.settle();
+  assert.deepEqual(retryPosts(reopened).map(({ body }) => body), [{ projectId: "proj-1", breakdownId: "bd-1", index: 1, prompt: EDITED_2 }]);
+  assert.equal(reopened.requests.some(({ method, path }) => method === "POST" && ["/studio/start", "/studio/apply", "/studio/render"].includes(path)), false, "a reopened panel's retry starts nothing else");
+
+  // One clip had succeeded, so there was no film; the retry of the other makes two — and the merge is offered, not made by itself.
+  const THIRD_FAILED = failedClip({ index: 2, jobId: "job-3", episode: 3, title: "三", prompt: "三" });
+  const pair = { retry: () => {
+    pair.clips = renderOf([THREE_CLIPS.clips[0], queuedClip(1, "夜雨", { jobId: "job-4", edited: true }), THIRD_FAILED]);
+    return [201, pair.clips];
+  } };
+  const two = await endedPanel(t, "second-clip", pair, renderOf([THREE_CLIPS.clips[0], failedClip(), THIRD_FAILED]));
+  assert.equal(two.line(), `5/5 完成（3 支影片：1 支完成、2 支失敗）（共 0 秒）\n${RETRY_HINT}`);
+  assert.equal(two.popup.requests.some(({ path }) => path === "/studio/render/stitch"), false);
+  assert.deepEqual([two.$("oneClickMerged").hidden, mergedParts(two.popup)], [true, []]);
+  // Both failed rows offer a retry, each with its own field and its own prompt; the second is sent — the third row is left as it is, still to be pressed.
+  assert.deepEqual([retryOfRow(two.popup, 1).field.value, retryOfRow(two.popup, 2).field.value], [PROMPT_2, "三"]);
+  const thirdRow = retryOfRow(two.popup, 2);
+  thirdRow.field.value = "三，還在改";
+  const second = retryOfRow(two.popup, 1);
+  second.field.value = EDITED_2;
+  await second.button.fire("click");
+  await two.popup.settle();
+  assert.deepEqual(retryPosts(two.popup).map(({ body }) => [body.index, body.prompt]), [[1, EDITED_2]]);
+  assert.equal(clipRowElements(two.popup)[2].children[1], thirdRow.box, "the other failed row is the same row");
+  assert.deepEqual([thirdRow.field.value, thirdRow.field.disabled, thirdRow.button.disabled], ["三，還在改", false, false], "what is being typed into it is not replaced, and it can be pressed");
+  pair.clips = renderOf([THREE_CLIPS.clips[0], queuedClip(1, "夜雨", { jobId: "job-4", status: "succeeded", url: `${CLIP_URL}&n=2`, edited: true }), THIRD_FAILED]);
+  await two.timers.fire();
+  await two.popup.settle();
+  assert.equal(two.line(), "重試結束（3 支影片：2 支完成、1 支失敗）");
+  assert.deepEqual(two.$("oneClickMerged").children.map((part) => [part.tagName, part.textContent]), [["DIV", RETRY_STALE], ["BUTTON", RETRY_REMERGE], ["DIV", RETRY_STALE_NOTE]]);
+  assert.equal(two.popup.requests.some(({ path }) => path === "/studio/render/stitch"), false, "offered, not done by itself");
+  assert.equal(retryOfRow(two.popup, 2).field.value, "三，還在改", "and the third row still holds what was typed");
+
+  // A clip that was sent again and never ends: after the 60 minutes of every wait the panel stops asking, and says it is still being made.
+  const clock = { now: 1_700_000_000_000 };
+  class TestDate extends Date {
+    static now() {
+      return clock.now;
+    }
+  }
+  const slowState = { status: STUDIO_READY, clips: ONE_TO_RETRY, retry: () => {
+    slowState.clips = withSecond(queuedClip(1, "夜雨", { jobId: "job-4", status: "running", edited: true }));
+    return [201, slowState.clips];
+  } };
+  const slowTimers = handTimers();
+  const slow = await openPanel("retry-slow", { mainText: CHAPTER_TEXT }, studioServer({ authenticated: true }, slowState), { ...slowTimers.globals, ...blobUrls().globals, Date: TestDate });
+  t.after(slow.close);
+  await slow.$("oneClick").fire("click");
+  await slow.settle();
+  const slowRow = retryOfRow(slow, 1);
+  slowRow.field.value = EDITED_2;
+  await slowRow.button.fire("click");
+  await slow.settle();
+  clock.now += STUDIO_WAIT_MS;
+  await slowTimers.fire();
+  await slow.settle();
+  assert.equal(slow.$("oneClickStatus").textContent, "4/5 generating：已經等了 60 分鐘，面板停止自動檢查（3 支影片：2 支完成、1 支製作中）。影片還在 Higgsfield 製作：重新開啟這個面板會再檢查一次。");
+  assert.equal(slowTimers.pending.size, 0);
+  assert.deepEqual(clipRows(slow)[1], ["2. 夜雨 — 已修改 prompt，重試製作中…"]);
+  assert.deepEqual(mergedParts(slow), ["VIDEO blob:vivid-test/1", "A blob:vivid-test/1"], "the film of the clips that are done stays");
+  assert.equal(retryPosts(slow).length, 1);
+
+  // The wiring. The retry is asked for in one function — one request, no loop, nothing else started — behind the button of a failed row.
+  const retryJs = POPUP_JS.slice(POPUP_JS.indexOf("async function retryClip(")).split("\n}\n")[0];
+  assert.equal(POPUP_JS.split("studioRetry(").length - 1, 1, "asked in one place");
+  assert.equal(retryJs.split("await studioRetry(").length - 1, 1);
+  assert.equal(/\bfor \(|\bwhile \(/.test(retryJs), false, "no loop: one press, one request");
+  assert.equal(/studioStart|studioApply|studioRender\(|studioAdopt|studioStitch|mergeClips/.test(retryJs), false, "a retry makes no project, applies nothing, starts no batch and merges nothing");
+  assert.match(retryJs, /if \(!target \|\| button\.disabled\) \{\n    return;\n  \}/, "a row that is waiting is not sent a second time");
+  assert.match(retryJs, /field\.disabled = true;\n  button\.disabled = true;\n  show\(said, RETRY_SENDING\);/);
+  assert.equal(/studio\.busy|\$\("oneClick"\)|updateStudio/.test(retryJs), false, "only the row waits: the panel's own buttons are not touched");
+  const partsJs = POPUP_JS.slice(POPUP_JS.indexOf("function retryParts(")).split("\n}\n")[0];
+  assert.match(partsJs, /field\.value = clip\.prompt;/, "the prompt is a text field's value");
+  assert.equal(POPUP_JS.split("retryClip(").length - 1, 2, "the definition, and the button of a failed row");
+  assert.match(POPUP_JS, /if \(canRetry\(clip\)\) \{\n    return \[line, retryParts\(clip\)\];\n  \}/);
+  // The wait after a retry is the wait of every press — a read — and what follows it merges nothing by itself.
+  const followJs = POPUP_JS.slice(POPUP_JS.indexOf("async function followRetry(")).split("\n}\n")[0];
+  assert.equal(/studioRetry|studioStitch|mergeClips|studioStart|studioApply|studioRender\(/.test(followJs), false);
+  assert.match(followJs, /render = await watchRender\(target\.base, target\.projectId, first, run, \(\) => \{\}\);/);
+  // The page itself gained no control: the field and the buttons are built for a failed row, by the panel. And it still has no word of merging.
+  assert.equal(PANEL_HTML.split("<textarea").length - 1, 1);
+  assert.equal(PANEL_HTML.split("<button").length - 1, 17);
+  assert.equal(/重試|retry/i.test(PANEL_HTML.replace(/<style>[\s\S]*?<\/style>/, "")), false, "outside its style sheet the page says nothing of a retry: there is none until a clip has failed");
+  assert.equal(/innerHTML|outerHTML|insertAdjacentHTML|document\.write/.test(POPUP_JS), false);
+  assert.equal(POPUP_JS.split("confirm: true").length - 1, 2, "no new approval is written anywhere");
 });
 
 test("these tests never used the real fetch", () => {
