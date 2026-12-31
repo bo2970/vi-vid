@@ -64,6 +64,13 @@ import {
   studioRestart,
   studioAdopt,
   studioProjects,
+  ONE_CLICK_ALREADY_APPLIED,
+  ONE_CLICK_RESUMED,
+  describeLoadedElsewhere,
+  describeLoadedGone,
+  describeLoadedNote,
+  describeLoadedProblem,
+  isStudioId,
   batchVideoUrl,
   buildBodyFor,
   buildQuoteBody,
@@ -1957,7 +1964,11 @@ async function startApp() {
 // applies the breakdown when asked and confirmed. Nothing here cuts the text, writes a prompt
 // or asks for a scene plan.
 
-/** The project of the last hand-over, kept in `chrome.storage.local`: its ids and its address in Studio. Never the text. */
+/**
+ * The project of the last hand-over — or the one that was loaded — kept in `chrome.storage.local`:
+ * its ids and its address in Studio, and for a loaded one that it is loaded and its folder's id
+ * (brief 029). Never the text, and not the project's name.
+ */
 const STUDIO_KEY = "studioProject";
 
 const studio = {
@@ -1968,6 +1979,16 @@ const studio = {
   studioUrl: "",
   /** Whether the server still answers for the project: it forgets it on logout, on a new login and on restart. */
   held: false,
+  /**
+   * Whether the project was loaded — picked in 其他專案… and taken with 載入這個專案 (brief 029). While
+   * it is, 一鍵產出影片 renders this project and hands no text over. A project made here by a
+   * hand-over is not a loaded one; 改用上面的文字 lets a loaded one go.
+   */
+  loaded: false,
+  /** The folder Higgsfield's list named for a loaded project — what the server places its clips into. `""` when it named none. */
+  defaultFolderId: "",
+  /** A loaded project's name as the picker listed it: for the lines on screen, never stored. */
+  name: "",
   /** The breakdown as it was last reported; `undefined` until it was. */
   breakdown: undefined,
   /** What applying would create, as text — there once 套用分鏡 has asked. `""` while there is none to confirm. */
@@ -1985,6 +2006,10 @@ function saveStudio() {
     storeRemove(STUDIO_KEY);
     return;
   }
+  if (studio.loaded) {
+    storeSet(STUDIO_KEY, { projectId: studio.projectId, base: studio.base, breakdownId: studio.breakdownId, studioUrl: studio.studioUrl, loaded: true, defaultFolderId: studio.defaultFolderId });
+    return;
+  }
   storeSet(STUDIO_KEY, { projectId: studio.projectId, base: studio.base, breakdownId: studio.breakdownId, studioUrl: studio.studioUrl });
 }
 
@@ -1997,6 +2022,16 @@ function restoreStudio(saved) {
   studio.breakdownId = typeof saved.breakdownId === "string" ? saved.breakdownId : "";
   studio.studioUrl = isStudioUrl(saved.studioUrl) ? saved.studioUrl : "";
   studio.held = true; // until the server says otherwise
+  // Brief 029: loaded only when it was stored as exactly that; its folder only as a plain id.
+  studio.loaded = saved.loaded === true;
+  studio.defaultFolderId = studio.loaded && isStudioId(saved.defaultFolderId) ? saved.defaultFolderId : "";
+}
+
+/** The project the panel holds from here on is one made for the text of ①: not a loaded one (brief 029). */
+function notLoaded() {
+  studio.loaded = false;
+  studio.defaultFolderId = "";
+  studio.name = "";
 }
 
 /** One line of a list of ②: `title` in bold when there is `detail` under it, as text — never as markup. */
@@ -2040,6 +2075,13 @@ function updateStudio() {
   $("confirmApply").disabled = studio.busy;
   $("makeVideo").disabled = studio.busy;
   $("oneClick").disabled = studio.busy;
+  // Brief 029: while a project is loaded, the note above the one button says what the button does now — in place of the note of a new project.
+  const loaded = studio.loaded && studio.projectId !== "";
+  $("loadedNote").textContent = loaded ? describeLoadedNote(studio.name) : "";
+  $("loadedNote").hidden = !loaded;
+  $("oneClickNote").hidden = loaded;
+  $("unloadProject").hidden = !loaded;
+  $("unloadProject").disabled = studio.busy;
 }
 
 /** Run one Studio operation; a click while another one runs is ignored. An error ends up, in red, in the status line of ②. */
@@ -2092,6 +2134,7 @@ async function handToStudio() {
   studio.held = true;
   studio.breakdown = undefined;
   studio.preview = "";
+  notLoaded();
   show($("applyStatus"), "");
   saveStudio();
   updateStudio();
@@ -2114,7 +2157,11 @@ async function listStudioProjects() {
   show(out, projectChoices.length === 0 ? "這個帳號沒有 Studio 專案。" : `找到 ${projectChoices.length} 個專案；選一個後按「載入這個專案」。`);
 }
 
-/** Adopt the picked project through the same read-only path a restarted server uses. */
+/**
+ * Adopt the picked project through the same read-only path a restarted server uses — and, since
+ * brief 029, with the folder Higgsfield's list names for it, so that the server can place its
+ * clips. From here on the project is loaded: 一鍵產出影片 renders it and hands no text over.
+ */
 async function loadPickedProject() {
   const choice = projectChoices.find((entry) => entry.projectId === $("projectSelect").value);
   if (!choice) {
@@ -2123,7 +2170,7 @@ async function loadPickedProject() {
   const base = serverUrl();
   show($("studioStatus"), "載入專案中…（不重抓文字、不開新專案）");
   const studioUrl = choice.studioUrl;
-  const adopted = await studioAdopt(base, { projectId: choice.projectId, studioUrl });
+  const adopted = await studioAdopt(base, { projectId: choice.projectId, studioUrl, defaultFolderId: choice.defaultFolderId });
   studio.run += 1;
   studio.projectId = adopted.projectId === "" ? choice.projectId : adopted.projectId;
   studio.base = base;
@@ -2132,10 +2179,26 @@ async function loadPickedProject() {
   studio.held = true;
   studio.breakdown = undefined;
   studio.preview = "";
+  studio.loaded = true;
+  studio.defaultFolderId = choice.defaultFolderId;
+  studio.name = choice.name;
   $("projectPicker").hidden = true;
   saveStudio();
   updateStudio();
   followStudio();
+}
+
+/**
+ * 改用上面的文字 (brief 029): let go of the loaded project, so that 一鍵產出影片 hands the text of ①
+ * over again. Nothing is asked of the server or of Higgsfield: the project stays as it is, and
+ * stays the one 進階 shows.
+ */
+function unloadStudioProject() {
+  notLoaded();
+  saveStudio();
+  updateStudio();
+  show($("oneClickStatus"), "");
+  show($("studioStatus"), "已改回使用上面的文字：按「一鍵產出影片」會把全文交給 Higgsfield、建立新的專案。原本載入的專案還在 Higgsfield，沒有任何變動。");
 }
 
 /** Supersede a stuck breakdown with a new analysis of the script already held by the server. */
@@ -2191,11 +2254,12 @@ async function watchStudio(report = undefined) {
       if (err?.status === 404) {
         // A restarted server forgets its projects, but the panel kept the id and the Studio
         // address. Ask the server to re-register the SAME project once — no re-upload.
-        if (!adopted && projectId !== "" && studio.studioUrl !== "") {
+        if (!adopted && projectId !== "" && (studio.studioUrl !== "" || studio.loaded)) {
           adopted = true;
           show(out, "server 重新啟動，正在接回原專案…（不重抓文字、不開新專案）");
           try {
-            const back = await studioAdopt(base, { projectId, studioUrl: studio.studioUrl });
+            // Brief 029: a loaded project goes back with the folder its clips are placed into.
+            const back = await studioAdopt(base, { projectId, studioUrl: studio.studioUrl, defaultFolderId: studio.defaultFolderId });
             if (run !== studio.run) {
               return;
             }
@@ -2424,15 +2488,69 @@ async function watchRender(base, projectId, first, run, report) {
 }
 
 /** The last line of a press, once the clips have ended — or the wait for them has: done, nothing came of it, or still being made. */
-function showOneClickEnd(render, seconds) {
+function showOneClickEnd(render, seconds, notes = []) {
   const out = $("oneClickStatus");
   if (render.status === "running") {
     show(out, `4/5 generating：已經等了 ${Math.round(STUDIO_WAIT_MS / 60000)} 分鐘，面板停止自動檢查（${describeClipCounts(render)}）。影片還在 Higgsfield 製作：重新開啟這個面板會再檢查一次。`, true);
   } else if (render.status === "failed") {
     show(out, describeOneClickFailure("generate", `沒有一支影片成功（${describeClipCounts(render)}）。原因列在下面每一支的後面`), true);
   } else {
-    show(out, describeOneClickStage("done", seconds, describeOneClickResult(render)));
+    // `notes` (brief 029): what this press did not do again — an apply, the clips — said first, so "done" is not read as "made again".
+    show(out, describeOneClickStage("done", seconds, [...notes, describeOneClickResult(render)].join("；")));
   }
+}
+
+/**
+ * Brief 029 — a press on a loaded project, in place of stages 1 and 2: one look at how the
+ * project's breakdown stands, and the id of the breakdown to render. A read; a server that has
+ * restarted is asked once to take the same project back, with its folder (`/studio/adopt`, a read
+ * at Higgsfield too). Rejects — saying that no project was made and no text sent, and where in
+ * 進階 to go — when the project is another server's, cannot be taken back, or its breakdown is not
+ * ready. It never falls back to the text of ①.
+ */
+async function loadedBreakdown(base) {
+  const { projectId } = studio;
+  if (studio.base !== base) {
+    throw new Error(describeLoadedElsewhere(studio.base));
+  }
+  // From here on this look is the one that counts: a poll of 進階 left over from before lets go.
+  studio.run += 1;
+  let breakdown;
+  try {
+    breakdown = await studioStatus(base, projectId);
+  } catch (err) {
+    if (err?.status !== 404) {
+      throw err;
+    }
+    let back;
+    try {
+      back = await studioAdopt(base, { projectId, studioUrl: studio.studioUrl, defaultFolderId: studio.defaultFolderId });
+    } catch (adoptErr) {
+      studio.held = false;
+      studio.breakdown = undefined;
+      studio.preview = "";
+      updateStudio();
+      throw new Error(describeLoadedGone(message(adoptErr)));
+    }
+    studio.breakdownId = back.breakdownId;
+    saveStudio();
+    breakdown = await studioStatus(base, projectId);
+  }
+  studio.held = true;
+  studio.breakdown = breakdown;
+  if (breakdown.breakdownId !== "" && breakdown.breakdownId !== studio.breakdownId) {
+    studio.breakdownId = breakdown.breakdownId;
+    saveStudio();
+  }
+  updateStudio();
+  const problem = describeLoadedProblem(breakdown, studio.breakdownId);
+  if (problem !== "") {
+    if (studioPhase(breakdown.status) === "working") {
+      followStudio(); // 進階 goes on showing how it stands
+    }
+    throw new Error(problem);
+  }
+  return studio.breakdownId;
 }
 
 /**
@@ -2440,14 +2558,22 @@ function showOneClickEnd(render, seconds) {
  * in which. One press at a time: the button, and the buttons of 進階, wait until it has ended.
  * The press is the approval to apply the breakdown and to generate: the confirmed apply goes
  * out once, after the breakdown is ready, and is never sent again for the same press.
+ *
+ * Brief 029 — while a project is loaded (`studio.loaded`: picked in 其他專案…), the press renders
+ * that project instead: nothing is handed over — the text of ① is not even read — no project is
+ * made, and the chain starts at the apply, once the project's breakdown was seen ready. Whether
+ * anything is applied or generated a second time is the server's to decide, and it says so
+ * (`already`, `resumed`). A loaded project that cannot be rendered is reported; the press never
+ * falls back to making a new one from the text.
  */
 async function oneClickVideo() {
   if (studio.busy) {
     return;
   }
   const out = $("oneClickStatus");
-  const text = $("mainText").value;
-  const problem = studioTextProblem(text);
+  const loaded = studio.loaded && studio.projectId !== "";
+  const text = loaded ? "" : $("mainText").value;
+  const problem = loaded ? "" : studioTextProblem(text);
   if (problem !== "") {
     show(out, `錯誤：${problem}`, true);
     return;
@@ -2456,7 +2582,7 @@ async function oneClickVideo() {
   updateStudio();
   const started = Date.now();
   const seconds = () => (Date.now() - started) / 1000;
-  let stage = "create";
+  let stage = loaded ? "load" : "create";
   try {
     const base = serverUrl();
     let account;
@@ -2476,40 +2602,53 @@ async function oneClickVideo() {
     storeRemove(ONE_CLICK_KEY);
     showClips(undefined);
 
-    // 1 建立專案: the whole text, posted once.
-    show(out, describeOneClickStage("create", seconds()));
-    const project = await studioStart(base, text);
-    studio.run += 1;
-    studio.projectId = project.projectId;
-    studio.base = base;
-    studio.breakdownId = project.breakdownId;
-    studio.studioUrl = project.studioUrl;
-    studio.held = true;
-    studio.breakdown = undefined;
-    studio.preview = "";
-    show($("applyStatus"), "");
-    saveStudio();
-    updateStudio();
-    const { projectId } = project;
+    let projectId;
+    let breakdownId;
+    if (loaded) {
+      // 1 使用已載入的專案 (brief 029): no hand-over, no new project — one look at its breakdown, then on to the apply.
+      show(out, describeOneClickStage("load", seconds(), studio.name));
+      ({ projectId } = studio);
+      breakdownId = await loadedBreakdown(base);
+      if (studio.projectId !== projectId || run !== press.run) {
+        return;
+      }
+    } else {
+      // 1 建立專案: the whole text, posted once.
+      show(out, describeOneClickStage("create", seconds()));
+      const project = await studioStart(base, text);
+      studio.run += 1;
+      studio.projectId = project.projectId;
+      studio.base = base;
+      studio.breakdownId = project.breakdownId;
+      studio.studioUrl = project.studioUrl;
+      studio.held = true;
+      studio.breakdown = undefined;
+      studio.preview = "";
+      notLoaded();
+      show($("applyStatus"), "");
+      saveStudio();
+      updateStudio();
+      ({ projectId } = project);
 
-    // 2 Higgsfield analyzing: the poll of 進階, to ready or failed.
-    stage = "analyze";
-    show(out, describeOneClickStage("analyze", seconds()));
-    await watchStudio((breakdown) => show(out, describeOneClickStage("analyze", seconds(), breakdown.status)));
-    if (studio.projectId !== projectId || run !== press.run) {
-      return;
+      // 2 Higgsfield analyzing: the poll of 進階, to ready or failed.
+      stage = "analyze";
+      show(out, describeOneClickStage("analyze", seconds()));
+      await watchStudio((breakdown) => show(out, describeOneClickStage("analyze", seconds(), breakdown.status)));
+      if (studio.projectId !== projectId || run !== press.run) {
+        return;
+      }
+      if (!studio.held) {
+        throw new Error(STUDIO_GONE);
+      }
+      const phase = studio.breakdown === undefined ? "working" : studioPhase(studio.breakdown.status);
+      if (phase === "failed") {
+        throw new Error(`Higgsfield 的分鏡失敗了：${studio.breakdown.error || "Higgsfield 沒有說明原因"}。可以修改文字後再按一次（會建立新的專案）`);
+      }
+      if (phase !== "ready") {
+        throw new Error(`Higgsfield 等了 ${Math.round(STUDIO_WAIT_MS / 60000)} 分鐘還沒有整理完，面板已停止等待。專案還在 Higgsfield：可以到「進階」重新開啟面板後按「重新分析」，或再按一次重新開始`);
+      }
+      ({ breakdownId } = studio);
     }
-    if (!studio.held) {
-      throw new Error(STUDIO_GONE);
-    }
-    const phase = studio.breakdown === undefined ? "working" : studioPhase(studio.breakdown.status);
-    if (phase === "failed") {
-      throw new Error(`Higgsfield 的分鏡失敗了：${studio.breakdown.error || "Higgsfield 沒有說明原因"}。可以修改文字後再按一次（會建立新的專案）`);
-    }
-    if (phase !== "ready") {
-      throw new Error(`Higgsfield 等了 ${Math.round(STUDIO_WAIT_MS / 60000)} 分鐘還沒有整理完，面板已停止等待。專案還在 Higgsfield：可以到「進階」重新開啟面板後按「重新分析」，或再按一次重新開始`);
-    }
-    const { breakdownId } = studio;
 
     // 3 套用: this press is the approval. The server reads what applying would create first, applies once,
     // and checks Higgsfield's state itself when the outcome is unknown — the panel never sends it twice.
@@ -2519,6 +2658,9 @@ async function oneClickVideo() {
     if (!applied.applied) {
       throw new Error("server 沒有回報已套用，沒有產出影片");
     }
+    // Brief 029: what the server says this press did not do a second time. Kept in the lines that follow —
+    // a line of its own would be replaced before it could be read.
+    const notes = applied.already ? [ONE_CLICK_ALREADY_APPLIED] : [];
     if (applied.studioUrl !== "" && applied.studioUrl !== studio.studioUrl) {
       studio.studioUrl = applied.studioUrl;
       saveStudio();
@@ -2527,19 +2669,23 @@ async function oneClickVideo() {
 
     // 4 generating: the clips are started once, then asked about until each has ended.
     stage = "generate";
-    show(out, describeOneClickStage("generate", seconds()));
+    show(out, describeOneClickStage("generate", seconds(), notes.join("；")));
     const first = await studioRender(base, { projectId, breakdownId });
     storeSet(ONE_CLICK_KEY, { projectId, base });
+    if (first.resumed === true) {
+      // Clips the server already held for this breakdown: it started none.
+      notes.push(ONE_CLICK_RESUMED);
+    }
     const render = await watchRender(base, projectId, first, run, (now) => {
       if (now.status === "running") {
-        show(out, describeOneClickStage("generate", seconds(), describeClipCounts(now)));
+        show(out, describeOneClickStage("generate", seconds(), [...notes, describeClipCounts(now)].join("；")));
       }
     });
     if (render === undefined) {
       return;
     }
     // 5 完成.
-    showOneClickEnd(render, seconds());
+    showOneClickEnd(render, seconds(), notes);
   } catch (err) {
     show(out, describeOneClickFailure(stage, message(err)), true);
   } finally {
@@ -2639,6 +2785,7 @@ async function startStudio() {
   $("makeVideo").addEventListener("click", () => studioOp(handToStudio));
   $("switchProject").addEventListener("click", () => studioOp(listStudioProjects));
   $("loadProject").addEventListener("click", () => studioOp(loadPickedProject));
+  $("unloadProject").addEventListener("click", () => studioOp(unloadStudioProject));
   $("openStudio").addEventListener("click", openStudio);
   $("applyStudio").addEventListener("click", () => studioOp(previewStudioApply));
   $("restartBreakdown").addEventListener("click", () => studioOp(restartStudioBreakdown));

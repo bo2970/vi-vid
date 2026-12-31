@@ -2236,7 +2236,8 @@ export async function studioStatus(baseUrl, projectId, fetchImpl = fetch) {
  * `confirm` is exactly `true`. Without it the server reads what applying would create and applies
  * nothing: `{ applied: false, preview }`. With it the server reads that again and then applies:
  * `{ applied: true, preview, studioUrl }`. There is no other way to apply, and none that does not
- * say `confirm: true`.
+ * say `confirm: true`. For a project that was loaded the server asks Higgsfield's state first,
+ * and applies nothing a second time: `{ applied: true, already: true, … }` (brief 029).
  */
 export async function studioApply(baseUrl, { projectId, breakdownId, confirm } = {}, fetchImpl = fetch) {
   const answer = await call(fetchImpl, `${serverBase(baseUrl)}/studio/apply`, {
@@ -2244,15 +2245,36 @@ export async function studioApply(baseUrl, { projectId, breakdownId, confirm } =
     headers: JSON_POST,
     body: JSON.stringify({ projectId: text(projectId), breakdownId: text(breakdownId), ...(confirm === true ? { confirm: true } : {}) }),
   });
-  return { applied: answer.applied === true, preview: isRecord(answer.preview) ? answer.preview : {}, studioUrl: isStudioUrl(answer.studioUrl) ? answer.studioUrl : "" };
+  return {
+    applied: answer.applied === true,
+    preview: isRecord(answer.preview) ? answer.preview : {},
+    studioUrl: isStudioUrl(answer.studioUrl) ? answer.studioUrl : "",
+    // Brief 029: the server sent no apply, because Higgsfield's state shows the project applied already.
+    ...(answer.already === true ? { already: true } : {}),
+  };
 }
 
-/** Re-register a project this server held before it restarted, using the panel's saved id/address. */
-export async function studioAdopt(baseUrl, { projectId, studioUrl } = {}, fetchImpl = fetch) {
+/**
+ * Whether `value` is an id of Higgsfield's that the panel may hand back to the server — a
+ * project's folder, as the picker read it: letters, digits and `. _ : -`, at most 128 characters,
+ * which is what the server's `/studio/adopt` takes. Anything else is not sent at all.
+ */
+export function isStudioId(value) {
+  return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value);
+}
+
+/**
+ * `POST {baseUrl}/studio/adopt`: register a project that exists at Higgsfield with the server —
+ * one it held before it restarted, or one picked from the list — by its id and address. Since
+ * brief 029 the folder the list named for it (`defaultFolderId`) goes with it when it is a plain
+ * id: it is where the server places the project's clips. Without one the field is left out —
+ * a folder is never made up. A read at Higgsfield: nothing is written, applied or generated.
+ */
+export async function studioAdopt(baseUrl, { projectId, studioUrl, defaultFolderId } = {}, fetchImpl = fetch) {
   const answer = await call(fetchImpl, `${serverBase(baseUrl)}/studio/adopt`, {
     method: "POST",
     headers: JSON_POST,
-    body: JSON.stringify({ projectId: text(projectId), studioUrl: isStudioUrl(studioUrl) ? studioUrl : "" }),
+    body: JSON.stringify({ projectId: text(projectId), studioUrl: isStudioUrl(studioUrl) ? studioUrl : "", ...(isStudioId(defaultFolderId) ? { defaultFolderId } : {}) }),
   });
   return {
     projectId: text(answer.projectId),
@@ -2262,7 +2284,11 @@ export async function studioAdopt(baseUrl, { projectId, studioUrl } = {}, fetchI
   };
 }
 
-/** The account's Studio projects, for the panel's 切換專案 picker. Read-only. */
+/**
+ * The account's Studio projects, for the panel's 其他專案… picker. Read-only. Each is `{ projectId,
+ * name, studioUrl, defaultFolderId }`; `defaultFolderId` (brief 029) is the folder Higgsfield's
+ * list names for the project — a plain id, or `""` when it names none.
+ */
 export async function studioProjects(baseUrl, fetchImpl = fetch) {
   const answer = await call(fetchImpl, `${serverBase(baseUrl)}/studio/projects`);
   const projects = Array.isArray(answer.projects) ? answer.projects : [];
@@ -2271,6 +2297,7 @@ export async function studioProjects(baseUrl, fetchImpl = fetch) {
       projectId: text(project?.projectId),
       name: text(project?.name),
       studioUrl: isStudioUrl(project?.studioUrl) ? project.studioUrl : "",
+      defaultFolderId: isStudioId(project?.defaultFolderId) ? project.defaultFolderId : "",
     }))
     .filter((project) => project.projectId !== "");
 }
@@ -2360,6 +2387,12 @@ export function describeStudioPreview(preview) {
 export const ONE_CLICK_STAGES = ["create", "analyze", "apply", "generate", "done"];
 /** Said in the settings when 一鍵產出影片 is pressed without a login. */
 export const ONE_CLICK_NEEDS_LOGIN = "一鍵產出影片需要先登入 Higgsfield：專案和影片都會建立在登入的帳號裡。";
+/** Said in the line of a press whose clips the server already held (`resumed`): nothing was generated a second time (brief 029). */
+export const ONE_CLICK_RESUMED = "沿用已經開始的影片，沒有再產出一次";
+/** Said in the lines of a press whose apply the server did not send, because Higgsfield's state already shows one (`already`) — brief 029. */
+export const ONE_CLICK_ALREADY_APPLIED = "分鏡已經套用過，沒有再套用一次";
+/** What every line about a loaded project that could not be rendered says: the press did not fall back to the text of ①. */
+const LOADED_UNTOUCHED = "沒有建立新專案，也沒有送出上面的文字";
 /** Said when the server no longer holds the clips the panel was following (it forgets them on logout, on a new login and on restart). */
 export const ONE_CLICK_GONE = "server 已經不記得這次產出的影片（登出、重新登入或 server 重新啟動後就會清掉）。已經開始的影片還是會在 Higgsfield 的專案資料夾裡完成，可以到「進階」按「在 Studio 開啟」去看。";
 
@@ -2392,6 +2425,8 @@ function readRender(answer) {
     clips,
     episodes: typeof answer.episodes === "number" && Number.isFinite(answer.episodes) ? answer.episodes : clips.length,
     skipped: typeof answer.skipped === "number" && Number.isFinite(answer.skipped) && answer.skipped > 0 ? Math.floor(answer.skipped) : 0,
+    // Brief 029: the server already held these clips — this request started none.
+    ...(answer.resumed === true ? { resumed: true } : {}),
   };
 }
 
@@ -2399,7 +2434,9 @@ function readRender(answer) {
  * `POST {baseUrl}/studio/render` with `{ projectId, breakdownId }` and nothing else — no prompt,
  * no model, no scene: the server writes the prompts from Higgsfield's own breakdown and starts
  * the clips, once. Resolves to `{ status, clips: [{ index, jobId, status, url, error, episode,
- * title, promptSource }], episodes, skipped }`; `url` is a plain https address or `""`.
+ * title, promptSource }], episodes, skipped }`; `url` is a plain https address or `""`. With
+ * `resumed: true` when the server answered with clips it already held for the breakdown, and
+ * started none (brief 029).
  */
 export async function studioRender(baseUrl, { projectId, breakdownId } = {}, fetchImpl = fetch) {
   const answer = await call(fetchImpl, `${serverBase(baseUrl)}/studio/render`, {
@@ -2433,6 +2470,9 @@ function waited(seconds) {
  * long it has taken, and what that stage has to say (`detail`: Higgsfield's word for the
  * analysis, the counts of the clips). Every line starts with the stage's number, so where it is
  * can be told at a glance.
+ *
+ * Brief 029, for a press on a project that was loaded: `load` stands in for stages 1 and 2 —
+ * the project is used as it is, none is made and no text is sent (`detail` is its name).
  */
 export function describeOneClickStage(stage, seconds = 0, detail = "") {
   const extra = text(detail) === "" ? "" : `（${text(detail)}）`;
@@ -2440,6 +2480,8 @@ export function describeOneClickStage(stage, seconds = 0, detail = "") {
   switch (stage) {
     case "create":
       return `1/5 建立專案：把全文交給 Higgsfield…（${took}）`;
+    case "load":
+      return `1/5 使用已載入的專案${quotedName(detail)}：不建立新專案，也不送出上面的文字…（${took}）`;
     case "analyze":
       return `2/5 Higgsfield analyzing：Higgsfield 正在讀全文、整理角色和分集${extra}…（${took}）。這一步通常要幾分鐘。`;
     case "apply":
@@ -2455,8 +2497,54 @@ export function describeOneClickStage(stage, seconds = 0, detail = "") {
 
 /** What went wrong, and in which stage — so a press that stops says where it stopped. */
 export function describeOneClickFailure(stage, reason) {
-  const where = { create: "1/5 建立專案", analyze: "2/5 Higgsfield analyzing", apply: "3/5 套用", generate: "4/5 generating" }[stage] ?? "一鍵產出影片";
+  const where = { create: "1/5 建立專案", load: "1/5 使用已載入的專案", analyze: "2/5 Higgsfield analyzing", apply: "3/5 套用", generate: "4/5 generating" }[stage] ?? "一鍵產出影片";
   return `${where} 失敗：${text(reason) || "沒有說明原因"}`;
+}
+
+/** A project's name as the lines show it: on one line, cut to `STUDIO_NAME_CHARS`, in 「」 — or `""` for none. The same in every line that names it. */
+function quotedName(name) {
+  const shown = typeof name === "string" ? clipText(name.replace(/\s+/g, " ").trim(), STUDIO_NAME_CHARS).trim() : "";
+  return shown === "" ? "" : `「${shown}」`;
+}
+
+/**
+ * The note above 一鍵產出影片 while a project is loaded (brief 029) — it stands in for the note of a
+ * new project: which project, what the press does with it, what it does not do, and the way back.
+ * `name` is the project's name as the picker listed it; a panel that was reopened has none to show.
+ */
+export function describeLoadedNote(name) {
+  return (
+    `已載入 Studio 專案${quotedName(name)}：現在按「一鍵產出影片」會直接用這個專案——套用它的分鏡（已經套用過就不再套用），再照它的分集產出影片，會花費 credits。` +
+    "不會建立新專案，也不會送出上面的文字。這個專案已經開始過的影片，在 server 重新啟動之前不會再產出一次。" +
+    "要改用上面的文字建立新的專案，請到「進階」按「改用上面的文字」。"
+  );
+}
+
+/**
+ * Why a loaded project cannot be rendered by this press, or `""` when it can: its breakdown
+ * (`studioStatus`'s answer) failed at Higgsfield, is still being made, or is ready with no id to
+ * name it by. Every one of them says that nothing was made or sent in its stead, and where in
+ * 進階 to go from here (brief 029).
+ */
+export function describeLoadedProblem(breakdown, breakdownId) {
+  const phase = studioPhase(breakdown?.status);
+  if (phase === "failed") {
+    return `這個專案的分鏡在 Higgsfield 失敗了：${text(breakdown.error) || "Higgsfield 沒有說明原因"}。${LOADED_UNTOUCHED}：請到「進階」按「其他專案…」改選別的專案，或按「改用上面的文字」後用文字建立新的專案`;
+  }
+  if (phase !== "ready") {
+    return `這個專案的分鏡還沒整理好（Higgsfield 的狀態：${text(breakdown?.status) || "pending"}）。${LOADED_UNTOUCHED}：請到「進階」看進度，整理好之後再按一次；一直沒有進展的話，可以在「進階」按「重新分析」`;
+  }
+  return text(breakdownId) === "" ? `Higgsfield 沒有說這個專案整理好的分鏡是哪一份。${LOADED_UNTOUCHED}：請到「進階」按「其他專案…」重新載入這個專案` : "";
+}
+
+/** A loaded project the server no longer holds and could not take back (`reason`: what the server said) — brief 029. */
+export function describeLoadedGone(reason) {
+  return `server 已經不記得這個專案，也接不回來（${text(reason) || "沒有說明原因"}）。${LOADED_UNTOUCHED}：請到「進階」按「其他專案…」重新載入，或按「改用上面的文字」`;
+}
+
+/** A project that was loaded on another server than the one in the settings now (`base`: that server) — brief 029. */
+export function describeLoadedElsewhere(base) {
+  return `這個專案是在另一個 server（${text(base)}）載入的。${LOADED_UNTOUCHED}：請到「進階」按「其他專案…」在現在這個 server 重新載入，或按「改用上面的文字」`;
 }
 
 /** The counts of a render's clips, for the status line: how many are done, still being made, and failed — and how many episodes got none. */

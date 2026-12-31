@@ -6884,6 +6884,8 @@ const PANEL_IDS = [
   "grabStatus",
   // Brief 028: the one button of ②, its status line and its clips — and the fold everything else of ② is in.
   "oneClickNote",
+  // Brief 029: what the one button will do while a project is loaded — a line of text, hidden until one is.
+  "loadedNote",
   "oneClick",
   "oneClickStatus",
   "oneClickClips",
@@ -6891,6 +6893,8 @@ const PANEL_IDS = [
   "studioNote",
   "makeVideo",
   "switchProject",
+  // Brief 029: the way back from a loaded project to the text of ①, in 進階 beside the picker.
+  "unloadProject",
   "projectPicker",
   "projectSelect",
   "loadProject",
@@ -7025,7 +7029,7 @@ test("brief 027, app.html is the Studio panel: ① 抓出文本, ② 製作影�
   ]);
   // What is left of the page of before is what ① and the two settings need — nothing was renamed.
   const kept = PANEL_IDS.filter((id) => LEGACY_HTML.includes(` id="${id}"`));
-  assert.deepEqual(PANEL_IDS.filter((id) => !kept.includes(id)), ["oneClickNote", "oneClick", "oneClickStatus", "oneClickClips", "studioAdvanced", "studioNote", "switchProject", "projectPicker", "projectSelect", "loadProject", "studioStatus", "studioCast", "studioCharacters", "studioPlan", "studioEpisodes", "studioActions", "openStudio", "applyStudio", "restartBreakdown", "studioPreview", "studioPreviewText", "confirmApply", "applyStatus"]);
+  assert.deepEqual(PANEL_IDS.filter((id) => !kept.includes(id)), ["oneClickNote", "loadedNote", "oneClick", "oneClickStatus", "oneClickClips", "studioAdvanced", "studioNote", "switchProject", "unloadProject", "projectPicker", "projectSelect", "loadProject", "studioStatus", "studioCast", "studioCharacters", "studioPlan", "studioEpisodes", "studioActions", "openStudio", "applyStudio", "restartBreakdown", "studioPreview", "studioPreviewText", "confirmApply", "applyStatus"]);
 
   // Two cards, and what can be typed into or pressed: one text, one address — no choice, no file, no key, no switch, no player in the markup —
   // and, since brief 028, exactly one fold: 進階, closed until it is opened.
@@ -7055,6 +7059,7 @@ test("brief 027, app.html is the Studio panel: ① 抓出文本, ② 製作影�
       ["oneClick", "一鍵產出影片"],
       ["makeVideo", "交給 Higgsfield Studio（全文）"],
       ["switchProject", "其他專案…"],
+      ["unloadProject", "改用上面的文字"],
       ["loadProject", "載入這個專案"],
       ["openStudio", "在 Studio 開啟"],
       ["applyStudio", "套用分鏡"],
@@ -7066,7 +7071,7 @@ test("brief 027, app.html is the Studio panel: ① 抓出文本, ② 製作影�
       ["accountLogout", "登出"],
     ],
   );
-  assert.equal(PANEL_HTML.split("<button").length - 1, 16);
+  assert.equal(PANEL_HTML.split("<button").length - 1, 17);
 
   // ②, in order. Since brief 028: the one button 一鍵產出影片 with its note, its status line and its clips — then the fold 進階, and in it
   // what ② was before: the note, the hand-over button, the status line, the two lists, the actions, the preview with its confirm, the apply line.
@@ -7079,13 +7084,17 @@ test("brief 027, app.html is the Studio panel: ① 抓出文本, ② 製作影�
   // Brief 028: what is outside the fold is the one button and what it shows; everything else of ② is inside it — present, and out of sight by default.
   const idsOf = (html) => [...html.matchAll(/ id="([^"]+)"/g)].map(([, id]) => id);
   const fold = second.slice(second.indexOf('<details id="studioAdvanced">'), second.indexOf("</details>"));
-  assert.deepEqual(idsOf(second.slice(0, second.indexOf('<details id="studioAdvanced">'))), ["oneClickNote", "oneClick", "oneClickStatus", "oneClickClips"]);
+  assert.deepEqual(idsOf(second.slice(0, second.indexOf('<details id="studioAdvanced">'))), ["oneClickNote", "loadedNote", "oneClick", "oneClickStatus", "oneClickClips"]);
+  // Brief 029: outside the fold there is still one button — what was added there is a line of text, hidden until a project is loaded.
+  assert.deepEqual([...second.slice(0, second.indexOf('<details id="studioAdvanced">')).matchAll(/<button id="([^"]+)"/g)].map(([, id]) => id), ["oneClick"]);
+  assert.match(second, /<div id="loadedNote" class="bar warn" hidden><\/div>\s*<button id="oneClick" type="button" class="primary">一鍵產出影片<\/button>/);
+  assert.match(second, /<button id="unloadProject" type="button" hidden>改用上面的文字<\/button>/);
   assert.deepEqual(idsOf(fold), [
-    "studioAdvanced", "studioNote", "makeVideo", "switchProject", "projectPicker", "projectSelect", "loadProject", "studioStatus", "studioCast", "studioCharacters", "studioPlan", "studioEpisodes",
+    "studioAdvanced", "studioNote", "makeVideo", "switchProject", "unloadProject", "projectPicker", "projectSelect", "loadProject", "studioStatus", "studioCast", "studioCharacters", "studioPlan", "studioEpisodes",
     "studioActions", "openStudio", "applyStudio", "restartBreakdown", "studioPreview", "studioPreviewText", "confirmApply", "applyStatus",
   ]);
   assert.deepEqual(idsOf(second.slice(second.indexOf("</details>"))), [], "nothing of ② comes after the fold");
-  for (const label of ["在 Studio 開啟", "其他專案…", "重新分析", "套用分鏡", "確認套用", "交給 Higgsfield Studio（全文）"]) {
+  for (const label of ["在 Studio 開啟", "其他專案…", "改用上面的文字", "重新分析", "套用分鏡", "確認套用", "交給 Higgsfield Studio（全文）"]) {
     assert.equal(fold.includes(`>${label}</button>`), true, `${label} is in 進階`);
   }
   assert.equal(fold.includes("一鍵產出影片</button>"), false, "the one button is not in the fold: it stays in sight while 進階 is open");
@@ -7095,6 +7104,14 @@ test("brief 027, app.html is the Studio panel: ① 抓出文本, ② 製作影�
   const oneClickNote = PANEL_HTML.match(/<div id="oneClickNote" class="note">([^<]*)<\/div>/)?.[1] ?? "";
   for (const said of ["整篇文字會原封不動交給 Higgsfield", `最多 ${STUDIO_MAX_CHARS} 字`, "由 Higgsfield 自己讀全文、整理角色和分集", "整理好之後直接套用", "照 Higgsfield 的分集產出影片（一次最多 12 支）", "就在下面播放和下載，不用到 Studio 操作", "按下這個按鈕就代表同意套用分鏡並產出影片，中途不會再問", "ViVid 不會自己切段", "只用 Higgsfield 整理出的集名、內容和角色描述", "需要先在設定登入 Higgsfield", "每按一次都會在登入的帳號裡建立一個新的 Studio 專案並花費 credits", "費用以 Higgsfield 帳單為準"]) {
     assert.ok(oneClickNote.includes(said), said);
+  }
+  // Brief 029: and it says what the button does instead once a project was loaded — that one, no new project, no text, still credits.
+  for (const said of ["在「進階」用「其他專案…」載入既有的 Studio 專案之後", "這個按鈕會直接用那個專案產出影片", "不建立新專案、不再交出文字", "一樣會花費 credits"]) {
+    assert.ok(oneClickNote.includes(said), said);
+  }
+  const pickerNote = PANEL_HTML.match(/<div id="projectPicker" class="card" hidden>[\s\S]*?<div class="note">([^<]*)<\/div>/)?.[1] ?? "";
+  for (const said of ["載入時會向 Higgsfield 核對，不重新上傳文字、不開新專案、不花費", "載入之後，上面的「一鍵產出影片」會直接用這個專案產出影片", "那時才會花費 credits", "按「改用上面的文字」"]) {
+    assert.ok(pickerNote.includes(said), said);
   }
   // The copy of 進階 says what its hand-over button does — and, since brief 028, no longer that this panel generates nothing:
   // that button hands the text over and does no more; the videos of that path are made and downloaded in Higgsfield's Studio.
@@ -7153,6 +7170,11 @@ test("brief 027, the wiring: the Studio panel's part of popup.js names none of t
   assert.match(STUDIO_JS, /\$\("makeVideo"\)\.addEventListener\("click", \(\) => studioOp\(handToStudio\)\);/);
   assert.match(STUDIO_JS, /\$\("switchProject"\)\.addEventListener\("click", \(\) => studioOp\(listStudioProjects\)\);/);
   assert.match(STUDIO_JS, /\$\("loadProject"\)\.addEventListener\("click", \(\) => studioOp\(loadPickedProject\)\);/);
+  // Brief 029: 改用上面的文字 lets go of a loaded project — and asks no one anything.
+  assert.match(STUDIO_JS, /\$\("unloadProject"\)\.addEventListener\("click", \(\) => studioOp\(unloadStudioProject\)\);/);
+  const unloadJs = POPUP_JS.slice(POPUP_JS.indexOf("function unloadStudioProject() {")).split("\n}\n")[0];
+  assert.ok(unloadJs.length > 40);
+  assert.equal(/await |studio[A-Z]\w*\(|fetch/.test(unloadJs.replace("unloadStudioProject", "")), false, "it only forgets: no request, nothing awaited");
   assert.match(STUDIO_JS, /\$\("openStudio"\)\.addEventListener\("click", openStudio\);/);
   assert.match(STUDIO_JS, /\$\("applyStudio"\)\.addEventListener\("click", \(\) => studioOp\(previewStudioApply\)\);/);
   assert.match(STUDIO_JS, /\$\("restartBreakdown"\)\.addEventListener\("click", \(\) => studioOp\(restartStudioBreakdown\)\);/);
@@ -8194,6 +8216,422 @@ test("brief 028, the panel reopened while clips were being made: they are looked
   }
   assert.equal(next.$("oneClickClips").hidden, true);
   assert.equal(next.$("oneClickStatus").textContent.startsWith("2/5 Higgsfield analyzing"), true);
+});
+
+// ---- Brief 029: a loaded project — 一鍵產出影片 renders it, and hands no text over ------------------
+//
+// "Loaded" is what the owner did in 進階: 其他專案… → 載入這個專案. A project the panel merely
+// remembers from a press before is not loaded: the next press hands the text over, as in brief 028.
+
+import { ONE_CLICK_ALREADY_APPLIED, ONE_CLICK_RESUMED, describeLoadedNote, describeLoadedProblem, isStudioId, studioAdopt, studioProjects } from "../api.js";
+
+const PROJECT_2_URL = "https://higgsfield.ai/studio/project/proj-2";
+const LISTED_PROJECTS = [
+  { projectId: "proj-1", name: "Shelly and Samantha", studioUrl: STUDIO_URL, defaultFolderId: "folder-1" },
+  { projectId: "proj-2", name: "Other chapter", studioUrl: PROJECT_2_URL, defaultFolderId: "folder-2" },
+  { projectId: "proj-3", name: "No folder listed", studioUrl: "" },
+];
+const LOADED_STORED = { projectId: "proj-2", base: BASE, breakdownId: "bd-1", studioUrl: PROJECT_2_URL, loaded: true, defaultFolderId: "folder-2" };
+const CLIPS_DONE = renderOf([queuedClip(0, "風起", { status: "succeeded", url: CLIP_URL, promptSource: "episode" }), queuedClip(1, "夜雨", { status: "succeeded", url: `${CLIP_URL}&n=2`, promptSource: "episode" })]);
+const WORKING = { status: "episode_split", characters: [], episodes: [], breakdownId: "bd-1" };
+/** What a press asked of the server from request number `from` on. */
+const askedSince = (popup, from) => popup.requests.slice(from).map(({ method, path }) => `${method} ${path}`);
+/** Whether anything the panel sent carried a text: a `text` field, or a word of the chapter anywhere in a body. */
+const sentText = (popup) => popup.requests.some(({ body }) => typeof body?.text === "string" || JSON.stringify(body ?? null).includes("夜色"));
+const starts = (popup) => popup.requests.filter(({ path }) => path === "/studio/start");
+
+/** A panel in which the owner opened the picker and loaded `pick`: 進階 → 其他專案… → 載入這個專案. */
+async function loadedPanel(t, name, state, pick = "proj-2", stored = { mainText: CHAPTER_TEXT }) {
+  const timers = handTimers();
+  state.projects ??= LISTED_PROJECTS;
+  const popup = await openPanel(name, stored, studioServer({ authenticated: true }, state), timers.globals);
+  t.after(popup.close);
+  await popup.settle();
+  await popup.$("switchProject").fire("click");
+  await popup.settle();
+  popup.$("projectSelect").value = pick;
+  await popup.$("loadProject").fire("click");
+  await popup.settle();
+  return { popup, timers, $: popup.$ };
+}
+
+test("brief 029, the client of a loaded project: the picker's list keeps the folder, adopt hands it back as a plain id or not at all, an apply that was already there and a render that was already started are said — and the lines say a loaded project is used, not made", async () => {
+  // The list: the folder the server read from Higgsfield's list goes with the entry — as a plain id, or "".
+  const listed = fakeFetch([reply(200, { projects: [
+    { projectId: "proj-1", name: "Shelly", studioUrl: STUDIO_URL, defaultFolderId: "9f8e7d6c-1111-4222-8333-444455556666" },
+    { projectId: "proj-2", name: "No folder", studioUrl: "" },
+    { projectId: "proj-3", name: "Not an id", defaultFolderId: "a folder" },
+    { projectId: "proj-4", name: "A number", defaultFolderId: 7 },
+    { projectId: "proj-5", name: "An address", defaultFolderId: "https://higgsfield.example/folder/5" },
+    { projectId: "", name: "no id", defaultFolderId: "folder-6" },
+  ] })]);
+  assert.deepEqual(await studioProjects(`${BASE}/`, listed), [
+    { projectId: "proj-1", name: "Shelly", studioUrl: STUDIO_URL, defaultFolderId: "9f8e7d6c-1111-4222-8333-444455556666" },
+    { projectId: "proj-2", name: "No folder", studioUrl: "", defaultFolderId: "" },
+    { projectId: "proj-3", name: "Not an id", studioUrl: "", defaultFolderId: "" },
+    { projectId: "proj-4", name: "A number", studioUrl: "", defaultFolderId: "" },
+    { projectId: "proj-5", name: "An address", studioUrl: "", defaultFolderId: "" },
+  ]);
+  assert.equal(listed.calls[0].url, `${BASE}/studio/projects`);
+  assert.equal(listed.calls[0].init, undefined, "a read");
+  assert.deepEqual(["folder-1", "9f8e7d6c-1111-4222-8333-444455556666", "a:b.c_d-9", "", "a b", "-x", "x".repeat(129), 7, null, undefined, {}].map(isStudioId), [true, true, true, false, false, false, false, false, false, false, false]);
+
+  // Adopt: the id, the address — and the folder only when it is one.
+  const adopt = async (given) => {
+    const asked = fakeFetch([reply(200, { projectId: "proj-1", breakdownId: "bd-1", status: "ready", studioUrl: STUDIO_URL, scriptChars: 42 })]);
+    const out = await studioAdopt(BASE, given, asked);
+    assert.equal(asked.calls[0].url, `${BASE}/studio/adopt`);
+    assert.equal(asked.calls[0].init.method, "POST");
+    return { body: JSON.parse(asked.calls[0].init.body), out };
+  };
+  const withFolder = await adopt({ projectId: "proj-1", studioUrl: STUDIO_URL, defaultFolderId: "folder-1" });
+  assert.deepEqual(withFolder.body, { projectId: "proj-1", studioUrl: STUDIO_URL, defaultFolderId: "folder-1" });
+  assert.deepEqual(withFolder.out, { projectId: "proj-1", breakdownId: "bd-1", status: "ready", studioUrl: STUDIO_URL });
+  for (const none of ["", undefined, null, 7, "a folder", "https://higgsfield.example/folder/1", "x".repeat(129), {}]) {
+    assert.deepEqual((await adopt({ projectId: "proj-1", studioUrl: STUDIO_URL, defaultFolderId: none })).body, { projectId: "proj-1", studioUrl: STUDIO_URL }, JSON.stringify(none));
+  }
+  await assert.rejects(studioAdopt(BASE, { projectId: "proj-1", defaultFolderId: "folder-1" }, fakeFetch([reply(404, { error: "Higgsfield does not know that project for this login: nothing was registered" })])), (err) => err.status === 404);
+
+  // An apply the server did not send because Higgsfield's state shows one: said as that. Otherwise the answer is as it was.
+  const already = await studioApply(BASE, { projectId: "proj-1", breakdownId: "bd-1", confirm: true }, fakeFetch([reply(200, { applied: true, already: true, verified: "state", episodes: 2, elements: 3, preview: {}, studioUrl: STUDIO_URL })]));
+  assert.deepEqual(already, { applied: true, preview: {}, studioUrl: STUDIO_URL, already: true });
+  for (const not of [undefined, false, "true", 1]) {
+    assert.equal("already" in (await studioApply(BASE, { projectId: "proj-1", breakdownId: "bd-1", confirm: true }, fakeFetch([reply(200, { applied: true, already: not, preview: {} })]))), false, JSON.stringify(not));
+  }
+  // A render the server already held: `resumed`, as its word — and only as a yes.
+  assert.equal((await studioRender(BASE, { projectId: "proj-1", breakdownId: "bd-1" }, fakeFetch([reply(200, { ...RENDER_QUEUED, resumed: true })]))).resumed, true);
+  for (const not of [undefined, false, "true", 1]) {
+    assert.equal("resumed" in (await studioRender(BASE, { projectId: "proj-1", breakdownId: "bd-1" }, fakeFetch([reply(201, { ...RENDER_QUEUED, resumed: not })]))), false, JSON.stringify(not));
+  }
+
+  // The lines. Stage 1 of a loaded project says it is used — never that a project is being made.
+  assert.equal(describeOneClickStage("load", 0, "Shelly"), "1/5 使用已載入的專案「Shelly」：不建立新專案，也不送出上面的文字…（已經 0 秒）");
+  assert.equal(describeOneClickStage("load", 61), "1/5 使用已載入的專案：不建立新專案，也不送出上面的文字…（已經 1 分 01 秒）");
+  assert.equal(/建立專案：|把全文交給/.test(describeOneClickStage("load", 0, "Shelly")), false);
+  // The name is shown the same in every line: on one line, cut as a project's name is cut.
+  assert.equal(describeOneClickStage("load", 0, " 第二章　夜雨\n "), "1/5 使用已載入的專案「第二章 夜雨」：不建立新專案，也不送出上面的文字…（已經 0 秒）");
+  assert.ok(describeLoadedNote(" 第二章　夜雨\n ").startsWith("已載入 Studio 專案「第二章 夜雨」："));
+  assert.ok(describeOneClickStage("load", 0, "x".repeat(200)).startsWith(`1/5 使用已載入的專案「${"x".repeat(STUDIO_NAME_CHARS)}」`));
+  assert.equal(describeOneClickFailure("load", "why"), "1/5 使用已載入的專案 失敗：why");
+  assert.equal(ONE_CLICK_RESUMED, "沿用已經開始的影片，沒有再產出一次");
+  assert.equal(ONE_CLICK_ALREADY_APPLIED, "分鏡已經套用過，沒有再套用一次");
+  assert.deepEqual(ONE_CLICK_STAGES, ["create", "analyze", "apply", "generate", "done"], "the five stages are the five of before");
+  // The note above the button while a project is loaded: which one, what the press does, what it does not — and the way back.
+  const note = describeLoadedNote("Shelly");
+  for (const said of ["已載入 Studio 專案「Shelly」", "按「一鍵產出影片」會直接用這個專案", "會花費 credits", "不會建立新專案", "也不會送出上面的文字", "到「進階」按「改用上面的文字」"]) {
+    assert.ok(note.includes(said), said);
+  }
+  assert.ok(describeLoadedNote("").startsWith("已載入 Studio 專案："));
+  assert.equal(describeLoadedNote(7).includes("「"), describeLoadedNote("").includes("「"));
+  // A loaded project that cannot be rendered yet: why, that nothing was made or sent instead, and where to look.
+  assert.equal(describeLoadedProblem(STUDIO_READY, "bd-1"), "");
+  const working = describeLoadedProblem(WORKING, "bd-1");
+  assert.equal(working, "這個專案的分鏡還沒整理好（Higgsfield 的狀態：episode_split）。沒有建立新專案，也沒有送出上面的文字：請到「進階」看進度，整理好之後再按一次；一直沒有進展的話，可以在「進階」按「重新分析」");
+  assert.ok(describeLoadedProblem({ status: "" }, "").includes("Higgsfield 的狀態：pending"));
+  const failed = describeLoadedProblem({ status: "failed", error: "the script has no dialogue" }, "bd-1");
+  assert.equal(failed, "這個專案的分鏡在 Higgsfield 失敗了：the script has no dialogue。沒有建立新專案，也沒有送出上面的文字：請到「進階」按「其他專案…」改選別的專案，或按「改用上面的文字」後用文字建立新的專案");
+  assert.ok(describeLoadedProblem({ status: "failed" }, "bd-1").includes("Higgsfield 沒有說明原因"));
+  assert.ok(describeLoadedProblem(STUDIO_READY, "").includes("沒有建立新專案，也沒有送出上面的文字"), "ready, but no breakdown to name: not rendered, and not replaced");
+  for (const problem of [working, failed, describeLoadedProblem(STUDIO_READY, "")]) {
+    assert.ok(problem.includes("進階"), problem);
+  }
+});
+
+test("brief 029, the picker keeps the folder: 載入這個專案 hands default_folder_id to /studio/adopt, the panel remembers that a project is loaded — its ids, never a text — and says above the button what the button will do now", async (t) => {
+  const state = {};
+  const { popup, $ } = await loadedPanel(t, "loaded-pick", state);
+  assert.deepEqual(studioPaths(popup), ["GET /studio/projects", "POST /studio/adopt", "GET /studio/status"]);
+  assert.deepEqual(popup.requests.find(({ path }) => path === "/studio/adopt").body, { projectId: "proj-2", studioUrl: PROJECT_2_URL, defaultFolderId: "folder-2" });
+  assert.deepEqual(popup.storage.studioProject, LOADED_STORED);
+  assert.equal(JSON.stringify(popup.storage.studioProject).includes("Other chapter"), false, "the project's name is on screen, not in storage");
+  assert.deepEqual(Object.keys(popup.storage).sort(), ["mainText", "studioProject"]);
+  // Above the button: the note of a loaded project stands in for the note of a new one.
+  assert.equal($("loadedNote").hidden, false);
+  assert.equal($("loadedNote").textContent, describeLoadedNote("Other chapter"));
+  assert.equal($("oneClickNote").hidden, true);
+  assert.equal($("unloadProject").hidden, false);
+  assert.equal($("oneClick").disabled, false);
+  // Loading is a read: nothing was handed over, applied or generated by it.
+  assert.equal(popup.requests.some(({ method, path }) => method === "POST" && path !== "/studio/adopt"), false);
+  assert.equal(sentText(popup), false);
+
+  // An entry Higgsfield's list names no folder for: loaded all the same, with no folder — none is made up.
+  const bare = await loadedPanel(t, "loaded-pick-bare", {}, "proj-3");
+  assert.deepEqual(bare.popup.requests.find(({ path }) => path === "/studio/adopt").body, { projectId: "proj-3", studioUrl: "" });
+  assert.deepEqual(bare.popup.storage.studioProject, { projectId: "proj-3", base: BASE, breakdownId: "bd-1", studioUrl: "", loaded: true, defaultFolderId: "" });
+  assert.equal(bare.$("loadedNote").textContent, describeLoadedNote("No folder listed"));
+  // Its press is not turned into a new project either: the server's own refusal is what is said (apps/server/test/studio.test.ts).
+  const refusal = "nothing was generated: this server does not know the project's folder (default_folder_id is answered by create_project, and Higgsfield's state names none for this project)";
+  const noFolder = await loadedPanel(t, "loaded-pick-nofolder", { render: () => [409, { error: refusal }] }, "proj-3");
+  await noFolder.$("oneClick").fire("click");
+  await noFolder.popup.settle();
+  assert.equal(noFolder.$("oneClickStatus").textContent, `4/5 generating 失敗：${refusal}`);
+  assert.deepEqual(starts(noFolder.popup), []);
+  assert.equal(sentText(noFolder.popup), false);
+  assert.equal(noFolder.popup.storage.oneClickRender, undefined);
+
+  // Before a project was ever loaded, and for a panel that only remembers the project of a press: the note of before, no way back to offer.
+  const fresh = await openPanel("loaded-pick-fresh", { mainText: CHAPTER_TEXT, studioProject: { projectId: "proj-1", base: BASE, breakdownId: "bd-1", studioUrl: STUDIO_URL } }, studioServer({ authenticated: true }, { status: STUDIO_READY }), handTimers().globals);
+  t.after(fresh.close);
+  assert.deepEqual([fresh.$("loadedNote").hidden, fresh.$("oneClickNote").hidden, fresh.$("unloadProject").hidden], [true, false, true]);
+  assert.deepEqual(strayRequests(popup), []);
+});
+
+test("brief 029, 一鍵產出影片 with a loaded project: no /studio/start, no text — one look at the breakdown, the apply, the clips; the lines say the loaded project is used; a second press asks the server and shows the render it already holds", async (t) => {
+  const state = {};
+  const { popup, timers, $ } = await loadedPanel(t, "loaded-run", state);
+  const said = textsOf($("oneClickStatus"));
+  let from = popup.requests.length;
+
+  await $("oneClick").fire("click");
+  await popup.settle();
+  // Is there a login; is the project still the server's and its breakdown ready; then straight to the apply and the clips.
+  assert.deepEqual(askedSince(popup, from), ["GET /auth/status", "GET /studio/status", "POST /studio/apply", "POST /studio/render"]);
+  assert.equal(popup.requests[from + 1].search, "?project=proj-2");
+  assert.deepEqual(popup.requests[from + 2].body, { projectId: "proj-2", breakdownId: "bd-1", confirm: true });
+  assert.deepEqual(popup.requests[from + 3].body, { projectId: "proj-2", breakdownId: "bd-1" });
+  assert.deepEqual(said, [
+    "1/5 使用已載入的專案「Other chapter」：不建立新專案，也不送出上面的文字…（已經 0 秒）",
+    describeOneClickStage("apply", 0),
+    describeOneClickStage("generate", 0),
+    "4/5 generating：Higgsfield 正在產出影片（2 支影片：0 支完成、2 支製作中）…（已經 0 秒）",
+  ]);
+  assert.equal(said.some((line) => line.includes("建立專案：") || line.includes("把全文交給") || line.includes("analyzing")), false, "it never says a project is being made, or a text read");
+  assert.deepEqual(clipRows(popup), [["1. 風起 — 排隊中…"], ["2. （Higgsfield 沒有給這一集標題） — 排隊中…"]]);
+  assert.deepEqual(popup.storage.oneClickRender, { projectId: "proj-2", base: BASE });
+  assert.equal($("oneClick").disabled, true, "one press at a time, as before");
+
+  state.clips = CLIPS_DONE;
+  await timers.fire();
+  await popup.settle();
+  assert.equal($("oneClickStatus").textContent, "5/5 完成（2 支影片：2 支完成）（共 0 秒）");
+  assert.deepEqual(clipRows(popup).map((row) => row[0]), ["1. 風起 — 完成", "2. 夜雨 — 完成"]);
+  assert.equal(timers.pending.size, 0);
+  assert.equal($("oneClick").disabled, false);
+
+  // The same button again, on the same loaded project. The panel does not decide whether that spends: it asks, and the server
+  // answers with what it holds — the apply Higgsfield's state already shows, the render that was started (`resumed`).
+  state.apply = () => [200, { applied: true, already: true, verified: "state", episodes: 2, elements: 3, preview: {}, studioUrl: PROJECT_2_URL }];
+  state.render = () => [200, { ...CLIPS_DONE, resumed: true }];
+  from = popup.requests.length;
+  said.length = 0;
+  await $("oneClick").fire("click");
+  await popup.settle();
+  assert.deepEqual(askedSince(popup, from), ["GET /auth/status", "GET /studio/status", "POST /studio/apply", "POST /studio/render"]);
+  // What was not done again is said in lines that stay on screen — the last one above all: a line of its own between two
+  // steps would be replaced before Chrome painted it (the real-Chrome smoke of this brief showed exactly that).
+  assert.deepEqual(said, [
+    "1/5 使用已載入的專案「Other chapter」：不建立新專案，也不送出上面的文字…（已經 0 秒）",
+    describeOneClickStage("apply", 0),
+    "4/5 generating：Higgsfield 正在產出影片（分鏡已經套用過，沒有再套用一次）…（已經 0 秒）",
+    "5/5 完成（分鏡已經套用過，沒有再套用一次；沿用已經開始的影片，沒有再產出一次；2 支影片：2 支完成）（共 0 秒）",
+  ]);
+  assert.equal($("oneClickStatus").textContent, said.at(-1));
+  assert.deepEqual(clipRows(popup).map((row) => row[0]), ["1. 風起 — 完成", "2. 夜雨 — 完成"]);
+  assert.equal(timers.pending.size, 0);
+  assert.equal($("oneClick").disabled, false);
+
+  // Both presses, counted: no project was made, no text left the panel, and nothing went out more than once per press.
+  assert.deepEqual(starts(popup), []);
+  assert.equal(sentText(popup), false);
+  assert.equal(popup.requests.filter(({ path }) => path === "/studio/apply").length, 2);
+  assert.equal(popup.requests.filter(({ method, path }) => method === "POST" && path === "/studio/render").length, 2);
+  assert.deepEqual([...new Set(popup.requests.map(({ path }) => path))], ["/health", "/studio/projects", "/studio/adopt", "/studio/status", "/auth/status", "/studio/apply", "/studio/render"]);
+  // Still loaded, still no trip to Studio, 進階 never unfolded by the panel.
+  assert.deepEqual(popup.storage.studioProject, LOADED_STORED);
+  assert.equal($("loadedNote").hidden, false);
+  assert.deepEqual(popup.tabs, []);
+  assert.equal($("studioAdvanced").open, false);
+  assert.deepEqual(legacyAsks(popup), []);
+  assert.deepEqual(strayRequests(popup), []);
+
+  // The text of ① is not even needed: with none there, a loaded project is rendered all the same.
+  const empty = await loadedPanel(t, "loaded-run-empty", {}, "proj-2", {});
+  from = empty.popup.requests.length;
+  await empty.$("oneClick").fire("click");
+  await empty.popup.settle();
+  assert.deepEqual(askedSince(empty.popup, from), ["GET /auth/status", "GET /studio/status", "POST /studio/apply", "POST /studio/render"]);
+  // And without a login nothing is asked of the project at all: the settings open on the login.
+  const loggedOut = await openPanel("loaded-run-loggedout", { mainText: CHAPTER_TEXT, studioProject: LOADED_STORED }, studioServer({ authenticated: false }, { status: STUDIO_READY }), handTimers().globals);
+  t.after(loggedOut.close);
+  await loggedOut.$("oneClick").fire("click");
+  await loggedOut.settle();
+  assert.equal(loggedOut.$("settingsNotice").textContent, ONE_CLICK_NEEDS_LOGIN);
+  assert.equal(loggedOut.requests.some(({ method }) => method === "POST"), false);
+});
+
+test("brief 029, a loaded project that cannot be rendered is reported, not replaced: a breakdown that is not ready or failed, a project the server cannot take back, another server — each said with where to look in 進階, and the text is never handed over in its stead", async (t) => {
+  const state = {};
+  const { popup, timers, $ } = await loadedPanel(t, "loaded-unready", state);
+  const line = () => $("oneClickStatus").textContent;
+  const press = async () => {
+    const from = popup.requests.length;
+    await $("oneClick").fire("click");
+    await popup.settle();
+    return askedSince(popup, from);
+  };
+
+  // Higgsfield is still reading (the project was analysed again, say): said — and 進階 goes on following it.
+  state.status = WORKING;
+  let asked = await press();
+  assert.deepEqual(asked, ["GET /auth/status", "GET /studio/status", "GET /studio/status"], "the look of the press, then 進階's own poll — reads");
+  assert.equal(line(), `1/5 使用已載入的專案 失敗：${describeLoadedProblem(WORKING, "bd-1")}`);
+  assert.ok(line().includes("還沒整理好") && line().includes("進階") && line().includes("沒有建立新專案，也沒有送出上面的文字"));
+  assert.equal($("oneClick").disabled, false);
+  assert.equal($("restartBreakdown").hidden, false, "what 進階 offers for a breakdown that is stuck");
+  assert.equal(timers.pending.size, 1, "進階 keeps asking how the breakdown stands");
+  assert.equal([...timers.pending.values()][0].ms, STUDIO_POLL_MS);
+
+  // It failed at Higgsfield: said as that.
+  state.status = { status: "failed", characters: [], episodes: [], breakdownId: "bd-1", error: "the script has no dialogue" };
+  asked = await press();
+  assert.deepEqual(asked, ["GET /auth/status", "GET /studio/status"]);
+  assert.equal(line(), `1/5 使用已載入的專案 失敗：${describeLoadedProblem(state.status, "bd-1")}`);
+  assert.ok(line().includes("the script has no dialogue") && line().includes("其他專案…"));
+
+  // The server restarted and Higgsfield no longer answers for the project under this login: it cannot be taken back.
+  state.poll = () => [404, { error: "unknown Studio project" }];
+  state.adoptStatus = 404;
+  asked = await press();
+  assert.deepEqual(asked, ["GET /auth/status", "GET /studio/status", "POST /studio/adopt"]);
+  assert.ok(line().startsWith("1/5 使用已載入的專案 失敗：server 已經不記得這個專案，也接不回來（the project is not known on this server）。沒有建立新專案，也沒有送出上面的文字"), line());
+  assert.ok(line().includes("進階"));
+  assert.equal($("applyStudio").hidden, true, "nothing is offered for a project the server does not hold");
+
+  // The server's address was changed since the project was loaded: it is that server's project, not this one's.
+  state.poll = undefined;
+  state.adoptStatus = undefined;
+  state.status = STUDIO_READY;
+  $("serverUrl").value = "http://127.0.0.1:9999";
+  asked = await press();
+  assert.deepEqual(asked, ["GET /auth/status"]);
+  assert.ok(line().startsWith(`1/5 使用已載入的專案 失敗：這個專案是在另一個 server（${BASE}）載入的。沒有建立新專案，也沒有送出上面的文字`), line());
+  $("serverUrl").value = BASE;
+
+  // Through all of it: nothing handed over, nothing applied, nothing generated — and the project is still the loaded one.
+  assert.deepEqual(starts(popup), []);
+  assert.equal(sentText(popup), false);
+  assert.equal(popup.requests.some(({ path }) => path === "/studio/apply" || path === "/studio/render"), false);
+  assert.equal(popup.storage.oneClickRender, undefined);
+  assert.equal(popup.storage.studioProject.loaded, true);
+  assert.equal(popup.storage.studioProject.projectId, "proj-2");
+  assert.equal($("loadedNote").hidden, false);
+
+  // Once its breakdown is ready the same press renders it.
+  asked = await press();
+  assert.deepEqual(asked, ["GET /auth/status", "GET /studio/status", "POST /studio/apply", "POST /studio/render"]);
+  assert.deepEqual(starts(popup), []);
+});
+
+test("brief 029, a loaded project stays loaded: the panel reopened shows it again, and a restarted server takes it back with its folder — in the background, or inside the press — without a new project or a text", async (t) => {
+  const stored = { mainText: CHAPTER_TEXT, studioProject: LOADED_STORED };
+  // Reopened: one look at the project, and the note above the button — without its name, which was never stored.
+  const timers = handTimers();
+  const popup = await openPanel("loaded-reopen", stored, studioServer({ authenticated: true }, { status: STUDIO_READY }), timers.globals);
+  t.after(popup.close);
+  assert.deepEqual(popup.requests.map(({ method, path }) => `${method} ${path}`).sort(), ["GET /health", "GET /studio/status"]);
+  assert.equal(popup.$("loadedNote").hidden, false);
+  assert.equal(popup.$("loadedNote").textContent, describeLoadedNote(""));
+  assert.equal(popup.$("unloadProject").hidden, false);
+  let from = popup.requests.length;
+  await popup.$("oneClick").fire("click");
+  await popup.settle();
+  assert.deepEqual(askedSince(popup, from), ["GET /auth/status", "GET /studio/status", "POST /studio/apply", "POST /studio/render"]);
+  assert.equal(popup.$("oneClickStatus").textContent.startsWith("4/5 generating"), true);
+  assert.deepEqual(starts(popup), []);
+  assert.equal(sentText(popup), false);
+
+  // The server restarted while the panel was closed: opening it takes the project back, folder and all.
+  let polls = 0;
+  const state = { poll: () => (++polls === 1 ? [404, { error: "unknown Studio project" }] : [200, STUDIO_READY]) };
+  const back = await openPanel("loaded-reopen-restart", stored, studioServer({ authenticated: true }, state), handTimers().globals);
+  t.after(back.close);
+  await back.settle();
+  assert.deepEqual(studioPaths(back), ["GET /studio/status", "POST /studio/adopt", "GET /studio/status"]);
+  assert.deepEqual(back.requests.find(({ path }) => path === "/studio/adopt").body, { projectId: "proj-2", studioUrl: PROJECT_2_URL, defaultFolderId: "folder-2" });
+  assert.deepEqual(back.storage.studioProject, LOADED_STORED);
+  assert.equal(back.$("loadedNote").hidden, false);
+
+  // The server restarted while the panel was open: the press finds out, takes the project back once, and goes on.
+  polls = 0;
+  const during = await loadedPanel(t, "loaded-press-restart", state);
+  polls = 0;
+  from = during.popup.requests.length;
+  await during.$("oneClick").fire("click");
+  await during.popup.settle();
+  assert.deepEqual(askedSince(during.popup, from), ["GET /auth/status", "GET /studio/status", "POST /studio/adopt", "GET /studio/status", "POST /studio/apply", "POST /studio/render"]);
+  assert.deepEqual(during.popup.requests.filter(({ path }) => path === "/studio/adopt").at(-1).body, { projectId: "proj-2", studioUrl: PROJECT_2_URL, defaultFolderId: "folder-2" });
+  assert.deepEqual(starts(during.popup), []);
+  assert.equal(sentText(during.popup), false);
+
+  // What was stored is held to what it may be: `loaded` only as `true`, a folder only as a plain id.
+  for (const [kept, loaded, folder] of [
+    [{ ...LOADED_STORED, loaded: "true" }, false, undefined],
+    [{ ...LOADED_STORED, loaded: 1 }, false, undefined],
+    [{ ...LOADED_STORED, defaultFolderId: "a folder" }, true, undefined],
+    [{ ...LOADED_STORED, defaultFolderId: 7 }, true, undefined],
+    [{ ...LOADED_STORED, defaultFolderId: undefined }, true, undefined],
+    [LOADED_STORED, true, "folder-2"],
+  ]) {
+    let asks = 0;
+    const server = studioServer({ authenticated: true }, { poll: () => (++asks === 1 ? [404, { error: "unknown Studio project" }] : [200, STUDIO_READY]) });
+    const panel = await openPanel(`loaded-stored-${JSON.stringify(kept).length}-${String(kept.loaded)}-${String(kept.defaultFolderId)}`, { mainText: CHAPTER_TEXT, studioProject: kept }, server, handTimers().globals);
+    await panel.settle();
+    assert.equal(panel.$("loadedNote").hidden, !loaded, JSON.stringify(kept));
+    assert.equal(panel.requests.find(({ path }) => path === "/studio/adopt").body.defaultFolderId, loaded ? folder : undefined, JSON.stringify(kept));
+    panel.close();
+  }
+});
+
+test("brief 029, with no project loaded the press is the press of before — the whole text, posted once: on a panel that never loaded one, on one that only remembers a project, after 改用上面的文字, and after a hand-over in 進階", async (t) => {
+  // A panel that remembers the project of an earlier press — which the server still holds, ready — and was never told to load one.
+  const remembered = { projectId: "proj-1", base: BASE, breakdownId: "bd-1", studioUrl: STUDIO_URL };
+  const first = await openPanel("unloaded-remembered", { mainText: CHAPTER_TEXT, studioProject: remembered }, studioServer({ authenticated: true }, { status: STUDIO_READY }), handTimers().globals);
+  t.after(first.close);
+  let from = first.requests.length;
+  await first.$("oneClick").fire("click");
+  await first.settle();
+  assert.deepEqual(askedSince(first, from).slice(0, 2), ["GET /auth/status", "POST /studio/start"]);
+  assert.equal(starts(first).length, 1);
+  assert.equal(starts(first)[0].body.text === CHAPTER_TEXT, true, "the whole text, exactly as it stands in ①");
+
+  // Loaded, then 改用上面的文字: the panel lets go — it asks no one — and says so; the project is still the one 進階 shows.
+  const state = {};
+  const { popup, $ } = await loadedPanel(t, "unloaded-after", state);
+  from = popup.requests.length;
+  await $("unloadProject").fire("click");
+  await popup.settle();
+  assert.deepEqual(askedSince(popup, from), [], "letting go is not a request");
+  assert.deepEqual(popup.storage.studioProject, { projectId: "proj-2", base: BASE, breakdownId: "bd-1", studioUrl: PROJECT_2_URL });
+  assert.deepEqual([$("loadedNote").hidden, $("oneClickNote").hidden, $("unloadProject").hidden], [true, false, true]);
+  assert.equal($("loadedNote").textContent, "");
+  assert.ok($("studioStatus").textContent.includes("已改回使用上面的文字"));
+  assert.equal($("studioCast").hidden, false, "what 進階 shows of the project stays");
+  // Now the button is the button of before: it needs a text, and hands the whole of it over once.
+  $("mainText").value = "";
+  await $("oneClick").fire("click");
+  await popup.settle();
+  assert.equal($("oneClickStatus").textContent, "錯誤：請先抓取或貼上文字");
+  assert.deepEqual(starts(popup), []);
+  $("mainText").value = CHAPTER_TEXT;
+  const said = textsOf($("oneClickStatus"));
+  await $("oneClick").fire("click");
+  await popup.settle();
+  assert.equal(said[0], "1/5 建立專案：把全文交給 Higgsfield…（已經 0 秒）");
+  assert.equal(starts(popup).length, 1);
+  assert.deepEqual(Object.keys(starts(popup)[0].body), ["text", "name"]);
+  assert.equal(starts(popup)[0].body.text === CHAPTER_TEXT, true);
+  assert.equal(popup.requests.filter(({ body }) => typeof body?.text === "string").length, 1, "the text went out once");
+  assert.equal(popup.storage.studioProject.loaded, undefined, "the project of a press is one the panel made, not one that was loaded");
+  assert.equal($("loadedNote").hidden, true);
+
+  // Loaded, then 交給 Higgsfield Studio（全文） in 進階: the new project is the one made for the text — not a loaded one.
+  const handed = await loadedPanel(t, "unloaded-handover", {});
+  await handed.$("makeVideo").fire("click");
+  await handed.popup.settle();
+  assert.equal(starts(handed.popup).length, 1);
+  assert.deepEqual(handed.popup.storage.studioProject, { projectId: "proj-1", base: BASE, breakdownId: "bd-1", studioUrl: "https://higgsfield.example/studio/proj-1" });
+  assert.deepEqual([handed.$("loadedNote").hidden, handed.$("oneClickNote").hidden, handed.$("unloadProject").hidden], [true, false, true]);
 });
 
 test("these tests never used the real fetch", () => {

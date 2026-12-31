@@ -87,7 +87,8 @@
 
   <section class="card">
     <h2><span class="step">2</span>製作影片</h2>
-    <div id="oneClickNote" class="note">按一下就好：上面的整篇文字會原封不動交給 Higgsfield（最多 500000 字），由 Higgsfield 自己讀全文、整理角色和分集；整理好之後直接套用，再照 Higgsfield 的分集產出影片（一次最多 12 支），完成後就在下面播放和下載，不用到 Studio 操作。按下這個按鈕就代表同意套用分鏡並產出影片，中途不會再問；ViVid 不會自己切段，影片的 prompt 只用 Higgsfield 整理出的集名、內容和角色描述。需要先在設定登入 Higgsfield；每按一次都會在登入的帳號裡建立一個新的 Studio 專案並花費 credits，費用以 Higgsfield 帳單為準。</div>
+    <div id="oneClickNote" class="note">按一下就好：上面的整篇文字會原封不動交給 Higgsfield（最多 500000 字），由 Higgsfield 自己讀全文、整理角色和分集；整理好之後直接套用，再照 Higgsfield 的分集產出影片（一次最多 12 支），完成後就在下面播放和下載，不用到 Studio 操作。按下這個按鈕就代表同意套用分鏡並產出影片，中途不會再問；ViVid 不會自己切段，影片的 prompt 只用 Higgsfield 整理出的集名、內容和角色描述。需要先在設定登入 Higgsfield；每按一次都會在登入的帳號裡建立一個新的 Studio 專案並花費 credits，費用以 Higgsfield 帳單為準。例外：在「進階」用「其他專案…」載入既有的 Studio 專案之後，這個按鈕會直接用那個專案產出影片——不建立新專案、不再交出文字，一樣會花費 credits。</div>
+    <div id="loadedNote" class="bar warn" hidden></div>
     <button id="oneClick" type="button" class="primary">一鍵產出影片</button>
     <div id="oneClickStatus"></div>
     <div id="oneClickClips" hidden></div>
@@ -95,12 +96,12 @@
       <summary>進階</summary>
     <div id="studioNote" class="note">一步一步來：按下「交給 Higgsfield Studio（全文）」後，上面的整篇文字會原封不動交給 Higgsfield Studio（最多 500000 字），由 Higgsfield 自己讀全文，整理出角色和分集——這個按鈕只交出文字，不會套用，也不會產出影片。ViVid 不會先切段，也不會加上任何自己的 prompt 或角色設定。看過角色和分集後可以自己套用，再到 Higgsfield 的 Studio 裡生成和下載。需要先在設定登入 Higgsfield；每按一次都會在登入的帳號裡建立一個新的 Studio 專案，費用以 Higgsfield 帳單為準。</div>
     <button id="makeVideo" type="button" class="primary">交給 Higgsfield Studio（全文）</button>
-    <div class="row"><button id="switchProject" type="button">其他專案…</button></div>
+    <div class="row"><button id="switchProject" type="button">其他專案…</button><button id="unloadProject" type="button" hidden>改用上面的文字</button></div>
     <div id="projectPicker" class="card" hidden>
       <label for="projectSelect">這個帳號的 Studio 專案</label>
       <select id="projectSelect"></select>
       <div class="row"><button id="loadProject" type="button">載入這個專案</button></div>
-      <div class="note">只讀取專案名稱與 id；載入時會向 Higgsfield 核對，不重新上傳文字、不開新專案、不花費。</div>
+      <div class="note">只讀取專案的名稱、id 和它的資料夾 id；載入時會向 Higgsfield 核對，不重新上傳文字、不開新專案、不花費。載入之後，上面的「一鍵產出影片」會直接用這個專案產出影片（那時才會花費 credits，同一個專案已經開始過的影片不會再產出一次）；按「改用上面的文字」可以回到用文字建立新專案。</div>
     </div>
     <div id="studioStatus"></div>
     <div id="studioCast" hidden>
