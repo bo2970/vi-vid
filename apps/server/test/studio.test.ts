@@ -751,14 +751,15 @@ test("GET /studio/projects: a read-only picker list, with an address the panel c
   const h = await start(t, fake);
   await login(h);
   fake.quirks.projects = [
-    { project_id: "11111111-1111-4111-8111-111111111111", name: "Shelly and Samantha", studio_url: "https://higgsfield.ai/studio/project/one" },
+    { project_id: "11111111-1111-4111-8111-111111111111", name: "Shelly and Samantha", studio_url: "https://higgsfield.ai/studio/project/one", default_folder_id: "folder-one" },
     { project_id: "22222222-2222-4222-8222-222222222222", name: "Another chapter" },
   ];
   const list = await h.call("GET", "/studio/projects");
   assert.equal(list.status, 200, list.text);
+  // Brief 029: the folder list_projects names goes with the entry — what a loaded project is rendered into. None named: "".
   assert.deepEqual(list.json, { projects: [
-    { projectId: "11111111-1111-4111-8111-111111111111", name: "Shelly and Samantha", studioUrl: "https://higgsfield.ai/studio/project/one" },
-    { projectId: "22222222-2222-4222-8222-222222222222", name: "Another chapter", studioUrl: "" },
+    { projectId: "11111111-1111-4111-8111-111111111111", name: "Shelly and Samantha", studioUrl: "https://higgsfield.ai/studio/project/one", defaultFolderId: "folder-one" },
+    { projectId: "22222222-2222-4222-8222-222222222222", name: "Another chapter", studioUrl: "", defaultFolderId: "" },
   ] });
   assert.deepEqual(fake.calls("list_projects"), [{ workspace_id: "ws-mine", surface: "cinematic_studio", archived: false }]);
   assert.deepEqual([...new Set(fake.tools())], ["list_workspaces", "list_projects"]);

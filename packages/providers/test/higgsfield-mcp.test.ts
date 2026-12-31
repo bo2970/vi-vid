@@ -1512,15 +1512,40 @@ test("studioState: two read-only script views, the written script's length — n
 
 test("studioProjects: picker reads ids/names from list_projects and never guesses an address", async (t) => {
   const answer = structured({ projects: [
-    { project_id: "11111111-1111-4111-8111-111111111111", name: "Shelly", studio_url: "https://higgsfield.ai/studio/project/one" },
+    { project_id: "11111111-1111-4111-8111-111111111111", name: "Shelly", studio_url: "https://higgsfield.ai/studio/project/one", default_folder_id: "folder-one" },
     { id: "22222222-2222-4222-8222-222222222222", title: "Samantha" },
     { project_id: "not-an-id", name: "skip me" },
   ] });
   const fake = await withTools(t, { list_projects: () => answer });
   assert.deepEqual(await provider(fake).studioProjects("ws-1"), [
-    { projectId: "11111111-1111-4111-8111-111111111111", name: "Shelly", studioUrl: "https://higgsfield.ai/studio/project/one" },
-    { projectId: "22222222-2222-4222-8222-222222222222", name: "Samantha", studioUrl: "" },
+    { projectId: "11111111-1111-4111-8111-111111111111", name: "Shelly", studioUrl: "https://higgsfield.ai/studio/project/one", defaultFolderId: "folder-one" },
+    { projectId: "22222222-2222-4222-8222-222222222222", name: "Samantha", studioUrl: "", defaultFolderId: "" },
   ]);
+  assert.deepEqual(fake.calls("list_projects"), [{ workspace_id: "ws-1", surface: "cinematic_studio", archived: false }]);
+});
+
+test("brief 029, studioProjects keeps the folder list_projects names for a project — default_folder_id, as a plain id — and makes none up", async (t) => {
+  const id = (n: number): string => `${String(n).repeat(8)}-${String(n).repeat(4)}-4${String(n).repeat(3)}-8${String(n).repeat(3)}-${String(n).repeat(12)}`;
+  const answer = structured({ projects: [
+    { project_id: id(1), name: "has a folder", default_folder_id: "9f8e7d6c-1111-4222-8333-444455556666" },
+    // Anything that is not a plain id is not a folder to generate into: no folder, never a guess from another field.
+    { project_id: id(2), name: "no folder" },
+    { project_id: id(3), name: "empty", default_folder_id: "" },
+    { project_id: id(4), name: "a number", default_folder_id: 7 },
+    { project_id: id(5), name: "an object", default_folder_id: { id: "folder-5" }, folder_id: "folder-other", id: "not-the-folder" },
+    { project_id: id(6), name: "not an id", default_folder_id: "a folder / with spaces" },
+  ] });
+  const fake = await withTools(t, { list_projects: () => answer });
+  const choices = await provider(fake).studioProjects("ws-1");
+  assert.deepEqual(choices.map((choice) => [choice.name, choice.defaultFolderId]), [
+    ["has a folder", "9f8e7d6c-1111-4222-8333-444455556666"],
+    ["no folder", ""],
+    ["empty", ""],
+    ["a number", ""],
+    ["an object", ""],
+    ["not an id", ""],
+  ]);
+  // The same read-only call as before, with the same arguments — and nothing else.
   assert.deepEqual(fake.calls("list_projects"), [{ workspace_id: "ws-1", surface: "cinematic_studio", archived: false }]);
 });
 

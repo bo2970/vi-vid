@@ -166,6 +166,8 @@ export interface HiggsfieldStudioProjectChoice {
   projectId: string;
   name: string;
   studioUrl: string;
+  /** The folder the project's generations go to (brief 029): `default_folder_id` of the `list_projects` entry when it is a plain id, else `""` — never a guess. */
+  defaultFolderId: string;
 }
 
 /** Whether an apply actually landed, read back from `get_project_script(view:"state")`. */
@@ -791,7 +793,11 @@ export class HiggsfieldMcpProvider implements VideoProvider {
     return id;
   }
 
-  /** Read-only picker: the accessible Cinematic Studio projects, as ids and names for the panel. */
+  /**
+   * Read-only picker: the accessible Cinematic Studio projects, as ids and names for the panel —
+   * and, since brief 029, the folder each one's generations go to (`default_folder_id`), which a
+   * project that is loaded needs to be rendered. An entry that names no such folder gets `""`.
+   */
   async studioProjects(workspaceId: string): Promise<HiggsfieldStudioProjectChoice[]> {
     const { token, output, isError, text } = await this.#callTool("list_projects", TOOL_ARGUMENTS.list_projects(workspaceId), this.#timeoutMs);
     if (isError || !output) {
@@ -808,7 +814,15 @@ export class HiggsfieldMcpProvider implements VideoProvider {
       }
       const name = [project.name, project.title, project.project_name].find((value) => typeof value === "string" && value !== "");
       const studioUrl = [project.studio_url, project.url].find((value) => typeof value === "string" && /^https:\/\//.test(value));
-      return [{ projectId, name: typeof name === "string" ? name.slice(0, 120) : projectId, studioUrl: typeof studioUrl === "string" ? studioUrl : "" }];
+      return [
+        {
+          projectId,
+          name: typeof name === "string" ? name.slice(0, 120) : projectId,
+          studioUrl: typeof studioUrl === "string" ? studioUrl : "",
+          // Only the field that is the project's folder, and only as an id: no other field is taken for it.
+          defaultFolderId: isId(project.default_folder_id) ? project.default_folder_id : "",
+        },
+      ];
     });
     return choices.slice(0, 50);
   }
