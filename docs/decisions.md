@@ -3,6 +3,71 @@
 Product and design calls for ViVid, newest first. The owner makes these calls; agents record
 them here so briefs can cite them.
 
+## 2026-12-31 — A loaded Studio project is what the one button renders (brief 029)
+
+Owner question, verbatim: 「為啥不能載入專案生成」. The owner did not answer the choice prompt; the
+orchestrator froze the fewest-buttons default in the brief:
+
+- **When a Studio project has been loaded, 「一鍵產出影片」 renders that project** instead of
+  creating a new one. No extra button in the default panel, no re-upload, no new project, no
+  apply twice. Generation still costs credits at Higgsfield.
+- **The picker keeps the project's folder.** `studioProjects()` returns `defaultFolderId` (the
+  `list_projects` entry's `default_folder_id` as a plain id, else `""`); the panel hands it to
+  `POST /studio/adopt`, which stores it on the project record. `list_projects` and its
+  arguments are unchanged.
+- **`/studio/adopt` still registers only what Higgsfield knows for the login**, and
+  **`/studio/render` still refuses a project with no folder** (`409`): the honest failure for
+  a project whose folder cannot be found. No folder is ever guessed.
+- **A held project with an unready breakdown is reported, with a pointer to 進階** — never
+  silently replaced by a new project made from the text.
+- **A repeat press does not spend twice**: the server's `resumed` check and
+  one-render-per-breakdown guard stay authoritative.
+- **No live MCP call, no credential, no new dependency, `types.ts` untouched.**
+
+Calls made by the coding agent where the brief was silent — the owner may overrule any of them:
+
+- **"Loaded" means picked in 其他專案…, not merely remembered.** The brief says "loaded (via the
+  picker in 進階, or auto-adopted after a server restart)" and "if a held project …". The panel
+  remembers the project of every press, for good. Read literally, only the first press ever
+  would hand a text over; each later chapter would render the first chapter's project, and
+  after a server restart a press would spend again on yesterday's project while the new text
+  was never sent. An existing brief 028 test also pins that a press on a remembered project
+  starts a new one. So: a project is loaded when the owner picked it; it **stays** loaded
+  across a reopened panel and a restarted server (re-adopted with its folder). A project that
+  was only remembered and re-adopted after a restart is not loaded. **This is narrower than
+  the brief's wording** — see the report, first item.
+- **One new control, inside 進階: 「改用上面的文字」**, shown only while a project is loaded.
+  Without it a loaded project could not be let go of except by making a project in 進階 first.
+  The default panel still has one button; what was added there is a line of text.
+- **The note above the button changes while a project is loaded**: it names the project and
+  says what the button does now, in place of the note of a new project — the two would
+  contradict each other on screen.
+- **The text of ① is not read for a loaded project**, so ① may be empty.
+- **An unready breakdown is looked at once, not waited for.** The press says how it stands and
+  stops; 進階 goes on following it. Waiting up to an hour inside a press that was expected to
+  render at once would hide the reason.
+- **"No apply twice" is enforced by the server, from Higgsfield's state.** For a project
+  registered through `/studio/adopt`, a confirmed apply reads `view: "state"` first and sends
+  nothing when links of an apply are there (`already: true`). Projects the server made itself
+  are applied as before — their history is the server's own. The state does not say which
+  breakdown the links are of: a project applied and then analysed again is left as it is.
+- **Adopting a project the server already holds keeps the record**: its folder and its clips.
+  Before, re-adopting replaced the record and with it the render — loading a project twice
+  would have been a way to generate it twice.
+- **`/studio/adopt` answers `409` when the login changes while it reads**, and loaded projects
+  count toward the 20 the server holds, oldest out first.
+- **The folder id handed to `/studio/adopt` is the last resort, not the first.** It is relayed
+  by the caller, so it never replaces the folder `create_project` answered, and Higgsfield's
+  state is used before it when the state names one. It is taken as a plain id and not checked
+  against `list_projects` a second time: that would be one more call per load — and a project
+  that has moved off the list's first page would lose its folder — for an id that can only
+  name a folder Higgsfield accepts for the account that is logged in. (Raised by the automated
+  security review of this change; the two orderings are what came of it.)
+- **What was not done again is said in the lines that stay** (4/5 and 5/5), not in a line of
+  its own: the real-Chrome smoke showed such a line is replaced before it is painted.
+- **The render guard is still memory only.** After a server restart a press on a loaded
+  project generates again; the note above the button says "until the server restarts".
+
 ## 2026-12-31 — Lazy mode is the default: one button from the text to clips in the panel (brief 028)
 
 Owner decision, verbatim: 「用戶就是要可以在插件裡直接產出，不要這麼多按鈕。要可以直接產出影片，什麼套用分鏡什麼的

@@ -232,6 +232,19 @@ on this machine; `403` to anyone else, `401 {"error": "請先登入 Higgsfield"}
   /studio/render?project=<id>` → the same shape, after asking Higgsfield once about every clip
   that has not ended (`status`: `running`, then `done` when at least one clip has a `url`, else
   `failed`). A `url` is a plain `https` address of Higgsfield's, or it is not there.
+- `GET /studio/projects` → `{projects: [{projectId, name, studioUrl, defaultFolderId}]}`: the
+  account's Studio projects, read with `list_projects` — nothing else is called. `defaultFolderId`
+  (brief 029 — see "A loaded project" below) is the entry's `default_folder_id` when it is a
+  plain id, else `""`. `POST /studio/adopt` `{projectId, studioUrl?, defaultFolderId?}` →
+  `200 {projectId, workspaceId, studioUrl, breakdownId, status, scriptChars}`: registers a
+  project that exists at Higgsfield — after a restart, or picked from that list — once
+  `get_project_script` shows Higgsfield knows it for the login (`404` otherwise; `400` for a
+  `defaultFolderId` that is not a plain id). The folder is kept on the project and is where
+  `/studio/render` places its clips when Higgsfield itself names none (see the order below).
+  A project the server already holds keeps the folder `create_project` answered, and its
+  clips. Reads only: nothing is written, applied or generated. For a project registered
+  this way, `POST /studio/apply` with `confirm: true` asks Higgsfield's state first and applies
+  nothing a second time (`200 {applied: true, already: true, verified: "state", …}`).
 
 Local models and memory (brief 014 — see "Zero keys" below):
 
@@ -263,6 +276,11 @@ ffmpeg skip themselves when it is missing.
 
 ## `apps/extension`
 
+> **Since brief 029 (2026-12-31) the one button also renders a project that was loaded.**
+> 進階 → 其他專案… → 載入這個專案, then 「一鍵產出影片」: that project's breakdown is applied (once)
+> and its clips are generated — no new project, no text sent. The owner's question:
+> 「為啥不能載入專案生成」. See "A loaded project: the same button renders it (brief 029)".
+>
 > **Since brief 028 (2026-12-31) ② is one button — 「一鍵產出影片」 — and the clips play in the
 > panel.** The owner's call: 「用戶就是要可以在插件裡直接產出，不要這麼多按鈕…預設就是懶人模式。還要跳到
 > studio操作太麻煩了」. What brief 027 put on screen (交給 Higgsfield Studio（全文）, 其他專案, the
@@ -1257,8 +1275,9 @@ player and a link each. No second question, no trip to Studio.**
    says why. Where the press stops, the line names the stage and the reason.
 
 **Pressing the button is the approval** to apply the breakdown and to spend credits on the
-clips: the note above the button says so. Every press makes a new Studio project. While a
-press runs, the button and the buttons of 進階 wait.
+clips: the note above the button says so. Every press makes a new Studio project — unless a
+project was loaded in 進階, which the press then renders instead (brief 029, next section). While
+a press runs, the button and the buttons of 進階 wait.
 
 **What the server does**, after `/studio/start`, `/studio/status` and `/studio/apply` (brief
 027, unchanged — the apply still reads `apply_preview` first, is sent once, and checks
@@ -1282,9 +1301,10 @@ Higgsfield's state itself when the outcome is unknown):
   own, else the smallest any model reports; 2000 characters when the list says nothing).
 - **One `generate_video_batch`**, at most 12 requests, each `{model: "auto", prompt, duration,
   aspect_ratio, folder_id}` with `folder_id` = the project's `default_folder_id` (from
-  `create_project`; a project re-registered after a restart has it only if Higgsfield's state
-  names it — otherwise `409`, nothing generated). Episodes beyond the twelfth are not
-  generated and are counted in `skipped`.
+  `create_project`; failing that, from Higgsfield's state when it names one; failing that, for
+  a project that was loaded, from the picker's list — brief 029; otherwise `409`, nothing
+  generated).
+  Episodes beyond the twelfth are not generated and are counted in `skipped`.
 - **Started once.** A repeat of the request returns the render that is held; a second one
   that arrives while the first is on its way is refused. A batch Higgsfield refused is not
   sent again on its own.
@@ -1315,6 +1335,81 @@ press too, so what Higgsfield made of the text can be read there afterwards.
   the 60-minute cap; 重新分析 is in 進階 but waits while a press runs.
 - **After a server restart or a new login** the server holds no clips: the panel says so;
   clips already started finish in the project's folder at Higgsfield.
+
+## A loaded project: the same button renders it (brief 029)
+
+**Load a Studio project in 進階, then press 「一鍵產出影片」: the clips of that project are
+generated — no new project, no text uploaded again.** The owner asked 「為啥不能載入專案生成」.
+Three things stood in the way: the picker threw away the project's folder
+(`default_folder_id`), so `/studio/adopt` registered a project `/studio/render` had to refuse;
+and the one button always started a new project from the text.
+
+> **Verified with stand-ins only — in the hermetic tests and in a real Chrome against a stubbed
+> server. Never run against Higgsfield.** In particular: **that a real `list_projects` entry
+> carries `default_folder_id` is taken from the tool's published description, not seen.** If it
+> does not, a loaded project has no folder and its render is refused with `409` — nothing is
+> guessed. `GET http://127.0.0.1:8787/studio/projects` on a logged-in server shows it at once:
+> each project's `defaultFolderId` is an id, or `""`. See
+> `docs/briefs/029-loaded-project-report.md`, "Unverified".
+
+**What you do**
+
+1. ⚙ → 「用 Higgsfield 登入」.
+2. ② → **進階** → **其他專案…** → pick one → **載入這個專案**. A read: the project is checked
+   with Higgsfield, nothing is uploaded, applied or generated.
+3. Above the button a note now says which project is loaded and what the button will do. Press
+   **一鍵產出影片**: `1/5 使用已載入的專案「…」` → `3/5 套用` → `4/5 generating` → `5/5 完成`.
+   The text in ① is not read and not sent; ① may be empty.
+4. To go back to making a new project from the text: 進階 → **改用上面的文字**. (The hand-over
+   button of 進階 does the same, by making a new project.)
+
+**What "loaded" means.** A project the owner picked in the list. It stays loaded when the panel
+is reopened, and when the server restarts: the panel keeps the project's id, address and
+folder id (never its name, never a text) and hands them back to `/studio/adopt`. **A project
+the panel merely remembers from an earlier press is not loaded** — the next press hands the
+text over and makes a new project, exactly as in brief 028. Otherwise every chapter after the
+first would silently render the first chapter's project.
+
+**What does not happen twice**
+
+- **The apply.** For a project registered through `/studio/adopt` the server reads Higgsfield's
+  state before applying; when it shows an apply (episodes, elements, or an undo) nothing is
+  sent, and the line says 「分鏡已經套用過，沒有再套用一次」.
+- **The clips.** The server holds one render per project and breakdown, as in brief 028: a
+  second press gets the same clips back (`resumed`), and the line says 「沿用已經開始的影片，沒有
+  再產出一次」. Loading the same project again does not reset that.
+- **Until the server restarts.** The render is in the server's memory. After a restart or a
+  new login the server does not know that clips were made: a press on the loaded project
+  generates again, and spends again. The note above the button says so.
+
+**When a loaded project cannot be rendered, the press says why and stops — it never makes a new
+project from the text instead:**
+
+- its breakdown is still being made, or failed → `1/5 使用已載入的專案 失敗：…`, pointing to
+  進階 (see the progress there, 重新分析, or pick another project);
+- the server no longer holds it and Higgsfield does not answer for it under this login;
+- it was loaded on another server than the one in the settings;
+- no folder is known for it → `4/5 generating 失敗：nothing was generated: this server does
+  not know the project's folder…`. That is the honest end for a project whose entry in
+  Higgsfield's list names no folder and whose state names none either.
+
+**Limits**
+
+- **Not seen live** — see the callout above. The first live press on a loaded project is the
+  test of `default_folder_id`, of `generate_video_batch` into an existing project's folder,
+  and of what Higgsfield's state shows for a project applied in Studio.
+- **"Applied" is read from the project, not from the breakdown.** Higgsfield's state says that
+  an apply left links, not which breakdown they are of. A project that was applied and then
+  analysed again is not applied a second time; its clips are still made from the breakdown
+  that is ready now.
+- **A project whose clips were made before a server restart is generated again by a press**
+  (above).
+- **The folder id of a loaded project is relayed by the panel.** `/studio/adopt` takes it as
+  a plain id from a caller that already passed the account routes' guard (the extension, the
+  server's own page, a program on this machine) and does not read `list_projects` a second
+  time to check it. So it is the last resort: it never replaces the folder `create_project`
+  answered, and Higgsfield's state is used first when it names one. A wrong id can only name
+  a folder Higgsfield accepts for the account that is logged in.
 
 ## Zero keys: everything on one DGX Spark
 
