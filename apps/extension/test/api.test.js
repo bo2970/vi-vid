@@ -98,6 +98,26 @@ function reply(status, body) {
 }
 
 /**
+ * A canned answer whose body is bytes (brief 030: the merged film): what of `Response` the client
+ * reads of one — the status, the content type, and the body as a `Blob`, which arrives a moment
+ * later, as a body read from a socket does.
+ */
+function bytesReply(status, bytes, type = "video/mp4") {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (name) => (name.toLowerCase() === "content-type" ? type : null) },
+    async json() {
+      throw new SyntaxError("no JSON body");
+    },
+    async blob() {
+      await new Promise((resolve) => setImmediate(resolve));
+      return new Blob([bytes], { type });
+    },
+  };
+}
+
+/**
  * A fake `fetch` that plays `steps` in order and repeats the last one. A step is a canned
  * reply or an `Error` to throw (a transport failure). Every call is recorded in `.calls`.
  */
@@ -1581,7 +1601,8 @@ async function openPopup(name, stored, respond, extraGlobals = {}, { html = LEGA
       requests.push(request);
       const [status, body] = respond(request);
       answers.push([status, body]);
-      return reply(status, body);
+      // Brief 030: an answer of bytes is the merged film — a body to read, not JSON.
+      return body instanceof Uint8Array ? bytesReply(status, body) : reply(status, body);
     },
   };
   const before = Object.fromEntries(Object.keys(globals).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
@@ -6117,7 +6138,9 @@ test("brief 025, the markup and the wiring: 角色圖（可選） stands between
   // A thumbnail is an element with a checked address — never markup; and it tells the image's site nothing of this page.
   assert.match(POPUP_JS, /const image = document\.createElement\("img"\);\n      image\.src = entry\.imageUrl;/);
   assert.match(POPUP_JS, /image\.referrerPolicy = "no-referrer";/);
-  assert.equal(POPUP_JS.split(".src = ").length - 1, 4, "the two players and the thumbnail — and, since brief 028, the player of a finished clip");
+  assert.equal(POPUP_JS.split(".src = ").length - 1, 5, "the two players and the thumbnail — since brief 028, the player of a finished clip — and, since brief 030, the player of the merged film");
+  // That fifth one is never an address anyone sent: it is the `blob:` the panel made of the bytes it read from the ViVid server.
+  assert.match(POPUP_JS, /press\.merged = URL\.createObjectURL\(film\);\n  const player = document\.createElement\("video"\);\n  player\.controls = true;\n  player\.src = press\.merged;\n  const link = document\.createElement\("a"\);\n  link\.href = press\.merged;/);
   // That fourth one is reached only past a check of the address: a plain https one, or no player and no link at all.
   assert.match(POPUP_JS, /if \(clip\.status !== "succeeded" \|\| !isStudioUrl\(clip\.url\)\) \{\n    return \[line\];\n  \}\n  const player = document\.createElement\("video"\);\n  player\.controls = true;\n  player\.preload = "none";\n  player\.src = clip\.url;/);
   // What is stored with the plan: the characters, each scene's names, and for whom an image was made — names. No address.
@@ -6888,6 +6911,8 @@ const PANEL_IDS = [
   "loadedNote",
   "oneClick",
   "oneClickStatus",
+  // Brief 030: where the merged film of one press is shown — empty and hidden until there is one.
+  "oneClickMerged",
   "oneClickClips",
   "studioAdvanced",
   "studioNote",
@@ -6988,6 +7013,14 @@ function studioServer(account, state = {}) {
     if (method === "GET" && path === "/studio/render") {
       return state.renderPoll ? state.renderPoll() : [200, state.clips ?? RENDER_QUEUED];
     }
+    // Brief 030: the merge of a render's clips, and the film — as the real routes answer (apps/server/test/studio.test.ts);
+    // `state.stitch` and `state.film` answer in their stead when set.
+    if (method === "POST" && path === "/studio/render/stitch") {
+      return state.stitch ? state.stitch(body) : [200, { status: "done", videoUrl: `/studio/render/video?project=${body.projectId}&breakdown=${body.breakdownId}`, bytes: FILM.byteLength, clips: 2 }];
+    }
+    if (method === "GET" && path === "/studio/render/video") {
+      return state.film ? state.film() : [200, FILM];
+    }
     return undefined;
   });
 }
@@ -7029,7 +7062,7 @@ test("brief 027, app.html is the Studio panel: ① 抓出文本, ② 製作影�
   ]);
   // What is left of the page of before is what ① and the two settings need — nothing was renamed.
   const kept = PANEL_IDS.filter((id) => LEGACY_HTML.includes(` id="${id}"`));
-  assert.deepEqual(PANEL_IDS.filter((id) => !kept.includes(id)), ["oneClickNote", "loadedNote", "oneClick", "oneClickStatus", "oneClickClips", "studioAdvanced", "studioNote", "switchProject", "unloadProject", "projectPicker", "projectSelect", "loadProject", "studioStatus", "studioCast", "studioCharacters", "studioPlan", "studioEpisodes", "studioActions", "openStudio", "applyStudio", "restartBreakdown", "studioPreview", "studioPreviewText", "confirmApply", "applyStatus"]);
+  assert.deepEqual(PANEL_IDS.filter((id) => !kept.includes(id)), ["oneClickNote", "loadedNote", "oneClick", "oneClickStatus", "oneClickMerged", "oneClickClips", "studioAdvanced", "studioNote", "switchProject", "unloadProject", "projectPicker", "projectSelect", "loadProject", "studioStatus", "studioCast", "studioCharacters", "studioPlan", "studioEpisodes", "studioActions", "openStudio", "applyStudio", "restartBreakdown", "studioPreview", "studioPreviewText", "confirmApply", "applyStatus"]);
 
   // Two cards, and what can be typed into or pressed: one text, one address — no choice, no file, no key, no switch, no player in the markup —
   // and, since brief 028, exactly one fold: 進階, closed until it is opened.
@@ -7076,7 +7109,7 @@ test("brief 027, app.html is the Studio panel: ① 抓出文本, ② 製作影�
   // ②, in order. Since brief 028: the one button 一鍵產出影片 with its note, its status line and its clips — then the fold 進階, and in it
   // what ② was before: the note, the hand-over button, the status line, the two lists, the actions, the preview with its confirm, the apply line.
   const second = PANEL_HTML.slice(PANEL_HTML.indexOf('<span class="step">2</span>'), PANEL_HTML.indexOf('<div id="settingsView" hidden>'));
-  const order = ['id="oneClickNote"', '<button id="oneClick" type="button" class="primary">一鍵產出影片</button>', '<div id="oneClickStatus"></div>', '<div id="oneClickClips" hidden></div>', '<details id="studioAdvanced">', '<summary>進階</summary>', 'id="studioNote"', '<button id="makeVideo" type="button" class="primary">交給 Higgsfield Studio（全文）</button>', '<button id="switchProject" type="button">其他專案…</button>', '<div id="projectPicker" class="card" hidden>', '<div id="studioStatus"></div>', '<div id="studioCast" hidden>', '<div id="studioPlan" hidden>', '<div id="studioActions" class="row" hidden>', '<button id="openStudio" type="button" hidden>在 Studio 開啟</button>', '<button id="applyStudio" type="button" hidden>套用分鏡</button>', '<button id="restartBreakdown" type="button" hidden>重新分析</button>', '<div id="studioPreview" hidden>', '<button id="confirmApply" type="button" class="primary">確認套用</button>', '<div id="applyStatus"></div>', '</details>'].map((mark) => second.indexOf(mark));
+  const order = ['id="oneClickNote"', '<button id="oneClick" type="button" class="primary">一鍵產出影片</button>', '<div id="oneClickStatus"></div>', '<div id="oneClickMerged" hidden></div>', '<div id="oneClickClips" hidden></div>', '<details id="studioAdvanced">', '<summary>進階</summary>', 'id="studioNote"', '<button id="makeVideo" type="button" class="primary">交給 Higgsfield Studio（全文）</button>', '<button id="switchProject" type="button">其他專案…</button>', '<div id="projectPicker" class="card" hidden>', '<div id="studioStatus"></div>', '<div id="studioCast" hidden>', '<div id="studioPlan" hidden>', '<div id="studioActions" class="row" hidden>', '<button id="openStudio" type="button" hidden>在 Studio 開啟</button>', '<button id="applyStudio" type="button" hidden>套用分鏡</button>', '<button id="restartBreakdown" type="button" hidden>重新分析</button>', '<div id="studioPreview" hidden>', '<button id="confirmApply" type="button" class="primary">確認套用</button>', '<div id="applyStatus"></div>', '</details>'].map((mark) => second.indexOf(mark));
   assert.equal(order.includes(-1), false, JSON.stringify(order));
   assert.deepEqual(order, order.toSorted((a, b) => a - b));
   // Nothing of ② is on screen before there is something to show: the lists, the actions and the preview start hidden.
@@ -7084,7 +7117,9 @@ test("brief 027, app.html is the Studio panel: ① 抓出文本, ② 製作影�
   // Brief 028: what is outside the fold is the one button and what it shows; everything else of ② is inside it — present, and out of sight by default.
   const idsOf = (html) => [...html.matchAll(/ id="([^"]+)"/g)].map(([, id]) => id);
   const fold = second.slice(second.indexOf('<details id="studioAdvanced">'), second.indexOf("</details>"));
-  assert.deepEqual(idsOf(second.slice(0, second.indexOf('<details id="studioAdvanced">'))), ["oneClickNote", "loadedNote", "oneClick", "oneClickStatus", "oneClickClips"]);
+  assert.deepEqual(idsOf(second.slice(0, second.indexOf('<details id="studioAdvanced">'))), ["oneClickNote", "loadedNote", "oneClick", "oneClickStatus", "oneClickMerged", "oneClickClips"]);
+  // Brief 030: what was added outside the fold is one empty box for the merged film, hidden until there is one — no button, no player in the markup.
+  assert.match(second, /<div id="oneClickStatus"><\/div>\s*<div id="oneClickMerged" hidden><\/div>\s*<div id="oneClickClips" hidden><\/div>/);
   // Brief 029: outside the fold there is still one button — what was added there is a line of text, hidden until a project is loaded.
   assert.deepEqual([...second.slice(0, second.indexOf('<details id="studioAdvanced">')).matchAll(/<button id="([^"]+)"/g)].map(([, id]) => id), ["oneClick"]);
   assert.match(second, /<div id="loadedNote" class="bar warn" hidden><\/div>\s*<button id="oneClick" type="button" class="primary">一鍵產出影片<\/button>/);
@@ -7828,8 +7863,17 @@ function renderOf(clips, more = {}) {
 }
 const RENDER_QUEUED = renderOf([queuedClip(0, "風起"), queuedClip(1, "")]);
 const CHAPTER_TEXT = "\n  第一章　風起\n\n夜色很深，風從河面上吹過來。\n\n「你來了。」林說。\n";
+/** The rows of the clips: the children of #oneClickClips — or, once the clips' film is shown (brief 030), of the fold the same rows were put under. */
+const clipRowElements = (popup) => {
+  const box = popup.$("oneClickClips").children;
+  return box[0]?.tagName === "DETAILS" ? box[0].children.slice(1) : box;
+};
 /** What the rows of #oneClickClips show: per clip, the text of each part — and for a player or a link, where it points. */
-const clipRows = (popup) => popup.$("oneClickClips").children.map((row) => row.children.map((part) => (part.tagName === "DIV" ? part.textContent : `${part.tagName} ${part.src ?? part.href}`)));
+const clipRows = (popup) => clipRowElements(popup).map((row) => row.children.map((part) => (part.tagName === "DIV" ? part.textContent : `${part.tagName} ${part.src ?? part.href}`)));
+/** The merged film of the stand-in server (brief 030): a few bytes — what matters here is where they go, not what they play. */
+const FILM = new TextEncoder().encode("<merged film>");
+/** The line of a finished press with what a merge that worked says under it. */
+const mergedLine = (line, clips = 2) => `${line}\n${describeStitchDone({ clips, bytes: FILM.byteLength })}`;
 const studioPaths = (popup) => paths(popup, "/studio");
 
 test("brief 028, the one-click client: studioRender posts the project and its breakdown and nothing else; a clip's address is kept only when it is a plain https one; the lines say the stage, the time and the counts", async () => {
@@ -8181,9 +8225,11 @@ test("brief 028, the panel reopened while clips were being made: they are looked
   await timers.fire();
   await popup.settle();
   assert.deepEqual(clipRows(popup), [["1. 風起 — 完成", `VIDEO ${CLIP_URL}`, `A ${CLIP_URL}`], ["2. 夜雨 — 完成", `VIDEO ${CLIP_URL}&n=2`, `A ${CLIP_URL}&n=2`]]);
-  assert.equal($("oneClickStatus").textContent, "5/5 完成（2 支影片：2 支完成）（共 0 秒）");
+  // Brief 030: both clips are done, so their film is asked for — the line of before stays, and what came of the merge is said under it.
+  assert.equal($("oneClickStatus").textContent, mergedLine("5/5 完成（2 支影片：2 支完成）（共 0 秒）"));
   assert.equal(timers.pending.size, 0);
-  assert.equal(popup.requests.some(({ method }) => method === "POST"), false, "reopening hands nothing over, applies nothing, starts nothing");
+  // Brief 030: the one POST of a reopened panel is the merge of clips that exist — it starts no clip (the server's side of that: apps/server/test/studio.test.ts).
+  assert.deepEqual(popup.requests.filter(({ method }) => method === "POST").map(({ path, body }) => [path, body]), [["/studio/render/stitch", { projectId: "proj-1", breakdownId: "bd-1" }]], "reopening hands nothing over, applies nothing, starts nothing");
   assert.deepEqual(popup.storage.oneClickRender, { projectId: "proj-1", base: BASE });
   popup.close();
 
@@ -8224,6 +8270,21 @@ test("brief 028, the panel reopened while clips were being made: they are looked
 // remembers from a press before is not loaded: the next press hands the text over, as in brief 028.
 
 import { ONE_CLICK_ALREADY_APPLIED, ONE_CLICK_RESUMED, describeLoadedNote, describeLoadedProblem, isStudioId, studioAdopt, studioProjects } from "../api.js";
+// Brief 030 (its tests are further down; the tests of 028 and 029 above say what a merge adds to their lines).
+import {
+  STITCH_LINK,
+  STITCH_MIN_CLIPS,
+  STITCH_NEEDS_FFMPEG,
+  STITCH_WORKING,
+  describeClipFold,
+  describeStitchDone,
+  describeStitchFailure,
+  shouldStitch,
+  stitchedFileName,
+  studioStitch,
+  studioStitchedVideo,
+} from "../api.js";
+import { STITCH_NEEDS_FFMPEG as SERVER_STITCH_NEEDS_FFMPEG } from "../../server/src/server.ts";
 
 const PROJECT_2_URL = "https://higgsfield.ai/studio/project/proj-2";
 const LISTED_PROJECTS = [
@@ -8404,7 +8465,8 @@ test("brief 029, 一鍵產出影片 with a loaded project: no /studio/start, no 
   state.clips = CLIPS_DONE;
   await timers.fire();
   await popup.settle();
-  assert.equal($("oneClickStatus").textContent, "5/5 完成（2 支影片：2 支完成）（共 0 秒）");
+  // Brief 030: two clips are done, so their film follows — said under the line of before.
+  assert.equal($("oneClickStatus").textContent, mergedLine("5/5 完成（2 支影片：2 支完成）（共 0 秒）"));
   assert.deepEqual(clipRows(popup).map((row) => row[0]), ["1. 風起 — 完成", "2. 夜雨 — 完成"]);
   assert.equal(timers.pending.size, 0);
   assert.equal($("oneClick").disabled, false);
@@ -8417,14 +8479,19 @@ test("brief 029, 一鍵產出影片 with a loaded project: no /studio/start, no 
   said.length = 0;
   await $("oneClick").fire("click");
   await popup.settle();
-  assert.deepEqual(askedSince(popup, from), ["GET /auth/status", "GET /studio/status", "POST /studio/apply", "POST /studio/render"]);
+  // Brief 030: after the four requests of before, the film of the clips that are held is asked for — and read.
+  assert.deepEqual(askedSince(popup, from), ["GET /auth/status", "GET /studio/status", "POST /studio/apply", "POST /studio/render", "POST /studio/render/stitch", "GET /studio/render/video"]);
   // What was not done again is said in lines that stay on screen — the last one above all: a line of its own between two
   // steps would be replaced before Chrome painted it (the real-Chrome smoke of this brief showed exactly that).
+  const repeated = "5/5 完成（分鏡已經套用過，沒有再套用一次；沿用已經開始的影片，沒有再產出一次；2 支影片：2 支完成）（共 0 秒）";
   assert.deepEqual(said, [
     "1/5 使用已載入的專案「Other chapter」：不建立新專案，也不送出上面的文字…（已經 0 秒）",
     describeOneClickStage("apply", 0),
     "4/5 generating：Higgsfield 正在產出影片（分鏡已經套用過，沒有再套用一次）…（已經 0 秒）",
-    "5/5 完成（分鏡已經套用過，沒有再套用一次；沿用已經開始的影片，沒有再產出一次；2 支影片：2 支完成）（共 0 秒）",
+    repeated,
+    // Brief 030: that line stays, with the merge said under it.
+    `${repeated}\n${STITCH_WORKING}`,
+    mergedLine(repeated),
   ]);
   assert.equal($("oneClickStatus").textContent, said.at(-1));
   assert.deepEqual(clipRows(popup).map((row) => row[0]), ["1. 風起 — 完成", "2. 夜雨 — 完成"]);
@@ -8436,7 +8503,9 @@ test("brief 029, 一鍵產出影片 with a loaded project: no /studio/start, no 
   assert.equal(sentText(popup), false);
   assert.equal(popup.requests.filter(({ path }) => path === "/studio/apply").length, 2);
   assert.equal(popup.requests.filter(({ method, path }) => method === "POST" && path === "/studio/render").length, 2);
-  assert.deepEqual([...new Set(popup.requests.map(({ path }) => path))], ["/health", "/studio/projects", "/studio/adopt", "/studio/status", "/auth/status", "/studio/apply", "/studio/render"]);
+  assert.deepEqual([...new Set(popup.requests.map(({ path }) => path))], ["/health", "/studio/projects", "/studio/adopt", "/studio/status", "/auth/status", "/studio/apply", "/studio/render", "/studio/render/stitch", "/studio/render/video"]);
+  // Brief 030: one merge per press, each for the loaded project's clips.
+  assert.deepEqual(popup.requests.filter(({ path }) => path === "/studio/render/stitch").map(({ body }) => body), [{ projectId: "proj-2", breakdownId: "bd-1" }, { projectId: "proj-2", breakdownId: "bd-1" }]);
   // Still loaded, still no trip to Studio, 進階 never unfolded by the panel.
   assert.deepEqual(popup.storage.studioProject, LOADED_STORED);
   assert.equal($("loadedNote").hidden, false);
@@ -8632,6 +8701,331 @@ test("brief 029, with no project loaded the press is the press of before — the
   assert.equal(starts(handed.popup).length, 1);
   assert.deepEqual(handed.popup.storage.studioProject, { projectId: "proj-1", base: BASE, breakdownId: "bd-1", studioUrl: "https://higgsfield.example/studio/proj-1" });
   assert.deepEqual([handed.$("loadedNote").hidden, handed.$("oneClickNote").hidden, handed.$("unloadProject").hidden], [true, false, true]);
+});
+
+// ---- Brief 030: the clips of one press, merged into one film ------------------------------------------
+//
+// The server is the stand-in of the tests above: what it answers for `/studio/render/stitch` and
+// `/studio/render/video` is the shape the real routes answer (apps/server/test/studio.test.ts).
+// No ffmpeg runs here and no film plays: these are about what the panel asks, shows and says.
+
+/** `URL` for a panel under test: the addresses it makes of bytes it holds, and the ones it lets go of, are kept — nothing else about `URL` changes. */
+function blobUrls() {
+  const made = [];
+  const revoked = [];
+  class PanelURL extends URL {
+    static createObjectURL(blob) {
+      made.push(blob);
+      return `blob:vivid-test/${made.length}`;
+    }
+    static revokeObjectURL(url) {
+      revoked.push(url);
+    }
+  }
+  return { made, revoked, globals: { URL: PanelURL } };
+}
+/** What #oneClickMerged holds: per part, its tag and where it points. */
+const mergedParts = (popup) => popup.$("oneClickMerged").children.map((part) => `${part.tagName} ${part.src ?? part.href}`);
+const THREE_CLIPS = renderOf([
+  queuedClip(0, "風起", { status: "succeeded", url: CLIP_URL, promptSource: "episode" }),
+  queuedClip(1, "夜雨", { status: "failed", error: "rejected by Higgsfield's content moderation (nsfw)" }),
+  queuedClip(2, "三", { status: "succeeded", url: `${CLIP_URL}&n=3`, promptSource: "episode" }),
+]);
+const DONE_LINE = "5/5 完成（3 支影片：2 支完成、1 支失敗）（共 0 秒）";
+
+test("brief 030, the merge client: studioStitch posts the project and its breakdown and nothing else, and takes only the ViVid server's own video route for an answer; studioStitchedVideo reads an MP4 or rejects; the lines say what was merged, or why not — and that the clips are still there", async () => {
+  const stitchAnswer = (more = {}) => reply(200, { status: "done", videoUrl: "/studio/render/video?project=proj-1&breakdown=bd-1", bytes: 3_400_000, clips: 2, ...more });
+  const asked = fakeFetch([stitchAnswer()]);
+  const stitched = await studioStitch(`${BASE}/`, { projectId: "proj-1", breakdownId: "bd-1", urls: ["https://elsewhere.example/a.mp4"], order: [1, 0] }, asked);
+  assert.deepEqual(stitched, { videoUrl: `${BASE}/studio/render/video?project=proj-1&breakdown=bd-1`, bytes: 3_400_000, clips: 2 });
+  assert.equal(asked.calls.length, 1);
+  assert.equal(asked.calls[0].url, `${BASE}/studio/render/stitch`);
+  assert.equal(asked.calls[0].init.method, "POST");
+  assert.deepEqual(JSON.parse(asked.calls[0].init.body), { projectId: "proj-1", breakdownId: "bd-1" });
+  assert.equal((await studioStitch(BASE, { projectId: "proj-1", breakdownId: "bd-1" }, fakeFetch([stitchAnswer({ resumed: true })]))).resumed, true);
+  // Ids are put into the path encoded, as the server encodes them.
+  const odd = await studioStitch(BASE, { projectId: "proj 1", breakdownId: "bd/1" }, fakeFetch([reply(200, { status: "done", videoUrl: "/studio/render/video?project=proj%201&breakdown=bd%2F1", bytes: 1, clips: 2 })]));
+  assert.equal(odd.videoUrl, `${BASE}/studio/render/video?project=proj%201&breakdown=bd%2F1`);
+  // Anything but this server's own route for these two ids is not a merged film: a CDN's address, another site, another project, no address, not "done".
+  for (const videoUrl of ["https://cdn.higgsfield.example/merged.mp4", `${BASE}/studio/render/video?project=proj-1&breakdown=bd-1`, "//elsewhere.example/studio/render/video?project=proj-1&breakdown=bd-1", "/studio/render/video?project=proj-2&breakdown=bd-1", "/studio/render/video?project=proj-1&breakdown=bd-1&x=1", "javascript:alert(1)", "", undefined, 7]) {
+    await assert.rejects(studioStitch(BASE, { projectId: "proj-1", breakdownId: "bd-1" }, fakeFetch([stitchAnswer({ videoUrl })])), /^Error: server did not return a merged video of its own$/, JSON.stringify(videoUrl));
+  }
+  await assert.rejects(studioStitch(BASE, { projectId: "proj-1", breakdownId: "bd-1" }, fakeFetch([stitchAnswer({ status: "running" })])), /^Error: server did not return a merged video of its own$/);
+  // Clips that cannot be named are not asked about at all (a server of before says no breakdown for a render).
+  for (const target of [{ projectId: "proj-1" }, { projectId: "proj-1", breakdownId: "" }, { breakdownId: "bd-1" }, {}, undefined]) {
+    const none = fakeFetch([stitchAnswer()]);
+    await assert.rejects(studioStitch(BASE, target, none), /^Error: server did not say which breakdown these clips are of$/);
+    assert.equal(none.calls.length, 0);
+  }
+  // A refusal carries the server's words, its status, and its kind when it names one.
+  await assert.rejects(
+    studioStitch(BASE, { projectId: "proj-1", breakdownId: "bd-1" }, fakeFetch([reply(409, { error: "nothing was stitched — ffmpeg is required for stitching", code: "ffmpeg_missing" })])),
+    (err) => err.message === "nothing was stitched — ffmpeg is required for stitching" && err.status === 409 && err.code === STITCH_NEEDS_FFMPEG,
+  );
+  await assert.rejects(studioStitch(BASE, { projectId: "proj-1", breakdownId: "bd-1" }, fakeFetch([reply(502, { error: "nothing was stitched — the clip of episode 2 could not be downloaded" })])), (err) => err.status === 502 && err.code === undefined);
+  assert.equal(STITCH_NEEDS_FFMPEG, SERVER_STITCH_NEEDS_FFMPEG, "the word the panel goes by is the server's");
+
+  // The film: read whole, as video/mp4 — from the route made of the two ids, a read with nothing sent along.
+  const film = fakeFetch([bytesReply(200, FILM)]);
+  const blob = await studioStitchedVideo(`${BASE}/`, { projectId: "proj-1", breakdownId: "bd-1" }, film);
+  assert.deepEqual([blob instanceof Blob, blob.type, blob.size], [true, "video/mp4", FILM.byteLength]);
+  assert.deepEqual(new Uint8Array(await blob.arrayBuffer()), FILM);
+  assert.deepEqual(film.calls, [{ url: `${BASE}/studio/render/video?project=proj-1&breakdown=bd-1`, init: undefined }]);
+  // Not a film: a refusal (with the server's reason), something that is not an MP4, an MP4 with nothing in it.
+  await assert.rejects(studioStitchedVideo(BASE, { projectId: "proj-1", breakdownId: "bd-1" }, fakeFetch([reply(409, { error: "no stitched video is held for that breakdown of the project" })])), (err) => err.message === "no stitched video is held for that breakdown of the project" && err.status === 409);
+  await assert.rejects(studioStitchedVideo(BASE, { projectId: "proj-1", breakdownId: "bd-1" }, fakeFetch([reply(500, undefined)])), (err) => err.message === "HTTP 500" && err.status === 500);
+  await assert.rejects(studioStitchedVideo(BASE, { projectId: "proj-1", breakdownId: "bd-1" }, fakeFetch([bytesReply(200, FILM, "text/html")])), /^Error: server did not return an MP4$/);
+  await assert.rejects(studioStitchedVideo(BASE, { projectId: "proj-1", breakdownId: "bd-1" }, fakeFetch([reply(200, { status: "done" })])), /^Error: server did not return an MP4$/);
+  await assert.rejects(studioStitchedVideo(BASE, { projectId: "proj-1", breakdownId: "bd-1" }, fakeFetch([bytesReply(200, new Uint8Array(0))])), /^Error: server returned an empty video$/);
+
+  // When to merge: every clip has ended and at least two succeeded. One clip is its own film.
+  assert.equal(STITCH_MIN_CLIPS, 2);
+  assert.equal(shouldStitch({ status: "done", clips: [{ status: "succeeded" }, { status: "failed" }, { status: "succeeded" }] }), true);
+  assert.equal(shouldStitch({ status: "done", clips: [{ status: "succeeded" }, { status: "failed" }] }), false);
+  assert.equal(shouldStitch({ status: "running", clips: [{ status: "succeeded" }, { status: "succeeded" }, { status: "running" }] }), false);
+  assert.equal(shouldStitch({ status: "failed", clips: [{ status: "failed" }, { status: "failed" }] }), false);
+  for (const nothing of [undefined, null, {}, { status: "done" }, { status: "done", clips: "two" }]) {
+    assert.equal(shouldStitch(nothing), false);
+  }
+  // A render keeps which breakdown it is of — what its merge is asked for by — when the server says so.
+  assert.equal((await studioRenderStatus(BASE, "proj-1", fakeFetch([reply(200, CLIPS_DONE)]))).breakdownId, "bd-1");
+  for (const none of [undefined, "", 7, null]) {
+    assert.equal("breakdownId" in (await studioRenderStatus(BASE, "proj-1", fakeFetch([reply(200, { ...CLIPS_DONE, breakdownId: none })]))), false, JSON.stringify(none));
+  }
+
+  // The lines, and the name of the file.
+  assert.equal(STITCH_WORKING, "正在合併…");
+  assert.equal(STITCH_LINK, "下載合併影片");
+  assert.equal(describeStitchDone({ clips: 2, bytes: 34_500_000 }), "已合併成一支影片（2 支，35 MB）：在下面播放，或按「下載合併影片」。每一支個別的影片收在下面的「個別影片」裡。");
+  assert.equal(describeStitchDone({ bytes: 1_200_000_000 }), "已合併成一支影片（1.2 GB）：在下面播放，或按「下載合併影片」。每一支個別的影片收在下面的「個別影片」裡。");
+  assert.equal(describeClipFold(12), "個別影片（12 支）");
+  assert.equal(describeClipFold(undefined), "個別影片（0 支）");
+  const missing = describeStitchFailure(Object.assign(new Error("nothing was stitched — ffmpeg is required for stitching"), { status: 409, code: "ffmpeg_missing" }));
+  for (const said of ["沒有合併成一支影片", "找不到 ffmpeg", "下面每一支影片還是可以個別播放和下載", "brew install ffmpeg", "重新開啟這個面板會再合併一次", "不會重新產出影片", "也不會再花費 credits", "server 會忘記這批影片"]) {
+    assert.ok(missing.includes(said), said);
+  }
+  assert.equal(
+    describeStitchFailure(Object.assign(new Error("nothing was stitched — the clip of episode 2 could not be downloaded (HTTP 403)"), { status: 502 })),
+    "沒有合併成一支影片：nothing was stitched — the clip of episode 2 could not be downloaded (HTTP 403)。下面每一支影片還是可以個別播放和下載。重新開啟這個面板會再合併一次，不會重新產出影片，也不會再花費 credits。",
+  );
+  assert.ok(describeStitchFailure(undefined).startsWith("沒有合併成一支影片：沒有說明原因。"));
+  assert.equal(describeStitchFailure("x").includes("完成") || describeStitchFailure("x").includes("失敗："), false, "neither done nor a failed press: the clips were made");
+  assert.equal(stitchedFileName("9f8e7d6c-2222-4222-8333-444455556666"), "vivid-9f8e7d6c-2222-4222-8333-444455556666.mp4");
+  assert.equal(stitchedFileName('proj/../1"; rm'), "vivid-proj_.._1___rm.mp4");
+  assert.equal(stitchedFileName(undefined), "vivid-video.mp4");
+});
+
+test("brief 030, 一鍵產出影片 ends with one film: once the clips have ended the merge is asked for once, 正在合併… is said, and one player with 下載合併影片 is shown first — on bytes the panel read from the ViVid server; the clips' own rows stay, folded under it", async (t) => {
+  const timers = handTimers();
+  const urls = blobUrls();
+  const state = { status: STUDIO_READY };
+  const popup = await openPanel("merge-run", { mainText: CHAPTER_TEXT }, studioServer({ authenticated: true }, state), { ...timers.globals, ...urls.globals });
+  t.after(popup.close);
+  const { $ } = popup;
+  const said = textsOf($("oneClickStatus"));
+
+  // As it opens, and while the clips are being made: no film, nothing asked about one.
+  assert.equal($("oneClickMerged").hidden, true);
+  await $("oneClick").fire("click");
+  await popup.settle();
+  assert.equal($("oneClickStatus").textContent.startsWith("4/5 generating"), true);
+  assert.deepEqual([$("oneClickMerged").hidden, mergedParts(popup)], [true, []]);
+  assert.equal(popup.requests.some(({ path }) => path.startsWith("/studio/render/")), false);
+  state.clips = renderOf([THREE_CLIPS.clips[0], queuedClip(1, "夜雨", { status: "running" }), queuedClip(2, "三", { status: "running" })]);
+  await timers.fire();
+  await popup.settle();
+  assert.equal(popup.requests.some(({ path }) => path.startsWith("/studio/render/")), false, "one clip is done, two are not: nothing is merged yet");
+  const rowsBefore = [...$("oneClickClips").children];
+  assert.equal(rowsBefore.length, 3);
+
+  // They end — two succeeded, one failed: the line of a finished press, then the merge under it.
+  state.clips = THREE_CLIPS;
+  const from = popup.requests.length;
+  said.length = 0;
+  await timers.fire();
+  await popup.settle();
+  assert.deepEqual(askedSince(popup, from), ["GET /studio/render", "POST /studio/render/stitch", "GET /studio/render/video"]);
+  assert.deepEqual(popup.requests[from + 1].body, { projectId: "proj-1", breakdownId: "bd-1" }, "the project and its breakdown — no address of a clip, no order, nothing else");
+  assert.equal(popup.requests[from + 2].search, "?project=proj-1&breakdown=bd-1");
+  assert.equal(popup.requests[from + 2].body, undefined);
+  assert.deepEqual(said, [DONE_LINE, `${DONE_LINE}\n正在合併…`, mergedLine(DONE_LINE)]);
+  assert.equal($("oneClickStatus").textContent, `${DONE_LINE}\n已合併成一支影片（2 支，1 MB）：在下面播放，或按「下載合併影片」。每一支個別的影片收在下面的「個別影片」裡。`);
+
+  // The film, first: one player and one link, both on the `blob:` the panel made of what it read — video/mp4, the server's bytes.
+  assert.equal($("oneClickMerged").hidden, false);
+  assert.deepEqual(mergedParts(popup), ["VIDEO blob:vivid-test/1", "A blob:vivid-test/1"]);
+  const [player, link] = $("oneClickMerged").children;
+  assert.deepEqual([player.controls, link.textContent, link.download], [true, "下載合併影片", "vivid-proj-1.mp4"]);
+  assert.equal(urls.made.length, 1);
+  assert.equal(urls.made[0].type, "video/mp4");
+  assert.deepEqual(new Uint8Array(await urls.made[0].arrayBuffer()), FILM);
+  // The clips' rows: the same elements as before, in order, each still with its own player and link — under one fold, closed.
+  assert.equal($("oneClickClips").hidden, false);
+  assert.equal($("oneClickClips").children.length, 1);
+  const [fold] = $("oneClickClips").children;
+  assert.deepEqual([fold.tagName, fold.open, fold.children[0].tagName, fold.children[0].textContent], ["DETAILS", false, "SUMMARY", "個別影片（3 支）"]);
+  assert.deepEqual(fold.children.slice(1), rowsBefore);
+  assert.deepEqual(clipRows(popup), [
+    ["1. 風起 — 完成", `VIDEO ${CLIP_URL}`, `A ${CLIP_URL}`],
+    ["2. 夜雨 — 失敗：rejected by Higgsfield's content moderation (nsfw)"],
+    ["3. 三 — 完成", `VIDEO ${CLIP_URL}&n=3`, `A ${CLIP_URL}&n=3`],
+  ]);
+  // It has ended: nothing is waiting, the button is free — and it waited until the film was there.
+  assert.equal(timers.pending.size, 0);
+  assert.equal($("oneClick").disabled, false);
+
+  // Counted over the whole press: the clips were started once, the merge asked for once, the film read once — and no route of before.
+  for (const [method, path] of [["POST", "/studio/render"], ["POST", "/studio/render/stitch"], ["GET", "/studio/render/video"], ["POST", "/studio/start"], ["POST", "/studio/apply"]]) {
+    assert.equal(popup.requests.filter((request) => request.method === method && request.path === path).length, 1, `${method} ${path}`);
+  }
+  assert.deepEqual(legacyAsks(popup), []);
+  assert.deepEqual(strayRequests(popup), []);
+  // Still one button outside 進階, which the panel never unfolded; no tab was opened.
+  assert.equal($("studioAdvanced").open, false);
+  assert.deepEqual(popup.tabs, []);
+  // What is kept: what was kept before. No film, no address of one.
+  assert.deepEqual(Object.keys(popup.storage).sort(), ["mainText", "oneClickRender", "studioProject"]);
+  assert.equal(JSON.stringify(popup.storage).includes("blob:") || JSON.stringify(popup.storage).includes("/studio/render/video"), false);
+
+  // The next press starts over: the film of the one before is taken off the page and its bytes let go; the rows are the new press's.
+  state.clips = undefined;
+  await $("oneClick").fire("click");
+  await popup.settle();
+  assert.deepEqual([$("oneClickMerged").hidden, mergedParts(popup)], [true, []]);
+  assert.deepEqual(urls.revoked, ["blob:vivid-test/1"]);
+  assert.deepEqual(clipRows(popup), [["1. 風起 — 排隊中…"], ["2. （Higgsfield 沒有給這一集標題） — 排隊中…"]]);
+  assert.equal($("oneClickClips").children.some((child) => child.tagName === "DETAILS"), false);
+  assert.equal(popup.requests.filter(({ path }) => path === "/studio/render/stitch").length, 1, "nothing is merged before the new clips have ended");
+});
+
+test("brief 030, a merge that cannot be made is said under the finished line — never as a film: no ffmpeg, a clip the server could not download, a film it does not serve, an answer that is no MP4 or names someone else's address — and the clips stay playable one by one", async (t) => {
+  /** A panel whose press has ended with THREE_CLIPS; `state` scripts the merge. */
+  const ended = async (name, state) => {
+    const timers = handTimers();
+    const urls = blobUrls();
+    const popup = await openPanel(`merge-${name}`, { mainText: CHAPTER_TEXT }, studioServer({ authenticated: true }, { status: STUDIO_READY, clips: THREE_CLIPS, ...state }), { ...timers.globals, ...urls.globals });
+    t.after(popup.close);
+    await popup.$("oneClick").fire("click");
+    await popup.settle();
+    return { popup, urls, timers, line: () => popup.$("oneClickStatus").textContent };
+  };
+  /** After a merge that failed: no film on the page, and the rows as a press without a merge leaves them — each finished clip with its player and link. */
+  const clipsOnly = (run, what) => {
+    assert.deepEqual([run.popup.$("oneClickMerged").hidden, mergedParts(run.popup)], [true, []], what);
+    assert.deepEqual(run.urls.made, [], what);
+    assert.deepEqual(clipRows(run.popup), [
+      ["1. 風起 — 完成", `VIDEO ${CLIP_URL}`, `A ${CLIP_URL}`],
+      ["2. 夜雨 — 失敗：rejected by Higgsfield's content moderation (nsfw)"],
+      ["3. 三 — 完成", `VIDEO ${CLIP_URL}&n=3`, `A ${CLIP_URL}&n=3`],
+    ], what);
+    assert.equal(run.popup.$("oneClickClips").children.some((child) => child.tagName === "DETAILS"), false, `${what}: the rows are not folded away when there is no film above them`);
+    assert.equal(run.popup.$("oneClickClips").hidden, false, what);
+    assert.equal(run.line().startsWith(`${DONE_LINE}\n沒有合併成一支影片：`), true, run.line());
+    assert.ok(run.line().includes("下面每一支影片還是可以個別播放和下載"), what);
+    assert.equal(run.popup.$("oneClick").disabled, false, what);
+    assert.equal(run.timers.pending.size, 0, what);
+    assert.equal(run.popup.requests.filter(({ path }) => path === "/studio/render/stitch").length, 1, `${what}: asked once, not again and again`);
+  };
+
+  // The server's machine has no ffmpeg: said as that, with what to do — in the panel's words, not the server's sentence.
+  let run = await ended("noffmpeg", { stitch: () => [409, { error: "nothing was stitched — ffmpeg is required for stitching — install it (e.g. brew install ffmpeg); the clips are as they were", code: "ffmpeg_missing" }] });
+  clipsOnly(run, "no ffmpeg");
+  assert.equal(run.line(), `${DONE_LINE}\n${describeStitchFailure({ code: "ffmpeg_missing" })}`);
+  assert.ok(run.line().includes("server 那台電腦找不到 ffmpeg") && run.line().includes("brew install ffmpeg"));
+  assert.equal(run.popup.requests.some(({ path }) => path === "/studio/render/video"), false, "no film is read when none was made");
+
+  // A clip's address expired: the server's reason.
+  const expired = "nothing was stitched — the clip of episode 3 could not be downloaded (higgsfield-mcp: GET https://cdn.higgsfield.example/clips/job-3.mp4 → HTTP 403); the clips are as they were: each can still be played and downloaded on its own";
+  run = await ended("expired", { stitch: () => [502, { error: expired, episode: 3 }] });
+  clipsOnly(run, "a clip that could not be downloaded");
+  assert.equal(run.line(), `${DONE_LINE}\n沒有合併成一支影片：${expired}。下面每一支影片還是可以個別播放和下載。重新開啟這個面板會再合併一次，不會重新產出影片，也不會再花費 credits。`);
+  // A server of before has no such route.
+  run = await ended("oldserver", { stitch: () => [404, { error: "not found" }] });
+  clipsOnly(run, "a server without the route");
+
+  // The server says done — and then does not serve the film, or serves something that is not one: no player, no link.
+  run = await ended("nofilm", { film: () => [409, { error: "no stitched video is held for that breakdown of the project" }] });
+  clipsOnly(run, "a film that is not served");
+  assert.ok(run.line().includes("no stitched video is held for that breakdown of the project"));
+  run = await ended("emptyfilm", { film: () => [200, new Uint8Array(0)] });
+  clipsOnly(run, "an empty film");
+  run = await ended("notafilm", { film: () => [200, { status: "done" }] });
+  clipsOnly(run, "an answer that is not an MP4");
+
+  // The server answers the merge with an address that is not its own video route — a CDN's, say: not shown, not fetched, not linked.
+  for (const [at, videoUrl] of ["https://cdn.higgsfield.example/merged.mp4", "/studio/render/video?project=proj-9&breakdown=bd-1", undefined].entries()) {
+    run = await ended(`foreign-${at}`, { stitch: () => [200, { status: "done", videoUrl, bytes: 10, clips: 2 }] });
+    clipsOnly(run, `videoUrl ${JSON.stringify(videoUrl)}`);
+    assert.equal(run.popup.requests.some(({ path }) => path === "/studio/render/video"), false);
+    assert.equal(JSON.stringify(mergedParts(run.popup)).includes("cdn.higgsfield"), false);
+  }
+
+  // Fewer than two clips that succeeded: nothing is asked for — the one clip is its own film, shown as before.
+  const single = await ended("single", { clips: renderOf([THREE_CLIPS.clips[0], THREE_CLIPS.clips[1]]) });
+  assert.equal(single.line(), "5/5 完成（2 支影片：1 支完成、1 支失敗）（共 0 秒）");
+  assert.equal(single.popup.requests.some(({ path }) => path.startsWith("/studio/render/")), false);
+  assert.deepEqual([single.popup.$("oneClickMerged").hidden, mergedParts(single.popup)], [true, []]);
+  // And a server that does not say which breakdown the clips are of (one of before): said, and nothing asked.
+  const unnamed = await ended("unnamed", { clips: { ...THREE_CLIPS, breakdownId: undefined } });
+  assert.equal(unnamed.line().startsWith(`${DONE_LINE}\n沒有合併成一支影片：server did not say which breakdown these clips are of。`), true, unnamed.line());
+  assert.equal(unnamed.popup.requests.some(({ path }) => path.startsWith("/studio/render/")), false);
+});
+
+test("brief 030, a merge belongs to the look that asked for it: a press that takes over while the film is being read shows nothing of it — and the wiring asks for the merge once, after the clips have ended, outside every loop", async (t) => {
+  // The panel was reopened on clips that are done: it asks for their film. While the film is being read, the owner presses 一鍵產出影片.
+  const timers = handTimers();
+  const urls = blobUrls();
+  let pressed = false;
+  const state = {
+    status: STUDIO_READY,
+    clips: renderOf([queuedClip(0, "風起", { status: "running" }), queuedClip(1, "夜雨")]),
+    film: () => {
+      if (!pressed) {
+        pressed = true;
+        void popup.$("oneClick").fire("click");
+      }
+      return [200, FILM];
+    },
+  };
+  const stored = { mainText: CHAPTER_TEXT, studioProject: { projectId: "proj-1", base: BASE, breakdownId: "bd-1", studioUrl: STUDIO_URL }, oneClickRender: { projectId: "proj-1", base: BASE } };
+  const popup = await openPanel("merge-overtaken", stored, studioServer({ authenticated: true }, state), { ...timers.globals, ...urls.globals });
+  t.after(popup.close);
+  state.clips = CLIPS_DONE;
+  // What the press that takes over will find: a new project whose breakdown Higgsfield is still reading.
+  state.status = { status: "pending", characters: [], episodes: [], breakdownId: "bd-1" };
+  await timers.fire();
+  await popup.settle();
+  assert.equal(pressed, true);
+  assert.equal(popup.requests.filter(({ path }) => path === "/studio/render/video").length, 1);
+  // The film arrived after the new press began: it is not shown, no address was made of it, and the line is the new press's.
+  assert.deepEqual([popup.$("oneClickMerged").hidden, mergedParts(popup)], [true, []]);
+  assert.deepEqual(urls.made, []);
+  assert.equal(/合併/.test(popup.$("oneClickStatus").textContent), false, popup.$("oneClickStatus").textContent);
+  assert.equal(popup.$("oneClickStatus").textContent.startsWith("2/5 Higgsfield analyzing"), true, popup.$("oneClickStatus").textContent);
+  assert.equal(popup.requests.filter(({ path }) => path === "/studio/start").length, 1);
+
+  // The wiring. The merge is asked for in one function, guarded by the counter every press and every look bumps.
+  const mergeJs = POPUP_JS.slice(POPUP_JS.indexOf("async function mergeClips(")).split("\n}\n")[0];
+  assert.equal(POPUP_JS.split("studioStitch(").length - 1, 1, "asked in one place");
+  assert.equal(POPUP_JS.split("studioStitchedVideo(").length - 1, 1);
+  assert.equal(mergeJs.split("await studioStitch(").length - 1, 1);
+  assert.equal(/\bfor \(|\bwhile \(/.test(mergeJs), false, "no loop: one merge per look at the clips");
+  assert.equal(mergeJs.split("run !== press.run").length - 1, 2, "let go of after each of its two requests when another press took over");
+  assert.match(mergeJs, /if \(line === "" \|\| !shouldStitch\(render\)\) \{\n    return;\n  \}/);
+  assert.equal(/studioStart|studioApply|studioRender\(|studioAdopt/.test(mergeJs), false, "a merge starts nothing");
+  // It is called twice — by the press, after its clips have ended, and by a reopened panel's look — each time with the line of a finished press.
+  assert.equal(POPUP_JS.split("await mergeClips(").length - 1, 2);
+  const oneClickJs = POPUP_JS.slice(POPUP_JS.indexOf("async function oneClickVideo() {")).split("\n}\n")[0];
+  assert.match(oneClickJs, /const render = await watchRender\([\s\S]*?\n    if \(render === undefined\) \{\n      return;\n    \}\n[\s\S]*?await mergeClips\(base, projectId, render, run, showOneClickEnd\(render, seconds\(\), notes\)\);\n  \} catch/);
+  const watchRenderJs = POPUP_JS.slice(POPUP_JS.indexOf("async function watchRender(")).split("\n}\n")[0];
+  assert.equal(/mergeClips|studioStitch/.test(watchRenderJs), false, "the wait for the clips merges nothing: the merge comes after it, once");
+  // The film is only ever put on the page from bytes: the address of the player and the link is the panel's own blob, made in one place.
+  assert.equal(POPUP_JS.split("URL.createObjectURL(").length - 1, 1);
+  assert.equal(POPUP_JS.split("URL.revokeObjectURL(").length - 1, 1);
+  assert.equal(/videoUrl/.test(POPUP_JS.slice(POPUP_JS.indexOf("function clearMerged()"), POPUP_JS.indexOf("async function watchRender("))), false, "no address from an answer reaches the film's player or link");
+  // The page itself still has no player, no link and no second button: the film's box is empty until the panel fills it.
+  assert.match(PANEL_HTML, /<div id="oneClickMerged" hidden><\/div>/);
+  assert.equal(/<video|<a\b/.test(PANEL_HTML), false);
 });
 
 test("these tests never used the real fetch", () => {

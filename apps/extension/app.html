@@ -32,6 +32,11 @@
   /* The clips of one press (brief 028): each with how it stands and, once it is done, a player and a link. */
   .clip { margin-top: 8px; padding: 6px 8px; border-radius: 6px; background: #f4f4f4; }
   .clip video { display: block; width: 100%; margin-top: 4px; border-radius: 4px; background: #000; }
+  /* The clips of one press as one film (brief 030): shown first; the clips' own rows fold away under it. */
+  #oneClickMerged { margin-top: 8px; padding: 8px; border-radius: 6px; background: #eef5ee; }
+  #oneClickMerged video { display: block; width: 100%; border-radius: 4px; background: #000; }
+  #oneClickMerged a { display: inline-block; margin-top: 6px; font-weight: 600; }
+  #oneClickClips summary { margin-top: 8px; cursor: pointer; color: #666; font-size: 12px; }
   /* Everything that is not the one button: folded away until it is asked for. */
   #studioAdvanced { margin-top: 12px; }
   #studioAdvanced summary { cursor: pointer; color: #666; font-size: 12px; }
@@ -91,6 +96,7 @@
     <div id="loadedNote" class="bar warn" hidden></div>
     <button id="oneClick" type="button" class="primary">一鍵產出影片</button>
     <div id="oneClickStatus"></div>
+    <div id="oneClickMerged" hidden></div>
     <div id="oneClickClips" hidden></div>
     <details id="studioAdvanced">
       <summary>進階</summary>

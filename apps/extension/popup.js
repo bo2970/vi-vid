@@ -66,6 +66,15 @@ import {
   studioProjects,
   ONE_CLICK_ALREADY_APPLIED,
   ONE_CLICK_RESUMED,
+  STITCH_LINK,
+  STITCH_WORKING,
+  describeClipFold,
+  describeStitchDone,
+  describeStitchFailure,
+  shouldStitch,
+  stitchedFileName,
+  studioStitch,
+  studioStitchedVideo,
   describeLoadedElsewhere,
   describeLoadedGone,
   describeLoadedNote,
@@ -2398,6 +2407,8 @@ const press = {
   run: 0,
   /** The rows of #oneClickClips, in order: each with what it last showed, so a clip that is playing is not rebuilt under the viewer. */
   rows: [],
+  /** The address of the merged film that is on the page (brief 030) — a `blob:` of the panel's own — or `""`. */
+  merged: "",
 };
 
 /** What a clip's row holds: how it stands — and, for one that is done, a player and a link. Only a plain https address is ever put on the page. */
@@ -2445,6 +2456,75 @@ function showClips(render) {
   box.hidden = clips.length === 0;
 }
 
+// Brief 030 — one film of the clips. When a press has ended with two clips or more, the server is
+// asked once to download them and put them together in episode order (ffmpeg, on its machine);
+// the film is then read whole from the server and shown first: one player, one link. The clips'
+// own rows stay, folded under it. A film is only ever shown from bytes the panel holds; when it
+// cannot be made the line says why, and the rows stay as they were.
+
+/** Take the merged film off the page and let go of its bytes. */
+function clearMerged() {
+  const box = $("oneClickMerged");
+  box.replaceChildren();
+  box.hidden = true;
+  if (press.merged !== "") {
+    URL.revokeObjectURL(press.merged);
+    press.merged = "";
+  }
+}
+
+/** Show the merged film — a player and 下載合併影片, both on the bytes the panel read — and fold the clips' rows away under it: there, one click away. */
+function showMerged(film, projectId) {
+  clearMerged();
+  press.merged = URL.createObjectURL(film);
+  const player = document.createElement("video");
+  player.controls = true;
+  player.src = press.merged;
+  const link = document.createElement("a");
+  link.href = press.merged;
+  link.download = stitchedFileName(projectId);
+  link.textContent = STITCH_LINK;
+  const box = $("oneClickMerged");
+  box.replaceChildren(player, link);
+  box.hidden = false;
+  const fold = document.createElement("details");
+  const label = document.createElement("summary");
+  label.textContent = describeClipFold(press.rows.length);
+  fold.append(label, ...press.rows.map((row) => row.element));
+  $("oneClickClips").replaceChildren(fold);
+}
+
+/**
+ * The clips of `render` have ended and `line` says so: with two or more that succeeded, ask the
+ * server — once for this look at them (`run`) — to merge them, and show the film. `line` stays
+ * on screen throughout; what comes of the merge is said under it. A press that took over
+ * meanwhile is left alone. Nothing here starts a clip: the two requests download and read.
+ */
+async function mergeClips(base, projectId, render, run, line) {
+  if (line === "" || !shouldStitch(render)) {
+    return;
+  }
+  const out = $("oneClickStatus");
+  show(out, `${line}\n${STITCH_WORKING}`);
+  try {
+    const target = { projectId, breakdownId: render.breakdownId };
+    const stitched = await studioStitch(base, target);
+    if (run !== press.run) {
+      return;
+    }
+    const film = await studioStitchedVideo(base, target);
+    if (run !== press.run) {
+      return;
+    }
+    showMerged(film, projectId);
+    show(out, `${line}\n${describeStitchDone({ clips: stitched.clips, bytes: film.size })}`);
+  } catch (err) {
+    if (run === press.run) {
+      show(out, `${line}\n${describeStitchFailure(err)}`);
+    }
+  }
+}
+
 /**
  * Ask the server how the clips stand every 3 s until each has ended — or for 60 minutes. Shows
  * them as they change and tells `report` each time. Resolves to the last answer; to `undefined`
@@ -2487,17 +2567,24 @@ async function watchRender(base, projectId, first, run, report) {
   }
 }
 
-/** The last line of a press, once the clips have ended — or the wait for them has: done, nothing came of it, or still being made. */
+/**
+ * The last line of a press, once the clips have ended — or the wait for them has: done, nothing came of it, or still being made.
+ * Returns the line of a press that is done — what a merge of its clips is said under (brief 030) — and `""` otherwise.
+ */
 function showOneClickEnd(render, seconds, notes = []) {
   const out = $("oneClickStatus");
   if (render.status === "running") {
     show(out, `4/5 generating：已經等了 ${Math.round(STUDIO_WAIT_MS / 60000)} 分鐘，面板停止自動檢查（${describeClipCounts(render)}）。影片還在 Higgsfield 製作：重新開啟這個面板會再檢查一次。`, true);
-  } else if (render.status === "failed") {
-    show(out, describeOneClickFailure("generate", `沒有一支影片成功（${describeClipCounts(render)}）。原因列在下面每一支的後面`), true);
-  } else {
-    // `notes` (brief 029): what this press did not do again — an apply, the clips — said first, so "done" is not read as "made again".
-    show(out, describeOneClickStage("done", seconds, [...notes, describeOneClickResult(render)].join("；")));
+    return "";
   }
+  if (render.status === "failed") {
+    show(out, describeOneClickFailure("generate", `沒有一支影片成功（${describeClipCounts(render)}）。原因列在下面每一支的後面`), true);
+    return "";
+  }
+  // `notes` (brief 029): what this press did not do again — an apply, the clips — said first, so "done" is not read as "made again".
+  const line = describeOneClickStage("done", seconds, [...notes, describeOneClickResult(render)].join("；"));
+  show(out, line);
+  return line;
 }
 
 /**
@@ -2601,6 +2688,7 @@ async function oneClickVideo() {
     const run = press.run;
     storeRemove(ONE_CLICK_KEY);
     showClips(undefined);
+    clearMerged();
 
     let projectId;
     let breakdownId;
@@ -2684,8 +2772,8 @@ async function oneClickVideo() {
     if (render === undefined) {
       return;
     }
-    // 5 完成.
-    showOneClickEnd(render, seconds(), notes);
+    // 5 完成 — and, of two clips or more, one film (brief 030): asked for once, after the clips have ended.
+    await mergeClips(base, projectId, render, run, showOneClickEnd(render, seconds(), notes));
   } catch (err) {
     show(out, describeOneClickFailure(stage, message(err)), true);
   } finally {
@@ -2727,7 +2815,8 @@ async function resumeOneClick(kept) {
       }
     });
     if (render !== undefined) {
-      showOneClickEnd(render, seconds());
+      // Brief 030: the film is asked for again — the server answers with the one it holds, or makes it; no clip is started by that.
+      await mergeClips(kept.base, kept.projectId, render, run, showOneClickEnd(render, seconds()));
     }
   } catch (err) {
     if (run === press.run) {

@@ -2427,6 +2427,8 @@ function readRender(answer) {
     skipped: typeof answer.skipped === "number" && Number.isFinite(answer.skipped) && answer.skipped > 0 ? Math.floor(answer.skipped) : 0,
     // Brief 029: the server already held these clips — this request started none.
     ...(answer.resumed === true ? { resumed: true } : {}),
+    // Brief 030: which breakdown these clips are of — what a merge of them is asked for by. Not there when the server names none.
+    ...(typeof answer.breakdownId === "string" && answer.breakdownId !== "" ? { breakdownId: answer.breakdownId } : {}),
   };
 }
 
@@ -2457,6 +2459,122 @@ export async function studioRenderStatus(baseUrl, projectId, fetchImpl = fetch) 
     throw new Error("server did not return the clips");
   }
   return readRender(answer);
+}
+
+// ---- Brief 030: the clips of one press, merged into one film ------------------------------------
+
+/** Said under the line of a finished press while the server downloads the clips and puts them together. */
+export const STITCH_WORKING = "正在合併…";
+/** The link under the merged film. */
+export const STITCH_LINK = "下載合併影片";
+/** The fewest finished clips that are merged: one clip is its own film already. */
+export const STITCH_MIN_CLIPS = 2;
+/** The server's word for a machine without ffmpeg (`code` of its refusal). */
+export const STITCH_NEEDS_FFMPEG = "ffmpeg_missing";
+
+/** Whether the clips of `render` are to be merged: every clip has ended, and at least two of them succeeded. */
+export function shouldStitch(render) {
+  const clips = Array.isArray(render?.clips) ? render.clips : [];
+  return render?.status === "done" && clips.filter((clip) => clip?.status === "succeeded").length >= STITCH_MIN_CLIPS;
+}
+
+/** Where the server serves the merged film of a project's breakdown: a path of the ViVid server, made here from the two ids — never an address taken from an answer. */
+function stitchedVideoPath(projectId, breakdownId) {
+  return `/studio/render/video?project=${encodeURIComponent(text(projectId))}&breakdown=${encodeURIComponent(text(breakdownId))}`;
+}
+
+/**
+ * `POST {baseUrl}/studio/render/stitch` with `{ projectId, breakdownId }` and nothing else: the
+ * server downloads the clips that succeeded, in episode order, and merges them with ffmpeg on its
+ * own machine. Nothing is generated or bought by it, however often it is asked. Resolves to
+ * `{ videoUrl, bytes, clips }` — `videoUrl` is the ViVid server's own
+ * `/studio/render/video?project=…&breakdown=…`; an answer that names any other address (a CDN's,
+ * another project's) is not a merged film and rejects. With `resumed: true` when the server
+ * already held the film. Rejects with the server's reason (`.status`; `.code` is
+ * `"ffmpeg_missing"` when its machine has no ffmpeg).
+ */
+export async function studioStitch(baseUrl, { projectId, breakdownId } = {}, fetchImpl = fetch) {
+  const base = serverBase(baseUrl);
+  if (text(projectId) === "" || text(breakdownId) === "") {
+    // Nothing is asked for clips that cannot be named: an older server does not say which breakdown a render is of.
+    throw new Error("server did not say which breakdown these clips are of");
+  }
+  const answer = await call(fetchImpl, `${base}/studio/render/stitch`, {
+    method: "POST",
+    headers: JSON_POST,
+    body: JSON.stringify({ projectId: text(projectId), breakdownId: text(breakdownId) }),
+  });
+  const path = stitchedVideoPath(projectId, breakdownId);
+  if (answer.status !== "done" || answer.videoUrl !== path) {
+    throw new Error("server did not return a merged video of its own");
+  }
+  return {
+    videoUrl: `${base}${path}`,
+    bytes: typeof answer.bytes === "number" && Number.isFinite(answer.bytes) && answer.bytes > 0 ? answer.bytes : 0,
+    clips: typeof answer.clips === "number" && Number.isFinite(answer.clips) && answer.clips > 0 ? Math.floor(answer.clips) : 0,
+    ...(answer.resumed === true ? { resumed: true } : {}),
+  };
+}
+
+/**
+ * `GET {baseUrl}/studio/render/video?project=…&breakdown=…`: the merged film itself, read whole
+ * into a `Blob` of `video/mp4`. The panel plays and saves these bytes — so a player and a link
+ * are only ever shown for a film that exists. Rejects for an answer that is not an MP4 with
+ * something in it, with the server's reason when it gives one.
+ */
+export async function studioStitchedVideo(baseUrl, { projectId, breakdownId } = {}, fetchImpl = fetch) {
+  const res = await fetchImpl(`${serverBase(baseUrl)}${stitchedVideoPath(projectId, breakdownId)}`);
+  if (!res.ok) {
+    let reason = "";
+    try {
+      reason = text((await res.json())?.error);
+    } catch {
+      // No JSON in the refusal: the status says it.
+    }
+    const failure = new Error(reason || `HTTP ${res.status}`);
+    failure.status = res.status;
+    throw failure;
+  }
+  if (!/^video\/mp4\b/i.test(text(res.headers?.get?.("content-type")))) {
+    throw new Error("server did not return an MP4");
+  }
+  const film = await res.blob();
+  if (!(film.size > 0)) {
+    throw new Error("server returned an empty video");
+  }
+  return new Blob([film], { type: "video/mp4" });
+}
+
+/** The name the merged film is saved under: `vivid-<project id>.mp4`, with only what is safe in a file name taken from the id. */
+export function stitchedFileName(projectId) {
+  const safe = text(projectId).replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 80);
+  return `vivid-${safe || "video"}.mp4`;
+}
+
+/** The label of the fold the clips' own rows go under once their film is shown. */
+export function describeClipFold(count) {
+  return `個別影片（${typeof count === "number" && count > 0 ? Math.floor(count) : 0} 支）`;
+}
+
+/** Said under the line of a finished press once the merged film is on the page: how many clips are in it, and how large it is. */
+export function describeStitchDone(stitched) {
+  const clips = typeof stitched?.clips === "number" && stitched.clips > 0 ? `${Math.floor(stitched.clips)} 支，` : "";
+  return `已合併成一支影片（${clips}${formatBytes(stitched?.bytes)}）：在下面播放，或按「${STITCH_LINK}」。每一支個別的影片收在下面的「個別影片」裡。`;
+}
+
+/**
+ * Said under the line of a finished press when its clips could not be merged — never in place of
+ * that line: the clips were made, and are still there one by one. A machine without ffmpeg is
+ * said as that, with what to do about it; anything else in the server's own words.
+ */
+export function describeStitchFailure(err) {
+  const kept = "下面每一支影片還是可以個別播放和下載";
+  const again = "重新開啟這個面板會再合併一次，不會重新產出影片，也不會再花費 credits";
+  if (err?.code === STITCH_NEEDS_FFMPEG) {
+    return `沒有合併成一支影片：server 那台電腦找不到 ffmpeg（合併影片要靠它）。${kept}。在那台電腦裝好 ffmpeg（macOS：brew install ffmpeg）之後，${again}；如果要重新啟動 server 才找得到 ffmpeg，server 會忘記這批影片，那就只能個別下載。`;
+  }
+  const reason = err instanceof Error && err.message !== "" ? err.message : text(err) || "沒有說明原因";
+  return `沒有合併成一支影片：${reason}。${kept}。${again}。`;
 }
 
 /** Minutes and seconds for a wait: 「45 秒」, 「3 分 05 秒」. */
@@ -2712,6 +2830,10 @@ async function call(fetchImpl, url, init) {
   if (!res.ok) {
     const failure = new Error(typeof object?.error === "string" && object.error !== "" ? object.error : `HTTP ${res.status}`);
     failure.status = res.status;
+    // Brief 030: a refusal may name its kind (`code`), so the panel need not read the server's sentence to tell.
+    if (typeof object?.code === "string" && object.code !== "") {
+      failure.code = object.code;
+    }
     throw failure;
   }
   if (!object) {
