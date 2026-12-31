@@ -1787,7 +1787,10 @@ test("brief 029, the server keeps track of at most 20 Studio projects when they 
 // the real one, on clips made here, and skips itself where there is none.
 
 const HAS_FFMPEG = ["ffmpeg", "ffprobe"].every((tool) => spawnSync(tool, ["-version"]).status === 0);
-const bytesOfText = (text: string): Uint8Array => new TextEncoder().encode(text);
+/** A clip for these tests: it begins as an MP4 file does — a first box named `ftyp` — and the rest is `label`, so a film says which clips it is made of, in which order. */
+const bytesOfText = (label: string): Uint8Array => Buffer.concat([Buffer.from([0, 0, 0, 16]), Buffer.from("ftypisom\0\0\0\0", "latin1"), Buffer.from(label, "utf8")]);
+/** What `glue` makes of the clips `labels`, read as text. */
+const filmOf = (...labels: string[]): string => Buffer.concat(labels.map(bytesOfText)).toString("utf8");
 
 /** Stands in for ffmpeg: "stitches" by gluing the listed files together, byte for byte, in the order of the list. */
 const glue: FfmpegRunner = async (args) => {
@@ -1896,7 +1899,8 @@ test("brief 030, POST /studio/render/stitch: the clips that succeeded — and no
   const stitched = await stitchOf(h, body);
   assert.equal(stitched.status, 200, stitched.text);
   // The answer names this server's own route — a path, no address of a CDN — and the size of what it holds.
-  assert.deepEqual(stitched.json, { status: "done", videoUrl: `/studio/render/video?project=${projectId}&breakdown=${breakdownId}`, bytes: "<one><two><five>".length, clips: 3 });
+  const FILM = filmOf("<one>", "<two>", "<five>");
+  assert.deepEqual(stitched.json, { status: "done", videoUrl: `/studio/render/video?project=${projectId}&breakdown=${breakdownId}`, bytes: FILM.length, clips: 3 });
   // Downloaded: the three that succeeded, in episode order — each with a bare GET: no header, so no token; redirects not followed blindly.
   assert.deepEqual(cdn.asked, [urls[1], urls[0], urls[4]].map((url) => ({ url, init: { method: "GET", redirect: "manual" } })));
   assert.equal(JSON.stringify(cdn.asked).includes(ACCESS) || JSON.stringify(cdn.asked).toLowerCase().includes("authorization"), false);
@@ -1904,9 +1908,9 @@ test("brief 030, POST /studio/render/stitch: the clips that succeeded — and no
   // GET /studio/render/video: the film, from memory — video/mp4, with a file name; `download=1` asks for a save-as answer.
   const film = await download(h, videoPath(projectId, breakdownId));
   assert.equal(film.status, 200);
-  assert.equal(film.text, "<one><two><five>");
+  assert.equal(film.text, FILM);
   assert.equal(film.headers.get("content-type"), "video/mp4");
-  assert.equal(film.headers.get("content-length"), String("<one><two><five>".length));
+  assert.equal(film.headers.get("content-length"), String(FILM.length));
   assert.equal(film.headers.get("content-disposition"), `inline; filename="vivid-${projectId}.mp4"`);
   assert.equal(film.headers.get("cache-control"), "no-store");
   const saved = await download(h, `${videoPath(projectId, breakdownId)}&download=1`);
@@ -1962,7 +1966,7 @@ test("brief 030, a stitch that cannot be made says why and keeps nothing: a clip
       return runner(args);
     },
     mcp: { fetch: cdn.fetch },
-    stitchDownloadTimeoutMs: 5,
+    stitchLimits: { downloadTimeoutMs: 5, maxClipBytes: 200, maxFilmBytes: 300 },
   });
   await login(h);
   const { projectId, breakdownId } = await readyProject(h, fake);
@@ -2001,7 +2005,24 @@ test("brief 030, a stitch that cannot be made says why and keeps nothing: a clip
   const stalled = await stitchOf(h, body);
   assert.equal(stalled.status, 502);
   assert.deepEqual(stalled.json, { error: `nothing was stitched — the clip of episode 2 could not be downloaded (no answer within 0.005 s); ${KEPT}`, episode: 2 });
-  assert.equal(runs, 0, "ffmpeg is not run on half a film");
+  // What comes back is not a video: a playlist, which ffmpeg would read and follow to other files and hosts; a web page; an MP4 cut short.
+  for (const notMp4 of ["#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:1.0,\nfile:///etc/passwd\n#EXT-X-ENDLIST\n", "ffconcat version 1.0\nfile /etc/passwd\n", "<!doctype html><title>Access denied</title>", "\0\0\0\u0010ftyp"]) {
+    cdn.files[urls[1]] = new TextEncoder().encode(notMp4);
+    const refusedFile = await stitchOf(h, body);
+    assert.equal(refusedFile.status, 502, notMp4.slice(0, 12));
+    assert.deepEqual(refusedFile.json, { error: `nothing was stitched — the clip of episode 2 could not be downloaded (what was downloaded is not an MP4 file); ${KEPT}`, episode: 2 });
+  }
+  // It is larger than a stitch takes; or the clips together are larger than a film may be (the limits of this server: 200 and 300 bytes).
+  cdn.files[urls[1]] = bytesOfText("x".repeat(200));
+  assert.match((await stitchOf(h, body)).json.error, /episode 2 could not be downloaded \(it is 0 MB, and a stitch takes clips of at most 0 MB\)/);
+  cdn.files[urls[0]] = bytesOfText("a".repeat(150));
+  cdn.files[urls[1]] = bytesOfText("b".repeat(150));
+  const tooMuch = await stitchOf(h, body);
+  assert.equal(tooMuch.status, 502);
+  assert.match(tooMuch.json.error, /episode 2 could not be downloaded \(with it the clips come to more than the 0 MB one film may hold\)/);
+  await nothingKept("clips that are too large");
+  assert.equal(runs, 0, "ffmpeg is run on none of it: not on half a film, not on a file that is no MP4, not on more than a film may hold");
+  cdn.files[urls[0]] = bytesOfText("<a>");
   cdn.files[urls[1]] = bytesOfText("<b>");
 
   // This machine has no ffmpeg: a normal outcome, explained — 409, with the word the panel goes by.
@@ -2029,8 +2050,8 @@ test("brief 030, a stitch that cannot be made says why and keeps nothing: a clip
   runner = glue;
   const stitched = await stitchOf(h, body);
   assert.equal(stitched.status, 200, stitched.text);
-  assert.deepEqual([stitched.json.status, stitched.json.bytes, stitched.json.clips, stitched.json.resumed], ["done", 6, 2, undefined]);
-  assert.equal((await download(h, videoPath(projectId, breakdownId))).text, "<a><b>");
+  assert.deepEqual([stitched.json.status, stitched.json.bytes, stitched.json.clips, stitched.json.resumed], ["done", filmOf("<a>", "<b>").length, 2, undefined]);
+  assert.equal((await download(h, videoPath(projectId, breakdownId))).text, filmOf("<a>", "<b>"));
   // Every attempt downloaded from the two addresses Higgsfield gave, and from nowhere else; Higgsfield itself heard nothing.
   assert.deepEqual([...new Set(cdn.asked.map(({ url }) => url))], urls);
   assert.equal(fake.tools().length, tools);
@@ -2087,7 +2108,7 @@ test("brief 030, a new render discards the film of the one before — also one t
 
   await rendered(breakdownId);
   assert.equal((await stitchOf(h, { projectId, breakdownId })).status, 200);
-  assert.equal((await download(h, videoPath(projectId, breakdownId))).text, `<${breakdownId}:1><${breakdownId}:2>`);
+  assert.equal((await download(h, videoPath(projectId, breakdownId))).text, filmOf(`<${breakdownId}:1>`, `<${breakdownId}:2>`));
 
   // The breakdown is made again, and its clips: the film of the clips before is gone — not served, and not to be asked for.
   await analysedAgain("bd-second");
@@ -2125,7 +2146,7 @@ test("brief 030, a new render discards the film of the one before — also one t
   const third = await stitchOf(h, { projectId, breakdownId: "bd-third" });
   assert.equal(third.status, 200, third.text);
   assert.equal(third.json.videoUrl, `/studio/render/video?project=${projectId}&breakdown=bd-third`);
-  assert.equal((await download(h, videoPath(projectId, "bd-third"))).text, "<bd-third:1><bd-third:2>");
+  assert.equal((await download(h, videoPath(projectId, "bd-third"))).text, filmOf("<bd-third:1>", "<bd-third:2>"));
   assert.equal(fake.calls("generate_video_batch").length, 3, "one batch per render, none for a stitch");
 
   // Logged out, and in again: the project, its clips and its film are the login's — gone with it.
@@ -2174,7 +2195,7 @@ test("brief 030, two requests for the same film at once are one stitch: the seco
   assert.deepEqual(b.json, a.json);
   assert.equal(runs, 1);
   assert.deepEqual(cdn.asked.map(({ url }) => url), urls);
-  assert.equal((await download(h, videoPath(body.projectId, body.breakdownId))).text, "<x><y>");
+  assert.equal((await download(h, videoPath(body.projectId, body.breakdownId))).text, filmOf("<x>", "<y>"));
 });
 
 test(`brief 030, the server keeps the last ${MAX_HELD_STUDIO_STITCHES} films: the one made longest ago goes, and is made again when it is asked for — without a new clip`, async (t) => {

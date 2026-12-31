@@ -81,11 +81,13 @@ export interface ServerOptions {
   /** Runs ffmpeg for stitching. Default: `ffmpeg` from PATH. */
   ffmpeg?: FfmpegRunner;
   /**
-   * How long `POST /studio/render/stitch` waits for one clip to download before it gives up on the
-   * film (brief 030): a download that never answers — a firewall still deciding, say — must not
-   * leave the panel waiting without end. Default: 2 minutes.
+   * What `POST /studio/render/stitch` holds a film to (brief 030). `downloadTimeoutMs`: how long
+   * one clip may take to download before the film is given up on — a download that never answers
+   * (a firewall still deciding, say) must not leave the panel waiting without end; default 2
+   * minutes. `maxClipBytes` and `maxFilmBytes`: the largest clip that is taken, and the most all
+   * clips of one film may come to — a film is held in memory; defaults 256 MB and 1 GB.
    */
-  stitchDownloadTimeoutMs?: number;
+  stitchLimits?: { downloadTimeoutMs?: number; maxClipBytes?: number; maxFilmBytes?: number };
   /**
    * The Higgsfield account login (`/auth/*`, `/oauth/callback`): OAuth 2.1 + PKCE as a public
    * client. Default: Higgsfield's own authorization server, found through its metadata when a
@@ -315,6 +317,9 @@ interface StitchOutcome {
 export const MAX_HELD_STUDIO_STITCHES = 3;
 /** How long a stitch waits for one clip's download when the server is not told otherwise. */
 const DEFAULT_STITCH_DOWNLOAD_TIMEOUT_MS = 120_000;
+/** The largest clip a stitch takes, and the most the clips of one film may come to, when the server is not told otherwise. */
+export const DEFAULT_STITCH_MAX_CLIP_BYTES = 256 * 1024 * 1024;
+export const DEFAULT_STITCH_MAX_FILM_BYTES = 1024 * 1024 * 1024;
 /** What a stitch answers when the server's machine has no `ffmpeg`: the panel says it in its own words. */
 export const STITCH_NEEDS_FFMPEG = "ffmpeg_missing";
 
@@ -392,6 +397,20 @@ function within<T>(work: Promise<T>, ms: number, what: string): Promise<T> {
     timer = setTimeout(() => reject(new Error(what)), ms);
   });
   return Promise.race([work, late]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * Whether `bytes` begin as an MP4 file does: a first box named `ftyp` (ISO base media file format).
+ * What a stitch hands to ffmpeg is held to this — a text that ffmpeg would take for a playlist or
+ * a concat script, and follow to other files or hosts, does not begin so.
+ */
+function isMp4(bytes: Uint8Array): boolean {
+  return bytes.byteLength >= 12 && bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70;
+}
+
+/** `bytes` in MB (2^20), to one decimal place at most. */
+function megabytes(bytes: number): number {
+  return Math.round((bytes / (1024 * 1024)) * 10) / 10;
 }
 
 /** `text` with the query and fragment of every address in it cut off: a signed address is said by its path, not by its signature. */
@@ -675,7 +694,9 @@ export function createServer(opts: ServerOptions = {}): http.Server {
   let accountEpoch = 0;
   /** Counts the stitched videos made (brief 030), so the one made longest ago can be told. */
   let stitchesMade = 0;
-  const stitchDownloadTimeoutMs = Math.max(1, opts.stitchDownloadTimeoutMs ?? DEFAULT_STITCH_DOWNLOAD_TIMEOUT_MS);
+  const stitchDownloadTimeoutMs = Math.max(1, opts.stitchLimits?.downloadTimeoutMs ?? DEFAULT_STITCH_DOWNLOAD_TIMEOUT_MS);
+  const stitchMaxClipBytes = Math.max(1, opts.stitchLimits?.maxClipBytes ?? DEFAULT_STITCH_MAX_CLIP_BYTES);
+  const stitchMaxFilmBytes = Math.max(1, opts.stitchLimits?.maxFilmBytes ?? DEFAULT_STITCH_MAX_FILM_BYTES);
 
   /** A login ended, or another began: nothing read from, or uploaded to, the account before is used after. */
   function forgetAccount(): void {
@@ -2315,8 +2336,10 @@ export function createServer(opts: ServerOptions = {}): http.Server {
 
   /**
    * Download `clips` — one after the other, through the adapter's `fetch()`: no header, so no
-   * token, and every redirect held to https; each is given `stitchDownloadTimeoutMs` to answer —
-   * and concatenate them with ffmpeg (`stitchClips`).
+   * token, and every redirect held to https; each is given `stitchDownloadTimeoutMs` to answer,
+   * must be an MP4 file (`isMp4`) and may not be larger than `stitchMaxClipBytes`, nor all of them
+   * together than `stitchMaxFilmBytes` — and concatenate them with ffmpeg (`stitchClips`).
+   * (The size is known only once a clip has been read: the adapter's `fetch()` reads it whole.)
    * Never rejects: what went wrong is the outcome, said so that it can be shown, and nothing is
    * kept of a stitch that failed. Nothing is generated, polled or bought on the way.
    */
@@ -2324,11 +2347,23 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     const epoch = accountEpoch;
     const kept = "the clips are as they were: each can still be played and downloaded on its own";
     const downloaded: Uint8Array[] = [];
+    let total = 0;
     for (const entry of clips) {
       try {
         const bytes = await within(tools.fetch(entry.record.job), stitchDownloadTimeoutMs, `no answer within ${stitchDownloadTimeoutMs / 1000} s`);
         if (bytes.byteLength === 0) {
           throw new Error("the download was empty");
+        }
+        if (bytes.byteLength > stitchMaxClipBytes) {
+          throw new Error(`it is ${megabytes(bytes.byteLength)} MB, and a stitch takes clips of at most ${megabytes(stitchMaxClipBytes)} MB`);
+        }
+        // Only an MP4 file is handed to ffmpeg: it goes by what a file holds, not by its name, and a playlist or a script would be read as one.
+        if (!isMp4(bytes)) {
+          throw new Error("what was downloaded is not an MP4 file");
+        }
+        total += bytes.byteLength;
+        if (total > stitchMaxFilmBytes) {
+          throw new Error(`with it the clips come to more than the ${megabytes(stitchMaxFilmBytes)} MB one film may hold`);
         }
         downloaded.push(bytes);
       } catch (err) {
