@@ -1510,6 +1510,15 @@ test("studioState: two read-only script views, the written script's length — n
   assert.equal(JSON.stringify(out).includes("Shelly"), false, "the diagnostic never sends the owner's text back");
 });
 
+test("appliedState: reads links from view state and never repeats an apply", async (t) => {
+  const answer = structured({ breakdown: { status: "ready", id: "bd-1" }, links: { episodes: { e1: "f1" }, elements: { s1: "el1" }, can_undo: true } });
+  const fake = await withTools(t, { get_project_script: () => answer });
+  assert.deepEqual(await provider(fake).appliedState("ws-1", "proj-1"), { applied: true, episodes: 1, elements: 1, canUndo: true });
+  assert.deepEqual(fake.calls("get_project_script"), [{ workspace_id: "ws-1", project_id: "proj-1", view: "state" }]);
+  const empty = await withTools(t, { get_project_script: () => structured({ links: {} }) });
+  assert.deepEqual(await provider(empty).appliedState("ws-1", "proj-1"), { applied: false, episodes: 0, elements: 0, canUndo: false });
+});
+
 test("brief 027, createStudioProject: create_project with { name, workspace_id, idempotency_key, surface: \"cinematic_studio\" } — and its answer as { projectId, workspaceId, studioUrl, defaultFolderId }", async (t) => {
   let answer: ToolAnswer = structured(CREATED);
   const fake = await withTools(t, { create_project: () => answer });

@@ -99,6 +99,8 @@ interface Quirks {
   breakdown?: Record<string, unknown>;
   /** What `view: "apply_preview"` answers besides the script it repeats. */
   preview: Record<string, unknown>;
+  /** What `get_project_script` reports as the project's links (empty until a breakdown is applied). */
+  links?: Record<string, unknown>;
   /** Awaited before `update_project_script` (`write`) is answered. */
   duringWrite?: () => Promise<void>;
 }
@@ -215,7 +217,7 @@ async function fakeHiggsfield(t: TestContext) {
         return answer({ script: { content: scripts.get(args.project_id) ?? "" }, ...quirks.preview });
       }
       const breakdownId = `bd-${String(args.project_id).slice("proj-".length)}`;
-      return answer({ script: { length: scripts.get(args.project_id)?.length ?? 0 }, ...(quirks.breakdown ? { breakdown: { id: breakdownId, ...quirks.breakdown } } : {}), links: {} });
+      return answer({ script: { length: scripts.get(args.project_id)?.length ?? 0 }, ...(quirks.breakdown ? { breakdown: { id: breakdownId, ...quirks.breakdown } } : {}), links: quirks.links ?? {} });
     }
     noSuchTool();
   });
@@ -702,6 +704,37 @@ test("brief 027, POST /studio/apply: apply_preview first, always — and the bre
   // Through all of it: nothing was generated, nothing bought, no other tool called.
   assert.deepEqual([...new Set(fake.tools())].sort(), ["create_project", "get_project_script:apply_preview", "get_project_script:breakdown", "list_workspaces", "update_project_script:apply", "update_project_script:start_breakdown", "update_project_script:write"]);
   assertNothingKept(h, "/studio/apply");
+});
+
+test("POST /studio/apply with an 'Outcome unknown' refusal reads state once — never repeats the apply", async (t) => {
+  const fake = await fakeHiggsfield(t);
+  const h = await start(t, fake);
+  await login(h);
+  const started = await h.call("POST", "/studio/start", START, { Origin: EXTENSION });
+  const projectId = started.json.projectId;
+  const breakdownId = started.json.breakdownId;
+  fake.quirks.breakdown = READY;
+  assert.equal((await h.call("GET", `/studio/status?project=${projectId}`)).json.status, "ready");
+  fake.quirks.refuse = { "update_project_script:apply": "Outcome unknown. Check get_project_script before proceeding. Never repeat a script action blindly." };
+
+  // This happened live: the apply landed (5 episodes, 31 elements) but its answer was lost.
+  fake.quirks.links = { episodes: { e1: "folder-1", e2: "folder-2" }, elements: { s1: "el-1" }, can_undo: true };
+  const landed = await h.call("POST", "/studio/apply", { projectId, breakdownId, confirm: true }, { Origin: EXTENSION });
+  assert.equal(landed.status, 200, landed.text);
+  assert.equal(landed.json.applied, true);
+  assert.equal(landed.json.verified, "state");
+  assert.equal(landed.json.episodes, 2);
+  assert.equal(landed.json.elements, 1);
+  assert.equal(fake.calls("update_project_script").filter((call) => call.action.type === "apply").length, 1, "one apply, never a blind repeat");
+  assert.deepEqual(fake.tools().filter((name) => name === "update_project_script:apply"), ["update_project_script:apply"]);
+
+  // With no links, the refusal says plainly that nothing landed and warns against pressing again.
+  fake.quirks.links = {};
+  const notLanded = await h.call("POST", "/studio/apply", { projectId, breakdownId, confirm: true }, { Origin: EXTENSION });
+  assert.equal(notLanded.status, 502);
+  assert.match(notLanded.json.error, /the state shows no episodes or elements/);
+  assert.match(notLanded.json.error, /Do not press 確認套用 again/);
+  assert.equal(fake.calls("update_project_script").filter((call) => call.action.type === "apply").length, 2, "once per confirmed request, never twice for one refusal");
 });
 
 test("brief 027, a start that goes wrong says at which step — and a project that was already made is named, not hidden", async (t) => {

@@ -130,6 +130,12 @@ analysis was stuck, not our upload. The tool's contract says a new `start_breakd
 active analysis, so `POST /studio/restart` and a panel 「重新分析」 button were added: the script
 already held by the server is re-analysed — no re-upload, no second project, no generation.
 
+A live confirm-apply returned 「Outcome unknown … Never repeat a script action blindly」 while the
+script state already had 5 episodes, 31 elements and `can_undo: true` — the apply had landed and
+only its answer was lost. The server now treats that refusal as "check, never repeat": it reads
+`get_project_script(view:"state")` once and answers applied with the episode/element counts when
+links exist, or a clear "nothing applied, do not press again" when they do not.
+
 `GET /studio/last` was added as a read-only diagnostic: open it in a
 browser on the same machine to see the last project's id, the written script's character count
 (never its text), and `get_project_script(view:"state")`. It starts/applies/buys nothing.

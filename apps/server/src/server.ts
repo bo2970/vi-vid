@@ -1732,6 +1732,21 @@ export function createServer(opts: ServerOptions = {}): http.Server {
       await tools.applyBreakdown(project.workspaceId, projectId, project.readyBreakdownId);
     } catch (err) {
       const { status, error } = toolFailure(err, "the breakdown could not be applied");
+      // Higgsfield refuses to let a script action be repeated when it cannot tell whether it landed.
+      // Obey that: read state once. This happened live with 5 episodes/31 elements already created.
+      if (/outcome unknown/i.test(error)) {
+        let applied;
+        try {
+          applied = await tools.appliedState(project.workspaceId, projectId);
+        } catch (checkErr) {
+          const failed = toolFailure(checkErr, "the breakdown could not be applied");
+          return sendJson(res, failed.status, { error: `${error}; the state could not be read either: ${failed.error}. Do not press 確認套用 again.` });
+        }
+        if (applied.applied) {
+          return sendJson(res, 200, { applied: true, preview, studioUrl: project.studioUrl, verified: "state", episodes: applied.episodes, elements: applied.elements });
+        }
+        return sendJson(res, status, { error: `${error}; the state shows no episodes or elements, so nothing was applied. Do not press 確認套用 again — open Studio and check.` });
+      }
       return sendJson(res, status, { error });
     }
     sendJson(res, 200, { applied: true, preview, studioUrl: project.studioUrl });

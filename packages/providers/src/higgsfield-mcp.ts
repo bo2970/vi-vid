@@ -150,6 +150,14 @@ export interface HiggsfieldMcpModel {
   promptMax?: number;
 }
 
+/** Whether an apply actually landed, read back from `get_project_script(view:"state")`. */
+export interface HiggsfieldMcpAppliedState {
+  applied: boolean;
+  episodes: number;
+  elements: number;
+  canUndo: boolean;
+}
+
 /** Read-only diagnostic for a Studio project: script length and raw state, never the script's text. */
 export interface HiggsfieldMcpStudioState {
   state: Record<string, unknown>;
@@ -864,6 +872,16 @@ export class HiggsfieldMcpProvider implements VideoProvider {
       throw new Error(`higgsfield-mcp: unexpected ${what} answer (not an object): ${quote(text, token)}`);
     }
     return { token, output };
+  }
+
+  /** After an apply with an unknown outcome, read `view:"state"` once — never repeat the apply. */
+  async appliedState(workspaceId: string, projectId: string): Promise<HiggsfieldMcpAppliedState> {
+    const { output } = await this.#scriptView(workspaceId, projectId, "state");
+    const links = asRecord(output.links);
+    const episodes = Object.keys(asRecord(links?.episodes) ?? {}).length;
+    const elements = Object.keys(asRecord(links?.elements) ?? {}).length;
+    const canUndo = links?.can_undo === true;
+    return { applied: episodes > 0 || elements > 0 || canUndo, episodes, elements, canUndo };
   }
 
   /**
