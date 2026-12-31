@@ -265,14 +265,14 @@ interface StudioProject {
   renderStarting?: boolean;
   /** The clips of `render` in one MP4 (brief 030), once `POST /studio/render/stitch` has made it: discarded when another render takes the place of that one. */
   stitch?: StudioStitch;
-  /** A stitch of `render` that is on its way: a second request for the same render waits for this one, and downloads nothing itself. */
-  stitching?: { render: StudioRender; outcome: Promise<StitchOutcome> };
+  /** A stitch of `render` that is on its way: a second request for the same clips of the same render (`of`) waits for this one, and downloads nothing itself. */
+  stitching?: { render: StudioRender; of: string; outcome: Promise<StitchOutcome> };
 }
 
 /** Where the words of a clip's prompt came from, besides the episode's title and the characters: the episode's own text, the script (a breakdown of one episode), or nothing more. */
 export type StudioPromptSource = "episode" | "script" | "title";
 
-/** One clip of a render: the episode it is of, and its job — without the prompt it was submitted with (`withoutPrompt`). */
+/** One clip of a render: the episode it is of, the prompt it was submitted with, and its job — whose own copy of the prompt is dropped (`withoutPrompt`). */
 interface StudioClip {
   /** Its place among the episodes of the breakdown, from 0. */
   index: number;
@@ -280,6 +280,16 @@ interface StudioClip {
   title: string;
   /** Not there for an episode no prompt could be made for: nothing was submitted for it. */
   promptSource?: StudioPromptSource;
+  /**
+   * The prompt the clip's job was submitted with, exactly (brief 031): what `episodePrompt` wrote,
+   * or what the owner made of it for a retry. `""` for an episode no prompt could be made for.
+   * Memory only, and shown only for a clip that failed (`renderView`).
+   */
+  prompt: string;
+  /** The prompt is the owner's edit: the clip was sent again through `POST /studio/render/retry`. */
+  edited?: boolean;
+  /** A retry of this clip is on its way to Higgsfield: a second one is refused, so one press is one generation. */
+  retrying?: boolean;
   record: JobRecord;
 }
 
@@ -294,6 +304,10 @@ interface StudioRender {
   episodeFields: string[];
   /** What the state said of the apply when the render was started. */
   applied: HiggsfieldMcpAppliedState;
+  /** The project's folder the clips were placed into (`folder_id`): a retry of one of them goes to the same (brief 031). */
+  folderId: string;
+  /** The prompt limit the clips were written to (`renderPromptMax`): what an edited prompt is held to as well. */
+  promptMax: number;
 }
 
 /** The clips of a render, stitched into one MP4 (brief 030). Memory only: gone with the render, the project and the login. */
@@ -303,6 +317,8 @@ interface StudioStitch {
   bytes: Uint8Array;
   /** How many clips are in it. */
   clips: number;
+  /** Which clips are in it, in order (`clipsKey`): a film of other clips than the render now has is not its film (brief 031). */
+  of: string;
   /** When it was made, as a count: of more than `MAX_HELD_STUDIO_STITCHES`, the one made longest ago goes. */
   at: number;
 }
@@ -376,10 +392,36 @@ export function episodePrompt(
   return prompt === "" ? undefined : { prompt, source };
 }
 
+/** What an edited prompt may not hold: control characters other than a line break and a tab. A prompt is plain text. */
+const NOT_PLAIN_TEXT = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/;
+
+/**
+ * The prompt a caller wrote for a retry (brief 031), as it is submitted and kept: a text — line
+ * breaks as `\n`, no white space around it — that says something, holds no control character and
+ * is no longer than `max`, the limit the render's own prompts were written to. It is never cut to
+ * fit: what the owner did not write is not sent in their name. Otherwise why not, to be answered.
+ */
+export function retryPrompt(value: unknown, max: number): { prompt: string } | { error: string } {
+  if (typeof value !== "string") {
+    return { error: "prompt must be a string: the plain text to generate this clip from" };
+  }
+  const prompt = value.replace(/\r\n?/g, "\n").trim();
+  if (prompt === "") {
+    return { error: "prompt must not be empty: nothing was generated" };
+  }
+  if (NOT_PLAIN_TEXT.test(prompt)) {
+    return { error: "prompt must be plain text: it holds a control character. Nothing was generated" };
+  }
+  if (prompt.length > max) {
+    return { error: `prompt is ${prompt.length} characters, and this render takes at most ${max}: shorten it. Nothing was generated` };
+  }
+  return { prompt };
+}
+
 /**
  * `job` without the adapter's copy of what was submitted (`raw.submit`: the `params`, prompt and
- * all). A render's prompt may hold the owner's text; it is written, handed to Higgsfield and kept
- * nowhere here. What `poll()` needs to find the job again (`raw.wait`) stays.
+ * all). A render's prompt may hold the owner's text: it is kept once, on the clip (`StudioClip.prompt`,
+ * brief 031), and not a second time inside the job. What `poll()` needs to find the job again (`raw.wait`) stays.
  */
 function withoutPrompt(job: Job): Job {
   const raw = asRecord(job.raw);
@@ -639,6 +681,8 @@ const TOOL_ROUTES: Record<string, readonly string[]> = {
   // Brief 030: the finished clips of a render in one MP4 — stitched on this machine (POST), then served from memory (GET).
   "/studio/render/stitch": ["POST"],
   "/studio/render/video": ["GET"],
+  // Brief 031: one failed clip of a render, sent again with the prompt the owner corrected (POST — it spends credits).
+  "/studio/render/retry": ["POST"],
 };
 /** The page the browser lands on after the login: nothing may be loaded by it, kept of it, or told by it to another site. */
 const CALLBACK_HEADERS: Record<string, string> = {
@@ -2151,10 +2195,16 @@ export function createServer(opts: ServerOptions = {}): http.Server {
   /**
    * What the browser is told of a render: `{ projectId, breakdownId, status, clips, episodes,
    * skipped, episodeFields, applied }`. A clip is `{ index, jobId, status, episode, title,
-   * promptSource?, url?, error? }` — `url` only for a clip that succeeded and whose address is a
-   * plain https one (`isPlayableUrl`); a clip that succeeded with any other address is `failed`
-   * and says so. No prompt, no `raw`, no token. `status` is `running` until every clip has ended,
-   * then `done` when at least one has a `url`, else `failed`.
+   * promptSource?, url?, error?, prompt?, promptMax?, edited? }` — `url` only for a clip that
+   * succeeded and whose address is a plain https one (`isPlayableUrl`); a clip that succeeded with
+   * any other address is `failed` and says so. No `raw`, no token. `status` is `running` until
+   * every clip has ended, then `done` when at least one has a `url`, else `failed`.
+   *
+   * Brief 031: a clip that is `failed` here — and only such a clip — carries `prompt`, the exact
+   * text it was submitted with (`""` when none could be made), and `promptMax`, the length an
+   * edit of it may have: what `POST /studio/render/retry` takes back. A JSON string, plain text:
+   * whoever shows it puts it into a text field, never into markup. `edited: true` marks a clip
+   * whose prompt is the owner's — it was sent again.
    */
   function renderView(projectId: string, render: StudioRender): Record<string, unknown> {
     const clips = render.clips.map((entry) => {
@@ -2162,6 +2212,7 @@ export function createServer(opts: ServerOptions = {}): http.Server {
       const url = job.status === "succeeded" && isPlayableUrl(job.videoUrl) ? job.videoUrl : undefined;
       const unplayable = job.status === "succeeded" && url === undefined;
       const error = unplayable ? "finished, but its video address is not a plain https one: it is not shown" : job.error === undefined ? undefined : oauth.redact(job.error);
+      const failed = unplayable || job.status === "failed";
       return {
         index: entry.index,
         jobId: job.jobId,
@@ -2171,6 +2222,8 @@ export function createServer(opts: ServerOptions = {}): http.Server {
         ...(entry.promptSource === undefined ? {} : { promptSource: entry.promptSource }),
         ...(url === undefined ? {} : { url }),
         ...(error === undefined ? {} : { error }),
+        ...(failed ? { prompt: entry.prompt, promptMax: render.promptMax } : {}),
+        ...(entry.edited ? { edited: true } : {}),
       };
     });
     const ended = render.clips.every((entry) => isTerminal(entry.record.job.status));
@@ -2283,7 +2336,15 @@ export function createServer(opts: ServerOptions = {}): http.Server {
             entry === undefined
               ? { provider: HIGGSFIELD_MCP_ID, jobId: "", status: "failed", error: "not generated: Higgsfield's breakdown gives this episode neither a title nor a text, and no prompt is made up for it" }
               : withoutPrompt(made[next++]);
-          return { index, ordinal: episode.ordinal, title: episode.title, ...(entry === undefined ? {} : { promptSource: entry.source }), record: { job, apiKey: "", providerId: HIGGSFIELD_MCP_ID } };
+          return {
+            index,
+            ordinal: episode.ordinal,
+            title: episode.title,
+            ...(entry === undefined ? {} : { promptSource: entry.source }),
+            // Brief 031: the words this clip was asked for with, kept beside it — what a retry shows the owner to correct.
+            prompt: entry?.prompt ?? "",
+            record: { job, apiKey: "", providerId: HIGGSFIELD_MCP_ID },
+          };
         });
         render = {
           breakdownId: project.readyBreakdownId,
@@ -2292,6 +2353,8 @@ export function createServer(opts: ServerOptions = {}): http.Server {
           skipped: material.episodes.length - chosen.length,
           episodeFields: material.episodeFields,
           applied: material.applied,
+          folderId,
+          promptMax: max,
         };
       } catch (err) {
         const { status, error } = toolFailure(err, step);
@@ -2338,6 +2401,7 @@ export function createServer(opts: ServerOptions = {}): http.Server {
         return sendJson(res, status, { error });
       }
     }
+    heldStitch(project); // brief 031: a clip that was sent again and has now succeeded leaves the film without it — not held on
     sendJson(res, 200, renderView(projectId as string, render));
   }
 
@@ -2360,6 +2424,24 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     return render.clips
       .filter((entry) => entry.record.job.status === "succeeded" && isPlayableUrl(entry.record.job.videoUrl))
       .sort((a, b) => a.ordinal - b.ordinal || a.index - b.index);
+  }
+
+  /** Which clips `clips` are, in their order: the ids of their jobs. Two lists with the same key are the same film. */
+  function clipsKey(clips: StudioClip[]): string {
+    return JSON.stringify(clips.map((entry) => entry.record.job.jobId));
+  }
+
+  /**
+   * The film held for `project`'s render — as long as it is the film of the clips the render has
+   * now. One of other clips (brief 031: a failed clip was sent again and succeeded, so the film
+   * lacks it) is let go of here, and `undefined` is the answer: it must be stitched again.
+   */
+  function heldStitch(project: StudioProject): StudioStitch | undefined {
+    const { render, stitch } = project;
+    if (stitch && render && stitch.breakdownId === render.breakdownId && stitch.of !== clipsKey(stitchable(render))) {
+      project.stitch = undefined;
+    }
+    return project.stitch;
   }
 
   /**
@@ -2421,11 +2503,12 @@ export function createServer(opts: ServerOptions = {}): http.Server {
       }
     }
     // The login ended, the project was dropped or another render took this one's place meanwhile: a cut of clips that are no longer held.
-    if (epoch !== accountEpoch || studioProjects.get(projectId) !== project || project.render !== render) {
+    // Brief 031: or one of the render's clips was sent again and succeeded meanwhile — this is then a film without it.
+    if (epoch !== accountEpoch || studioProjects.get(projectId) !== project || project.render !== render || clipsKey(stitchable(render)) !== clipsKey(clips)) {
       return { status: 409, body: { error: "the clips changed while they were being stitched: nothing was kept — ask again for the clips there are now" } };
     }
     stitchesMade += 1;
-    project.stitch = { breakdownId: render.breakdownId, bytes, clips: clips.length, at: stitchesMade };
+    project.stitch = { breakdownId: render.breakdownId, bytes, clips: clips.length, of: clipsKey(clips), at: stitchesMade };
     // A film is large: only the last few are kept, whichever projects they are of.
     const held = [...studioProjects.values()].filter((other) => other.stitch !== undefined).sort((a, b) => (b.stitch?.at ?? 0) - (a.stitch?.at ?? 0));
     for (const other of held.slice(MAX_HELD_STUDIO_STITCHES)) {
@@ -2472,9 +2555,10 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     if (!render || render.breakdownId !== input.breakdownId) {
       return sendJson(res, 409, { error: "nothing was stitched: this server holds no clips for that breakdown of the project (a newer render, a logout or a restart replaces them)" });
     }
-    if (project.stitch && project.stitch.breakdownId === render.breakdownId) {
+    const held = heldStitch(project);
+    if (held && held.breakdownId === render.breakdownId) {
       // Made before: answered as it is held — nothing is downloaded or stitched a second time.
-      return sendJson(res, 200, { ...stitchView(projectId, project.stitch), resumed: true });
+      return sendJson(res, 200, { ...stitchView(projectId, held), resumed: true });
     }
     if (!render.clips.every((entry) => isTerminal(entry.record.job.status))) {
       return sendJson(res, 409, { error: "nothing was stitched: the clips are still being made — ask GET /studio/render until every clip has ended" });
@@ -2484,8 +2568,9 @@ export function createServer(opts: ServerOptions = {}): http.Server {
       return sendJson(res, 409, { error: `nothing was stitched: ${clips.length === 0 ? "no clip succeeded" : "only one clip succeeded — it is the whole film already, and can be downloaded as it is"}` });
     }
     let running = project.stitching;
-    if (!running || running.render !== render) {
-      const started = { render, outcome: stitchRender(tools, projectId, project, render, clips) };
+    const of = clipsKey(clips);
+    if (!running || running.render !== render || running.of !== of) {
+      const started = { render, of, outcome: stitchRender(tools, projectId, project, render, clips) };
       project.stitching = started;
       running = started;
       void started.outcome.then(() => {
@@ -2496,6 +2581,107 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     }
     const { status, body } = await running.outcome;
     sendJson(res, status, body);
+  }
+
+  /**
+   * `POST /studio/render/retry` `{ projectId, breakdownId, index, prompt }` (brief 031): one clip
+   * of the project's render that failed, generated again from the prompt the owner corrected.
+   * This spends the account's credits, so it is one `generate_video` for one request: nothing is
+   * repeated on its own, and a second request for a clip whose retry is on its way is refused.
+   *
+   * Refused — and Higgsfield hears nothing — unless the project has a render of that breakdown
+   * (`409`), the render has a clip at `index` (`404`) and that clip is `failed` as `renderView`
+   * shows it: failed, or finished at an address that is not shown (`409`). A clip that succeeded,
+   * or is still being made, is not sent again. The prompt is the caller's one word here
+   * (`retryPrompt`): plain text, no longer than the render's own prompts could be; the model, the
+   * length, the format and the folder are what they were for the render — `folder_id` is the
+   * folder the render's clips went to, never one a caller names.
+   *
+   * Answers the render (`renderView`): `201` when Higgsfield took the clip — it is `queued` under
+   * a new job, and `GET /studio/render` asks about it (`jobs_wait`) like any other until it has
+   * ended; `200` when Higgsfield refused it at once — the clip stays `failed`, with the new
+   * reason. Either way the clip keeps the edited prompt, so it can be corrected again. When the
+   * call itself failed (`502`) the outcome is unknown and said so; the clip stays `failed` with
+   * that, and the edit. No other clip is touched, no project is made, nothing is applied, and
+   * the film of the clips (brief 030) stays the film of the clips it was cut from — it is let
+   * go of when the retried clip succeeds (`heldStitch`), and must then be stitched again.
+   */
+  async function studioRetry(req: http.IncomingMessage, res: http.ServerResponse, tools: HiggsfieldMcpProvider): Promise<void> {
+    const input = await readJsonObject(req, res);
+    if (!input) {
+      return;
+    }
+    const unknown = Object.keys(input).find((key) => key !== "projectId" && key !== "breakdownId" && key !== "index" && key !== "prompt");
+    if (unknown !== undefined) {
+      return sendJson(res, 400, { error: `the body has no field ${JSON.stringify(unknown).slice(0, 60)}: it takes projectId, breakdownId, index and prompt — the model, the folder and the other clips are not the caller's to name` });
+    }
+    if (!isNonEmptyString(input.breakdownId)) {
+      return sendJson(res, 400, { error: "breakdownId must be a non-empty string: the breakdown whose clips GET /studio/render reported" });
+    }
+    const { index } = input;
+    if (typeof index !== "number" || !Number.isInteger(index) || index < 0) {
+      return sendJson(res, 400, { error: "index must be a whole number from 0: the index of the failed clip, as GET /studio/render reported it" });
+    }
+    const project = studioProject(input.projectId, res);
+    if (!project) {
+      return;
+    }
+    const projectId = input.projectId as string;
+    const { render } = project;
+    if (!render || render.breakdownId !== input.breakdownId) {
+      return sendJson(res, 409, { error: "nothing was generated: this server holds no clips for that breakdown of the project (a newer render, a logout or a restart replaces them)" });
+    }
+    const entry = render.clips.find((clip) => clip.index === index);
+    if (!entry) {
+      return sendJson(res, 404, { error: `nothing was generated: the render has no clip ${index}` });
+    }
+    const { job } = entry.record;
+    if (job.status === "succeeded" && isPlayableUrl(job.videoUrl)) {
+      return sendJson(res, 409, { error: `nothing was generated: the clip of episode ${entry.ordinal} succeeded — only a clip that failed is sent again` });
+    }
+    if (!isTerminal(job.status)) {
+      return sendJson(res, 409, { error: `nothing was generated: the clip of episode ${entry.ordinal} is still being made — only a clip that failed is sent again` });
+    }
+    if (entry.retrying) {
+      return sendJson(res, 409, { error: `nothing was generated a second time: the clip of episode ${entry.ordinal} is already being sent again` });
+    }
+    const written = retryPrompt(input.prompt, render.promptMax);
+    if ("error" in written) {
+      return sendJson(res, 400, { error: written.error });
+    }
+    const { prompt } = written;
+    entry.retrying = true;
+    const epoch = accountEpoch;
+    /** Whether the clip is still the one this request is about: the same login, project and render. */
+    const held = (): boolean => epoch === accountEpoch && studioProjects.get(projectId) === project && project.render === render;
+    try {
+      let made: Job;
+      try {
+        // The one path a single clip is generated by: `generate_video`, with what the render's batch sent for it — and the corrected prompt.
+        made = await tools.submit({ model: HIGGSFIELD_MCP_MODEL, prompt, providerOptions: { folder_id: render.folderId } });
+      } catch (err) {
+        const { status, error } = toolFailure(err, "the clip could not be started");
+        if (status === 401 || !held()) {
+          return sendJson(res, status, { error });
+        }
+        // The call got no answer that can be read: whether Higgsfield started anything is not known. Said on the clip, with the edit kept.
+        const said = `the clip of episode ${entry.ordinal} could not be sent again: ${error}`;
+        entry.prompt = prompt;
+        entry.edited = true;
+        entry.record = { job: { provider: HIGGSFIELD_MCP_ID, jobId: "", status: "failed", error: said }, apiKey: "", providerId: HIGGSFIELD_MCP_ID };
+        return sendJson(res, status, { error: said });
+      }
+      if (!held()) {
+        // Started in the account that was logged in when it began, for clips this server no longer holds: not this one's to show.
+        return sendJson(res, 409, { error: "the Higgsfield login or the clips changed on the way: the clip that was sent is not shown here — look in the project's folder at Higgsfield before sending it again" });
+      }
+      entry.prompt = prompt;
+      entry.edited = true;
+      entry.record = { job: withoutPrompt(made), apiKey: "", providerId: HIGGSFIELD_MCP_ID };
+      sendJson(res, made.status === "failed" ? 200 : 201, renderView(projectId, render));
+    } finally {
+      entry.retrying = false;
+    }
   }
 
   /**
@@ -2516,9 +2702,9 @@ export function createServer(opts: ServerOptions = {}): http.Server {
     if (!isNonEmptyString(breakdownId)) {
       return sendJson(res, 400, { error: "the breakdown is not named: its id, as POST /studio/render/stitch answered it in videoUrl" });
     }
-    const { stitch } = project;
+    const stitch = heldStitch(project);
     if (!stitch || stitch.breakdownId !== breakdownId) {
-      return sendJson(res, 409, { error: "no stitched video is held for that breakdown of the project: ask POST /studio/render/stitch (it is discarded by a newer render, a logout and a restart)" });
+      return sendJson(res, 409, { error: "no stitched video is held for that breakdown of the project: ask POST /studio/render/stitch (it is discarded by a newer render, a clip that was sent again and succeeded, a logout and a restart)" });
     }
     // The id is a caller's word that matched a project: only what is safe in a header and a file name is taken from it.
     const name = `vivid-${(projectId as string).replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 80)}.mp4`;
@@ -2684,6 +2870,9 @@ export function createServer(opts: ServerOptions = {}): http.Server {
       if (path === "/studio/render/video") {
         req.resume(); // no body is read
         return studioStitchedVideo(res, query);
+      }
+      if (path === "/studio/render/retry") {
+        return studioRetry(req, res, tools);
       }
       if (method === "POST") {
         return uploadCharacter(req, res, tools);

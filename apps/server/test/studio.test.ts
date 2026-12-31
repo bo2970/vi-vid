@@ -11,7 +11,7 @@ import { promisify } from "node:util";
 
 import { HIGGSFIELD_MCP_MAX_SCRIPT_CHARS } from "../../../packages/providers/src/higgsfield-mcp.ts";
 import { isLoopbackUrl } from "../src/llm.ts";
-import { MAX_HELD_STUDIO_STITCHES, NEED_LOGIN, STITCH_NEEDS_FFMPEG, STUDIO_PENDING, STUDIO_PROMPT_FALLBACK_CHARS, STUDIO_RENDER_MAX_CLIPS, createServer, episodePrompt } from "../src/server.ts";
+import { MAX_HELD_STUDIO_STITCHES, NEED_LOGIN, STITCH_NEEDS_FFMPEG, STUDIO_PENDING, STUDIO_PROMPT_FALLBACK_CHARS, STUDIO_RENDER_MAX_CLIPS, createServer, episodePrompt, retryPrompt } from "../src/server.ts";
 import type { ServerOptions } from "../src/server.ts";
 import { FFMPEG_MISSING_MESSAGE, FfmpegError, FfmpegMissingError } from "../src/stitch.ts";
 import type { FfmpegRunner } from "../src/stitch.ts";
@@ -124,6 +124,10 @@ interface Quirks {
   duringBatch?: () => Promise<void>;
   /** Brief 029. Awaited before `get_project_script` (`view: "state"`) is answered. */
   duringState?: () => Promise<void>;
+  /** Brief 031. Awaited before `generate_video` is answered. */
+  duringGenerate?: () => Promise<void>;
+  /** Brief 031. HTTP statuses the next `generate_video` calls are answered with instead of a job (a gateway in the way). */
+  generateStatuses: number[];
 }
 
 const READY = {
@@ -147,6 +151,7 @@ async function fakeHiggsfield(t: TestContext) {
     ],
     refuse: {},
     createStatuses: [],
+    generateStatuses: [],
     jobs: {},
     preview: { apply_preview: { characters: [{ name: "林" }, { name: "Mei" }], episodes: [{ key: "ep-1", title: "風起", scenes: 2 }] } },
   };
@@ -260,6 +265,18 @@ async function fakeHiggsfield(t: TestContext) {
       return void (async () => {
         await quirks.duringBatch?.();
         answer({ jobs: args.requests.map(({ index }: { index: number }) => ({ index, job_id: `job-${++jobsMade}`, status: "pending" })), request_id: "req-1", cost: 5 * args.requests.length });
+      })();
+    }
+    // Brief 031: one clip on its own — `results[0].id` and the `wait_args` for it, as the adapter's fixtures have the tool answer.
+    if (name === "generate_video") {
+      return void (async () => {
+        await quirks.duringGenerate?.();
+        const status = quirks.generateStatuses.shift();
+        if (status !== undefined) {
+          return void res.writeHead(status, { "Content-Type": "text/plain" }).end("bad gateway");
+        }
+        const jobId = `job-${++jobsMade}`;
+        answer({ results: [{ id: jobId, status: "pending" }], wait_args: { jobs: [{ index: 0, job_id: jobId }], timeout_seconds: 15 }, request_id: "req-2", cost: 5 });
       })();
     }
     if (name === "jobs_wait") {
@@ -387,6 +404,8 @@ const ROUTES: { method: string; path: string; body?: unknown }[] = [
   // Brief 030.
   { method: "POST", path: "/studio/render/stitch", body: { projectId: "proj-1", breakdownId: "bd-1" } },
   { method: "GET", path: "/studio/render/video?project=proj-1&breakdown=bd-1" },
+  // Brief 031.
+  { method: "POST", path: "/studio/render/retry", body: { projectId: "proj-1", breakdownId: "bd-1", index: 0, prompt: "x" } },
 ];
 
 test("brief 027, the Studio routes are the account's: served to the extension, the server's own page and a program on this machine — to no one else, and to no one without a login", async (t) => {
@@ -1153,7 +1172,9 @@ test("brief 028, POST /studio/render: the state read, then ONE generate_video_ba
   seen = await poll();
   assert.equal(fake.calls("jobs_wait").length, waits + 1);
   assert.deepEqual(fake.calls("jobs_wait").at(-1), { jobs: [{ index: 1, job_id: "job-2" }], timeout_seconds: 0 });
-  assert.deepEqual(seen.json.clips[1], { index: 1, jobId: "job-2", status: "failed", episode: 2, title: "夜雨", promptSource: "title", error: "the model gave up ([redacted])" });
+  // Brief 031: a clip that failed — and only that one — comes with the prompt it was asked for with, and how long an edit of it may be.
+  assert.deepEqual(seen.json.clips[1], { index: 1, jobId: "job-2", status: "failed", episode: 2, title: "夜雨", promptSource: "title", error: "the model gave up ([redacted])", prompt: `夜雨\n\n${CAST}`, promptMax: 2000 });
+  assert.equal("prompt" in seen.json.clips[0] || "promptMax" in seen.json.clips[0], false, "a clip that succeeded is answered without its prompt");
   // Every clip has ended, one can be played: done. And from here on Higgsfield is not asked again.
   assert.equal(seen.json.status, "done");
   assert.deepEqual((await poll()).json, seen.json);
@@ -1172,8 +1193,14 @@ test("brief 028, POST /studio/render: the state read, then ONE generate_video_ba
     "create_project", "generate_video_batch", "get_project_script:breakdown", "get_project_script:state", "jobs_wait", "list_workspaces", "models_explore",
     "update_project_script:start_breakdown", "update_project_script:write",
   ]);
-  // Neither a prompt nor the owner's text nor a token is in any answer or log line.
-  assert.equal(h.seen.some((text) => text.includes("Characters:")), false, "a prompt is kept nowhere and answered nowhere");
+  // Neither the owner's text nor a token is in any answer or log line — and a prompt in none but the answers that show
+  // the failed clip (brief 031), once each: the prompt of that clip, of no other. No log line carries one.
+  const withPrompt = h.seen.filter((text) => text.includes("Characters:"));
+  assert.equal(withPrompt.length, 2, "the poll that saw the clip fail, and the one after it");
+  for (const text of withPrompt) {
+    assert.equal(text.split("Characters:").length - 1, 1);
+    assert.equal(text.includes(JSON.stringify(`夜雨\n\n${CAST}`)) && !text.includes(`風起\\n\\n`), true, "the failed clip's prompt, not the other's");
+  }
   assert.equal(h.logs.some((line) => line.includes("風起") || line.includes("Characters:")), false);
   assertNothingKept(h, "/studio/render");
 });
@@ -2354,6 +2381,396 @@ test("brief 030, ffmpeg is told to stop at the first error, to open local files 
     assert.deepEqual(args.slice(5, input), ["-y", "-f", "concat", "-safe", "0"], "the rest is what stitchClips asks for, unchanged");
   }
   assert.deepEqual([ran[0].slice(-3, -1), ran[1].slice(-5, -1)], [["-c", "copy"], ["-c:v", "libx264", "-c:a", "aac"]]);
+});
+
+// ---- Brief 031: a failed clip, sent again with the prompt the owner corrected ----------------------
+//
+// `POST /studio/render/retry`. The fake's `generate_video` answers as the adapter's fixtures have the
+// tool answer (`results[0].id`, `wait_args`); what the live tool says of a refused prompt is not
+// known from a live answer. Nothing here reaches Higgsfield.
+
+const retryOf = (h: Harness, body: Record<string, unknown>): Promise<Reply> => h.call("POST", "/studio/render/retry", body, { Origin: EXTENSION });
+const THREE_EPISODES = [
+  { key: "ep-1", ordinal: 1, title: "風起" },
+  { key: "ep-2", ordinal: 2, title: "夜雨" },
+  { key: "ep-3", ordinal: 3, title: "三" },
+];
+
+/** A render of three episodes that has ended — the first and the third at addresses the stand-in CDN serves (`<one>`, `<three>`), the second failed — as GET answers it. */
+async function renderWithOneFailed(h: Harness, fake: Fake, cdn: ReturnType<typeof cdnOf>): Promise<{ projectId: string; breakdownId: string; render: any }> {
+  const { projectId, breakdownId } = await readyProject(h, fake, { ...READY, episodes: THREE_EPISODES });
+  const started = await h.call("POST", "/studio/render", { projectId, breakdownId }, { Origin: EXTENSION });
+  assert.equal(started.status, 201, started.text);
+  const urls = [`${CDN}/${projectId}-1.mp4`, undefined, `${CDN}/${projectId}-3.mp4`];
+  cdn.files[urls[0] as string] = bytesOfText("<one>");
+  cdn.files[urls[2] as string] = bytesOfText("<three>");
+  const render = await endRender(h, fake, projectId, started.json, urls);
+  assert.deepEqual(render.clips.map((clip: any) => clip.status), ["succeeded", "failed", "succeeded"]);
+  return { projectId, breakdownId, render };
+}
+
+test("brief 031, retryPrompt: an edited prompt is plain text within the render's limit — line breaks made one kind, no white space around it, never cut to fit — or it is refused with the reason", () => {
+  assert.deepEqual(retryPrompt("  夜雨，林撐著傘走過石橋。\r\n第二行\r第三行\n ", 2000), { prompt: "夜雨，林撐著傘走過石橋。\n第二行\n第三行" });
+  // Markup is text like any other: it is kept as written — and whoever shows it puts it into a text field.
+  assert.deepEqual(retryPrompt("<script>alert(1)</script> & <img src=x onerror=alert(1)>", 2000), { prompt: "<script>alert(1)</script> & <img src=x onerror=alert(1)>" });
+  assert.deepEqual(retryPrompt("a\tb", 3), { prompt: "a\tb" });
+  // The limit is the render's own, counted as the render counted it; a prompt over it is refused, not cut.
+  assert.deepEqual(retryPrompt("x".repeat(40), 40), { prompt: "x".repeat(40) });
+  assert.deepEqual(retryPrompt("x".repeat(41), 40), { error: "prompt is 41 characters, and this render takes at most 40: shorten it. Nothing was generated" });
+  assert.deepEqual(retryPrompt(`  ${"x".repeat(40)}  `, 40), { prompt: "x".repeat(40) }, "what is trimmed away does not count");
+  // Not a text, nothing to say, or not plain.
+  for (const value of [undefined, null, 7, true, ["a"], { prompt: "a" }]) {
+    assert.deepEqual(retryPrompt(value, 2000), { error: "prompt must be a string: the plain text to generate this clip from" }, JSON.stringify(value));
+  }
+  for (const value of ["", "   ", "\n\r\n\t "]) {
+    assert.deepEqual(retryPrompt(value, 2000), { error: "prompt must not be empty: nothing was generated" }, JSON.stringify(value));
+  }
+  for (const value of ["a\u0000b", "a\u0007b", "a\u001bb[31m", "a\u007fb", "a\u000bb"]) {
+    assert.deepEqual(retryPrompt(value, 2000), { error: "prompt must be plain text: it holds a control character. Nothing was generated" }, JSON.stringify(value));
+  }
+});
+
+test("brief 031, POST /studio/render/retry: the prompt answered for a failed clip is the one it was sent with; the retry is ONE generate_video for that clip, with the edited prompt and the project's folder_id — no project, no apply, no batch, no other clip; it is polled to its end, and when it succeeds the others are as they were and the film is let go of", async (t) => {
+  const fake = await fakeHiggsfield(t);
+  const cdn = cdnOf();
+  const h = await start(t, fake, { ffmpeg: glue, mcp: { fetch: cdn.fetch } });
+  await login(h);
+  const { projectId, breakdownId, render } = await renderWithOneFailed(h, fake, cdn);
+  const body = { projectId, breakdownId };
+  const poll = (): Promise<Reply> => h.call("GET", `/studio/render?project=${projectId}`, undefined, { Origin: EXTENSION });
+
+  // The prompt the failed clip is answered with is, to the character, what the batch sent for it — and only that clip has one.
+  const sent = fake.calls("generate_video_batch")[0].requests.map((request: any) => request.params);
+  assert.equal(sent[1].prompt, `夜雨\n\n${CAST}`);
+  assert.deepEqual(render.clips[1], { index: 1, jobId: "job-2", status: "failed", episode: 2, title: "夜雨", promptSource: "title", error: "the model gave up", prompt: sent[1].prompt, promptMax: STUDIO_PROMPT_FALLBACK_CHARS });
+  assert.deepEqual(render.clips.map((clip: any) => "prompt" in clip), [false, true, false]);
+  assert.equal(sent[1].folder_id, `folder-${projectId}`);
+
+  // The film of the two clips that succeeded, as brief 030 makes it.
+  const first = await stitchOf(h, body);
+  assert.equal(first.status, 200, first.text);
+  assert.equal((await download(h, videoPath(projectId, breakdownId))).text, filmOf("<one>", "<three>"));
+  const downloads = cdn.asked.length;
+
+  // Refused, and Higgsfield hears nothing: what is not the caller's to say, what is missing, a clip that is not there, a clip that succeeded, a prompt that is no prompt.
+  const tools = fake.tools().length;
+  const good = { ...body, index: 1, prompt: "夜雨，林撐著傘走過石橋。" };
+  for (const field of ["model", "folder_id", "folderId", "url", "videoUrl", "clips", "confirm", "durationSec", "providerOptions", "jobId"]) {
+    const res = await retryOf(h, { ...good, [field]: "x" });
+    assert.equal(res.status, 400, field);
+    assert.deepEqual(res.json, { error: `the body has no field ${JSON.stringify(field)}: it takes projectId, breakdownId, index and prompt — the model, the folder and the other clips are not the caller's to name` });
+  }
+  for (const missing of ["", undefined, 7]) {
+    assert.equal((await retryOf(h, { ...good, breakdownId: missing })).status, 400, JSON.stringify(missing));
+  }
+  for (const index of [undefined, "1", 1.5, -1, null, [1]]) {
+    assert.equal((await retryOf(h, { ...good, index })).status, 400, JSON.stringify(index));
+  }
+  assert.equal((await retryOf(h, { ...good, projectId: undefined })).status, 400);
+  assert.equal((await retryOf(h, { ...good, projectId: "proj-9" })).status, 404);
+  for (const other of ["bd-9", `${breakdownId} `, "latest"]) {
+    assert.equal((await retryOf(h, { ...good, breakdownId: other })).status, 409, other);
+  }
+  const unknown = await retryOf(h, { ...good, index: 7 });
+  assert.equal(unknown.status, 404);
+  assert.deepEqual(unknown.json, { error: "nothing was generated: the render has no clip 7" });
+  for (const index of [0, 2]) {
+    const done = await retryOf(h, { ...good, index });
+    assert.equal(done.status, 409, String(index));
+    assert.deepEqual(done.json, { error: `nothing was generated: the clip of episode ${index + 1} succeeded — only a clip that failed is sent again` });
+  }
+  for (const [prompt, said] of [[7, /must be a string/], [undefined, /must be a string/], ["", /must not be empty/], [" \n ", /must not be empty/], ["a\u0000b", /plain text/], ["x".repeat(STUDIO_PROMPT_FALLBACK_CHARS + 1), /is 2001 characters, and this render takes at most 2000/]] as const) {
+    const res = await retryOf(h, { ...good, prompt });
+    assert.equal(res.status, 400, JSON.stringify(prompt)?.slice(0, 20));
+    assert.match(res.json.error, said);
+  }
+  assert.equal(fake.tools().length, tools, "no tool was called for a request that was refused");
+  assert.deepEqual((await poll()).json, render, "and the clips are as they were");
+
+  // The retry: the owner's words — markup and all, as text — trimmed, its line breaks made one kind.
+  const edited = "夜雨，林撐著傘走過石橋。\n<img src=x onerror=alert(1)>";
+  const retried = await retryOf(h, { ...body, index: 1, prompt: `  夜雨，林撐著傘走過石橋。\r\n<img src=x onerror=alert(1)>  ` });
+  assert.equal(retried.status, 201, retried.text);
+  assert.match(retried.headers.get("content-type") ?? "", /^application\/json/);
+  // ONE tool call, and it is generate_video: the model, the length and the format of the render's batch, the edited prompt, the project's own folder.
+  assert.deepEqual(fake.tools().slice(tools + 0), ["generate_video"]);
+  assert.deepEqual(fake.calls("generate_video"), [{ params: { model: "auto", prompt: edited, duration: 5, aspect_ratio: "16:9", folder_id: `folder-${projectId}` } }]);
+  // The clip is queued under its new job and marked as the owner's edit; the others are untouched — the same jobs, the same addresses.
+  assert.deepEqual(retried.json.clips[1], { index: 1, jobId: "job-4", status: "queued", episode: 2, title: "夜雨", promptSource: "title", edited: true });
+  assert.deepEqual([retried.json.clips[0], retried.json.clips[2]], [render.clips[0], render.clips[2]]);
+  assert.equal(retried.json.status, "running");
+  assert.equal(retried.text.includes("onerror"), false, "a clip that is being made is answered without its prompt");
+
+  // While it is being made: not sent a second time, whoever asks — and the film is still the film of the clips there are.
+  const again = await retryOf(h, { ...body, index: 1, prompt: "another" });
+  assert.equal(again.status, 409);
+  assert.deepEqual(again.json, { error: "nothing was generated: the clip of episode 2 is still being made — only a clip that failed is sent again" });
+  assert.equal(fake.calls("generate_video").length, 1);
+  assert.deepEqual((await stitchOf(h, body)).json, { ...first.json, resumed: true });
+  assert.equal((await download(h, videoPath(projectId, breakdownId))).status, 200);
+
+  // GET asks about it with jobs_wait — the new job, and no clip that had ended — until it has ended.
+  const waits = fake.calls("jobs_wait").length;
+  fake.quirks.jobs["job-4"] = { status: "visuals" };
+  let seen = await poll();
+  assert.deepEqual(seen.json.clips.map((clip: any) => [clip.jobId, clip.status]), [["job-1", "succeeded"], ["job-4", "running"], ["job-3", "succeeded"]]);
+  assert.deepEqual(fake.calls("jobs_wait").slice(waits), [{ jobs: [{ index: 0, job_id: "job-4" }], timeout_seconds: 0 }]);
+  assert.equal((await download(h, videoPath(projectId, breakdownId))).status, 200, "a clip on its way changes no film");
+  const retriedUrl = `${CDN}/${projectId}-2-again.mp4?sig=two`;
+  cdn.files[retriedUrl] = bytesOfText("<two, again>");
+  fake.quirks.jobs["job-4"] = { status: "completed", result_url: retriedUrl };
+  seen = await poll();
+  assert.equal(seen.status, 200, seen.text);
+  // It succeeded: an https address of its own, shown like any other clip — and the other two exactly as they were.
+  assert.deepEqual(seen.json.clips[1], { index: 1, jobId: "job-4", status: "succeeded", episode: 2, title: "夜雨", promptSource: "title", url: retriedUrl, edited: true });
+  assert.deepEqual([seen.json.clips[0], seen.json.clips[2]], [render.clips[0], render.clips[2]]);
+  assert.equal(seen.json.status, "done");
+
+  // The film was of two clips; there are three now. It is let go of — not served, not answered as held — and made again only when asked.
+  const stale = await download(h, videoPath(projectId, breakdownId));
+  assert.equal(stale.status, 409);
+  assert.match(stale.text, /no stitched video is held for that breakdown/);
+  assert.equal(cdn.asked.length, downloads, "nothing was downloaded by the retry or by letting go of the film");
+  const second = await stitchOf(h, body);
+  assert.equal(second.status, 200, second.text);
+  assert.deepEqual(second.json, { status: "done", videoUrl: videoPath(projectId, breakdownId), bytes: filmOf("<one>", "<two, again>", "<three>").length, clips: 3 });
+  assert.equal("resumed" in second.json, false, "a new film, not the one of before");
+  assert.equal((await download(h, videoPath(projectId, breakdownId))).text, filmOf("<one>", "<two, again>", "<three>"));
+  assert.deepEqual(cdn.asked.slice(downloads).map(({ url }) => url), [`${CDN}/${projectId}-1.mp4`, retriedUrl, `${CDN}/${projectId}-3.mp4`]);
+
+  // A retry that is done is not repeated: the clip succeeded, and is not sent again.
+  assert.equal((await retryOf(h, { ...body, index: 1, prompt: edited })).status, 409);
+  // Counted over all of it: one project, one batch, one generate_video — and nothing was ever applied or previewed.
+  assert.equal(fake.calls("generate_video").length, 1);
+  assert.equal(fake.calls("generate_video_batch").length, 1);
+  assert.equal(fake.calls("create_project").length, 1);
+  assert.deepEqual(fake.tools().filter((tool) => tool.startsWith("update_project_script:apply") || tool === "get_project_script:apply_preview" || tool === "list_projects"), []);
+  // The route takes POST and no other; no log line carries a prompt, an id or a token.
+  const wrong = await h.call("GET", "/studio/render/retry");
+  assert.equal(wrong.status, 405);
+  assert.equal(wrong.headers.get("allow"), "POST,OPTIONS");
+  assert.equal(h.logs.some((line) => line.includes("石橋") || line.includes("onerror") || line.includes("Characters:")), false);
+  assert.equal(h.logs.some((line) => line.startsWith("POST /studio/render/retry 201 ")), true);
+  assertNothingKept(h, "/studio/render/retry");
+});
+
+test("brief 031, a retry that fails keeps the edited prompt and says why — refused by Higgsfield at once, failed while it was made, or a call that got no answer — so it can be corrected again; the film of the other clips stays", async (t) => {
+  const fake = await fakeHiggsfield(t);
+  const cdn = cdnOf();
+  const h = await start(t, fake, { ffmpeg: glue, mcp: { fetch: cdn.fetch } });
+  await login(h);
+  const { projectId, breakdownId, render } = await renderWithOneFailed(h, fake, cdn);
+  const body = { projectId, breakdownId };
+  const poll = (): Promise<Reply> => h.call("GET", `/studio/render?project=${projectId}`, undefined, { Origin: EXTENSION });
+  const film = await stitchOf(h, body);
+  assert.equal(film.status, 200, film.text);
+  const downloads = cdn.asked.length;
+  /** The film of before is still the one held: answered as held, served, and nothing downloaded for it. */
+  const filmStays = async (what: string): Promise<void> => {
+    assert.deepEqual((await stitchOf(h, body)).json, { ...film.json, resumed: true }, what);
+    assert.equal((await download(h, videoPath(projectId, breakdownId))).text, filmOf("<one>", "<three>"), what);
+    assert.equal(cdn.asked.length, downloads, what);
+  };
+
+  // 1. Higgsfield refuses the prompt at once (and, carelessly, quotes the credential): 200 — the clip is still failed, with the new reason and the edit.
+  fake.quirks.refuse.generate_video = "this prompt is not allowed";
+  const refused = await retryOf(h, { ...body, index: 1, prompt: "第一次修改" });
+  assert.equal(refused.status, 200, refused.text);
+  assert.deepEqual(refused.json.clips[1], { index: 1, jobId: "", status: "failed", episode: 2, title: "夜雨", promptSource: "title", error: "this prompt is not allowed (called with Bearer [redacted])", prompt: "第一次修改", promptMax: 2000, edited: true });
+  assert.deepEqual([refused.json.clips[0], refused.json.clips[2]], [render.clips[0], render.clips[2]]);
+  assert.equal(refused.json.status, "done");
+  assert.deepEqual((await poll()).json, refused.json, "a clip Higgsfield gave no job for is not asked about");
+  await filmStays("after a refusal");
+
+  // 2. Corrected again: taken this time — and rejected while it is made. Failed, with Higgsfield's reason and the second edit.
+  delete fake.quirks.refuse.generate_video;
+  const taken = await retryOf(h, { ...body, index: 1, prompt: "第二次修改" });
+  assert.equal(taken.status, 201, taken.text);
+  const { jobId } = taken.json.clips[1];
+  fake.quirks.jobs[jobId] = { status: "nsfw" };
+  const rejected = await poll();
+  assert.deepEqual(rejected.json.clips[1], { index: 1, jobId, status: "failed", episode: 2, title: "夜雨", promptSource: "title", error: "rejected by Higgsfield's content moderation (nsfw)", prompt: "第二次修改", promptMax: 2000, edited: true });
+  assert.equal(rejected.json.status, "done");
+  await filmStays("after a retry that failed at Higgsfield");
+
+  // 3. The call gets no answer that can be read (a gateway in the way): 502, said as unknown — once, not tried again by itself — and the edit is kept.
+  fake.quirks.generateStatuses = [502];
+  const calls = fake.calls("generate_video").length;
+  const lost = await retryOf(h, { ...body, index: 1, prompt: "第三次修改" });
+  assert.equal(lost.status, 502, lost.text);
+  assert.match(lost.json.error, /^the clip of episode 2 could not be sent again: /);
+  assert.equal(fake.calls("generate_video").length, calls + 1, "one call: a generation is never repeated on its own");
+  const after = await poll();
+  assert.deepEqual(after.json.clips[1], { index: 1, jobId: "", status: "failed", episode: 2, title: "夜雨", promptSource: "title", error: lost.json.error, prompt: "第三次修改", promptMax: 2000, edited: true });
+  await filmStays("after a call that was lost");
+
+  // 4. And once more: it can always be corrected again — this time it is made.
+  const fourth = await retryOf(h, { ...body, index: 1, prompt: "第四次修改" });
+  assert.equal(fourth.status, 201, fourth.text);
+  const url = `${CDN}/${projectId}-2-fourth.mp4`;
+  cdn.files[url] = bytesOfText("<two>");
+  fake.quirks.jobs[fourth.json.clips[1].jobId] = { status: "completed", result_url: url };
+  assert.deepEqual((await poll()).json.clips.map((clip: any) => clip.status), ["succeeded", "succeeded", "succeeded"]);
+  // Every press was one generate_video, with that press's words; the first and the third clip were never sent again.
+  assert.deepEqual(fake.calls("generate_video").map((args) => [args.params.prompt, args.params.folder_id]), ["第一次修改", "第二次修改", "第三次修改", "第四次修改"].map((prompt) => [prompt, `folder-${projectId}`]));
+  assert.equal(fake.calls("generate_video_batch").length, 1);
+  assert.equal(fake.calls("create_project").length, 1);
+  assertNothingKept(h, "a retry that fails");
+});
+
+test("brief 031, one press is one generation: a second retry of a clip whose retry is on its way is refused, another failed clip is sent on its own, a stitch overtaken by a retry that succeeded keeps nothing — and a retry outlived by its login writes nothing", async (t) => {
+  const fake = await fakeHiggsfield(t);
+  const cdn = cdnOf();
+  const h = await start(t, fake, { ffmpeg: glue, mcp: { fetch: cdn.fetch } });
+  await login(h);
+  // Four episodes: the first and the last succeed, the two in the middle fail.
+  const episodes = [...THREE_EPISODES, { key: "ep-4", ordinal: 4, title: "四" }];
+  const { projectId, breakdownId } = await readyProject(h, fake, { ...READY, episodes });
+  const body = { projectId, breakdownId };
+  const started = await h.call("POST", "/studio/render", body, { Origin: EXTENSION });
+  const urls = [`${CDN}/a.mp4`, undefined, undefined, `${CDN}/d.mp4`];
+  cdn.files[urls[0] as string] = bytesOfText("<a>");
+  cdn.files[urls[3] as string] = bytesOfText("<d>");
+  await endRender(h, fake, projectId, started.json, urls);
+  const poll = (): Promise<Reply> => h.call("GET", `/studio/render?project=${projectId}`, undefined, { Origin: EXTENSION });
+
+  // generate_video is slow to answer: the first retry of clip 1 is on its way…
+  let release!: () => void;
+  let gate = new Promise<void>((resolve) => (release = resolve));
+  fake.quirks.duringGenerate = () => gate;
+  const arrived = async (count: number): Promise<void> => {
+    while (fake.calls("generate_video").length < count) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  };
+  const one = retryOf(h, { ...body, index: 1, prompt: "二，改過" });
+  await arrived(1);
+  // …when the same clip is asked for again — a double press, a second panel: refused, nothing sent.
+  const twice = await retryOf(h, { ...body, index: 1, prompt: "二，改過" });
+  assert.equal(twice.status, 409);
+  assert.deepEqual(twice.json, { error: "nothing was generated a second time: the clip of episode 2 is already being sent again" });
+  // Another failed clip is another matter: sent on its own while the first is still on its way.
+  const other = retryOf(h, { ...body, index: 2, prompt: "三，改過" });
+  await arrived(2);
+  release();
+  const [a, b] = await Promise.all([one, other]);
+  assert.deepEqual([a.status, b.status], [201, 201], a.text + b.text);
+  assert.deepEqual(fake.calls("generate_video").map((args) => args.params.prompt), ["二，改過", "三，改過"]);
+  fake.quirks.duringGenerate = undefined;
+  const jobOf = (reply: Reply, index: number): string => reply.json.clips[index].jobId;
+  assert.notEqual(jobOf(b, 1), jobOf(b, 2));
+
+  // A stitch of the two clips that succeeded is downloading when the retry of clip 1 succeeds: a film without that clip is not kept as the film.
+  let entered!: () => void;
+  const downloading = new Promise<void>((resolve) => (entered = resolve));
+  let finish!: () => void;
+  const heldBack = new Promise<void>((resolve) => (finish = resolve));
+  cdn.files[urls[0] as string] = async () => {
+    entered();
+    await heldBack;
+    return new Response(bytesOfText("<a>"));
+  };
+  // (Both retries must have ended for a stitch to start: clip 2 fails again, clip 1 is still being made — so it cannot start yet.)
+  fake.quirks.jobs[jobOf(b, 2)] = { status: "failed", error: "the model gave up again" };
+  await poll();
+  assert.equal((await stitchOf(h, body)).status, 409, "a clip is still being made");
+  // Clip 1 ends at an address that is not shown: failed as the panel sees it, so the stitch may start — of <a> and <d>.
+  fake.quirks.jobs[jobOf(b, 1)] = { status: "completed", result_url: `http://${new URL(fake.mcp.base).host}/clips/1.mp4` };
+  const unshown = await poll();
+  assert.deepEqual(unshown.json.clips[1].status, "failed");
+  assert.equal(unshown.json.clips[1].prompt, "二，改過", "finished where it cannot be shown: failed, with its prompt — it may be sent again");
+  const late = stitchOf(h, body);
+  await downloading;
+  const third = await retryOf(h, { ...body, index: 1, prompt: "二，再改" });
+  assert.equal(third.status, 201, third.text);
+  const good = `${CDN}/b.mp4`;
+  cdn.files[good] = bytesOfText("<b>");
+  fake.quirks.jobs[jobOf(third, 1)] = { status: "completed", result_url: good };
+  assert.deepEqual((await poll()).json.clips.map((clip: any) => clip.status), ["succeeded", "succeeded", "failed", "succeeded"]);
+  finish();
+  const overtaken = await late;
+  assert.equal(overtaken.status, 409);
+  assert.deepEqual(overtaken.json, { error: "the clips changed while they were being stitched: nothing was kept — ask again for the clips there are now" });
+  assert.equal((await download(h, videoPath(projectId, breakdownId))).status, 409);
+  // Asked again: the film of the three clips there are now.
+  cdn.files[urls[0] as string] = bytesOfText("<a>");
+  const film = await stitchOf(h, body);
+  assert.equal(film.status, 200, film.text);
+  assert.equal(film.json.clips, 3);
+  assert.equal((await download(h, videoPath(projectId, breakdownId))).text, filmOf("<a>", "<b>", "<d>"));
+
+  // The login ends while a retry is on its way: whatever Higgsfield answers, nothing is written — the clips went with the login.
+  gate = new Promise<void>((resolve) => (release = resolve));
+  fake.quirks.duringGenerate = () => gate;
+  const sentBefore = fake.calls("generate_video").length;
+  const orphan = retryOf(h, { ...body, index: 2, prompt: "三，再改" });
+  await arrived(sentBefore + 1);
+  assert.equal((await h.call("POST", "/auth/logout", {})).status, 200);
+  release();
+  const ended = await orphan;
+  assert.equal(ended.status, 409, ended.text);
+  assert.deepEqual(ended.json, { error: "the Higgsfield login or the clips changed on the way: the clip that was sent is not shown here — look in the project's folder at Higgsfield before sending it again" });
+  await login(h);
+  assert.equal((await poll()).status, 404);
+  assert.equal((await retryOf(h, { ...body, index: 2, prompt: "三" })).status, 404);
+  assert.equal(fake.calls("generate_video").length, sentBefore + 1);
+  assert.equal(fake.calls("generate_video_batch").length, 1);
+  assert.equal(fake.calls("create_project").length, 1);
+  assertNothingKept(h, "retries side by side");
+});
+
+test("brief 031, the limit and the folder are the render's own: an edit is held to the account's prompt limit as the render read it, an episode no prompt could be made for can be given one, and a loaded project's retry goes to the folder its render went to", async (t) => {
+  const fake = await fakeHiggsfield(t);
+  const h = await start(t, fake, { modelListTtlMs: 0 });
+  await login(h);
+  // The account's list gives `auto` a limit of 60: the render's prompts were written to it, and so is an edit — also after the list has changed.
+  fake.quirks.models = [{ id: "auto", type: "video", parameters: [{ name: "prompt", max: 60 }] }];
+  const episodes = [{ key: "ep-1", ordinal: 1, title: "風起" }, { key: "ep-2", ordinal: 2, title: "" }];
+  const { projectId, breakdownId } = await readyProject(h, fake, { ...READY, episodes });
+  const body = { projectId, breakdownId };
+  const started = await h.call("POST", "/studio/render", body, { Origin: EXTENSION });
+  assert.equal(started.status, 201, started.text);
+  // The second episode has neither a title nor a text: nothing was made up for it, so it failed without a job — and its prompt is empty.
+  assert.deepEqual(started.json.clips[1], {
+    index: 1, jobId: "", status: "failed", episode: 2, title: "",
+    error: "not generated: Higgsfield's breakdown gives this episode neither a title nor a text, and no prompt is made up for it",
+    prompt: "", promptMax: 60,
+  });
+  fake.quirks.models = [{ id: "auto", type: "video", parameters: [{ name: "prompt", max: 5000 }] }];
+  const long = await retryOf(h, { ...body, index: 1, prompt: "雨".repeat(61) });
+  assert.equal(long.status, 400);
+  assert.deepEqual(long.json, { error: "prompt is 61 characters, and this render takes at most 60: shorten it. Nothing was generated" });
+  assert.equal(fake.calls("generate_video").length, 0);
+  // The owner writes one — theirs, exactly 60 characters: sent as it is, into the project's folder.
+  const written = await retryOf(h, { ...body, index: 1, prompt: "雨".repeat(60) });
+  assert.equal(written.status, 201, written.text);
+  assert.deepEqual(fake.calls("generate_video"), [{ params: { model: "auto", prompt: "雨".repeat(60), duration: 5, aspect_ratio: "16:9", folder_id: `folder-${projectId}` } }]);
+  const { jobId: writtenJob } = written.json.clips[1];
+  assert.match(writtenJob, /^job-\d+$/);
+  assert.deepEqual(written.json.clips[1], { index: 1, jobId: writtenJob, status: "queued", episode: 2, title: "", edited: true });
+  assert.equal(written.json.clips[0].jobId, started.json.clips[0].jobId, "the clip that was already started is not started again");
+
+  // A project that was loaded (brief 029): its render went to the folder the picker read — and so does the retry. No folder is made up.
+  const loaded = await forgottenProject(t, fake);
+  const adopted = await loaded.h.call("POST", "/studio/adopt", { projectId: loaded.projectId, studioUrl: STUDIO_ADDRESS, defaultFolderId: "folder-from-the-list" }, { Origin: EXTENSION });
+  assert.equal(adopted.status, 200, adopted.text);
+  assert.equal((await loaded.h.call("GET", `/studio/status?project=${loaded.projectId}`)).json.status, "ready");
+  const target = { projectId: loaded.projectId, breakdownId: adopted.json.breakdownId };
+  const batchesBefore = fake.calls("generate_video_batch").length;
+  const rendered = await loaded.h.call("POST", "/studio/render", target, { Origin: EXTENSION });
+  assert.equal(rendered.status, 201, rendered.text);
+  assert.equal(fake.calls("generate_video_batch").at(-1).requests[0].params.folder_id, "folder-from-the-list");
+  fake.quirks.jobs[rendered.json.clips[0].jobId] = { status: "failed", error: "the model gave up" };
+  assert.equal((await loaded.h.call("GET", `/studio/render?project=${loaded.projectId}`)).json.clips[0].status, "failed");
+  const projects = fake.calls("create_project").length;
+  const retried = await retryOf(loaded.h, { ...target, index: 0, prompt: "風起，改過" });
+  assert.equal(retried.status, 201, retried.text);
+  assert.deepEqual(fake.calls("generate_video").at(-1), { params: { model: "auto", prompt: "風起，改過", duration: 5, aspect_ratio: "16:9", folder_id: "folder-from-the-list" } });
+  assert.equal(fake.calls("create_project").length, projects, "no project is made for a retry");
+  assert.equal(fake.calls("generate_video_batch").length, batchesBefore + 1, "and no second batch");
+  assert.deepEqual(fake.tools().filter((tool) => tool === "update_project_script:apply"), []);
+  assertNothingKept(h, "the limit and the folder of a retry");
+  assertNothingKept(loaded.h, "a loaded project's retry");
 });
 
 test("brief 027, nothing in this file tried to leave this machine", () => {
