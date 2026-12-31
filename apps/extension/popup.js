@@ -1,11 +1,12 @@
 // The wiring of the documents: DOM and chrome.* only. The rules live in api.js and grab.js.
 //
-// app.html — the side panel as it ships (brief 027), `<body data-page="studio">`: ① 抓出文本 →
-// ② 製作影片, and ② has one way: the whole text is handed to Higgsfield's Studio (`startStudio`,
-// at the end of this file). Higgsfield reads it and writes the characters and the episodes; the
-// panel shows them for review, opens the project in Studio and — when asked, and confirmed —
-// applies the breakdown. The videos are generated and downloaded in Studio, not here. Its
-// settings are the server's address and the Higgsfield login.
+// app.html — the side panel as it ships (briefs 027 and 028), `<body data-page="studio">`:
+// ① 抓出文本 → ② 製作影片, and ② has one button by default: 一鍵產出影片 (`oneClickVideo`, near
+// the end of this file). The whole text is handed to Higgsfield's Studio, which reads it and
+// writes the characters and the episodes; that breakdown is applied, the clips of its episodes
+// are generated, and they play — and are linked — in the panel. The steps one by one (hand over,
+// review, apply on a confirmed press, open in Studio) are folded away under 進階. Its settings
+// are the server's address and the Higgsfield login.
 //
 // The panel of before brief 027 — a document that names no page: the wiring below (`startApp`)
 // is kept as it was, with everything it drives (the browser's own storyboard model, the LLM on
@@ -45,6 +46,8 @@ import {
   OFFSCREEN_JUSTIFICATION,
   OFFSCREEN_PAGE,
   OFFSCREEN_REASON,
+  ONE_CLICK_GONE,
+  ONE_CLICK_NEEDS_LOGIN,
   PERSISTED,
   RETIRED_KEYS,
   SPLIT_ENGINE_WEBGPU,
@@ -80,6 +83,11 @@ import {
   describeCredits,
   describeDurations,
   describeStoryboardProgress,
+  describeClip,
+  describeClipCounts,
+  describeOneClickFailure,
+  describeOneClickResult,
+  describeOneClickStage,
   describeStudioEpisode,
   describeStudioPreview,
   describeStudioStatus,
@@ -118,6 +126,8 @@ import {
   storyboardWaiting,
   studioApply,
   studioPhase,
+  studioRender,
+  studioRenderStatus,
   studioStart,
   studioStatus,
   studioTextProblem,
@@ -1940,11 +1950,12 @@ async function startApp() {
 
 // ---- Higgsfield Studio (brief 027): the panel as it ships ---------------------------------------
 //
-// ② has one button. The whole text goes to the server, which makes a Studio project in the
-// account that is logged in, writes the text into it as it is and starts Higgsfield's own
-// breakdown; the panel then asks how that stands until it is ready, shows its characters and
-// episodes, opens the project in Studio, and applies the breakdown when asked and confirmed.
-// Nothing here cuts the text, writes a prompt, asks for a scene plan or generates a clip.
+// What 進階 holds since brief 028 (the default of ② is 一鍵產出影片, further down): the whole text
+// goes to the server, which makes a Studio project in the account that is logged in, writes the
+// text into it as it is and starts Higgsfield's own breakdown; the panel then asks how that
+// stands until it is ready, shows its characters and episodes, opens the project in Studio, and
+// applies the breakdown when asked and confirmed. Nothing here cuts the text, writes a prompt
+// or asks for a scene plan.
 
 /** The project of the last hand-over, kept in `chrome.storage.local`: its ids and its address in Studio. Never the text. */
 const STUDIO_KEY = "studioProject";
@@ -2028,6 +2039,7 @@ function updateStudio() {
   $("studioPreview").hidden = studio.preview === "" || apply.hidden;
   $("confirmApply").disabled = studio.busy;
   $("makeVideo").disabled = studio.busy;
+  $("oneClick").disabled = studio.busy;
 }
 
 /** Run one Studio operation; a click while another one runs is ignored. An error ends up, in red, in the status line of ②. */
@@ -2162,7 +2174,7 @@ function followStudio() {
  * failed — or the panel has asked for 15 minutes. A project the server no longer holds stops
  * the asking and says so; the project's address in Studio stays on screen.
  */
-async function watchStudio() {
+async function watchStudio(report = undefined) {
   const { base, projectId, run } = studio;
   const out = $("studioStatus");
   const started = Date.now();
@@ -2230,6 +2242,7 @@ async function watchStudio() {
     const phase = studioPhase(breakdown.status);
     show(out, describeStudioStatus(breakdown, (Date.now() - started) / 1000), phase === "failed");
     updateStudio();
+    report?.(breakdown); // 一鍵產出影片 says the same in its own line (brief 028)
     if (phase !== "working") {
       return;
     }
@@ -2304,6 +2317,279 @@ async function studioApplyOrGone(base, body) {
   }
 }
 
+// ---- One click (brief 028): 一鍵產出影片 ---------------------------------------------------------
+//
+// The default of ②: one press, no further question. The text goes to Higgsfield as it is
+// (`/studio/start`), its breakdown is waited for (`watchStudio` — the same 3 s poll and 60-minute
+// cap as 進階), applied (`/studio/apply` with the confirm this press stands for), and the clips of
+// its episodes are generated and waited for (`/studio/render`), then played and linked here.
+// Nothing is cut into scenes here and no scene plan is asked of anyone: the breakdown is
+// Higgsfield's, and the prompts are written by the server from its episodes and characters.
+
+/** The project whose clips the panel is following, kept in `chrome.storage.local` so a panel that is reopened shows them again: its id and its server. */
+const ONE_CLICK_KEY = "oneClickRender";
+
+const press = {
+  /** Bumped by every press and every look at a kept render, so a wait left over from the one before lets go. */
+  run: 0,
+  /** The rows of #oneClickClips, in order: each with what it last showed, so a clip that is playing is not rebuilt under the viewer. */
+  rows: [],
+};
+
+/** What a clip's row holds: how it stands — and, for one that is done, a player and a link. Only a plain https address is ever put on the page. */
+function clipParts(clip) {
+  const line = document.createElement("div");
+  line.textContent = describeClip(clip);
+  if (clip.status !== "succeeded" || !isStudioUrl(clip.url)) {
+    return [line];
+  }
+  const player = document.createElement("video");
+  player.controls = true;
+  player.preload = "none";
+  player.src = clip.url;
+  const link = document.createElement("a");
+  link.href = clip.url;
+  link.target = "_blank";
+  link.rel = "noopener noreferrer";
+  link.download = "";
+  link.textContent = "下載／在新分頁開啟";
+  return [line, player, link];
+}
+
+/** Show `render`'s clips in #oneClickClips. A row is touched only when its clip changed; `undefined` empties the list. */
+function showClips(render) {
+  const box = $("oneClickClips");
+  const clips = render?.clips ?? [];
+  if (clips.length < press.rows.length) {
+    press.rows = [];
+    box.replaceChildren();
+  }
+  clips.forEach((clip, at) => {
+    const now = JSON.stringify([clip.status, clip.url, clip.error, clip.episode, clip.title]);
+    let row = press.rows[at];
+    if (!row) {
+      row = { element: document.createElement("div"), shown: "" };
+      row.element.className = "clip";
+      press.rows.push(row);
+      box.append(row.element);
+    }
+    if (row.shown !== now) {
+      row.shown = now;
+      row.element.replaceChildren(...clipParts(clip));
+    }
+  });
+  box.hidden = clips.length === 0;
+}
+
+/**
+ * Ask the server how the clips stand every 3 s until each has ended — or for 60 minutes. Shows
+ * them as they change and tells `report` each time. Resolves to the last answer; to `undefined`
+ * when another press took over meanwhile. Rejects when the server no longer holds the clips, the
+ * login is gone, or it cannot be asked several times in a row.
+ */
+async function watchRender(base, projectId, first, run, report) {
+  const began = Date.now();
+  let render = first;
+  let errors = 0;
+  for (;;) {
+    showClips(render);
+    report(render);
+    if (render.status !== "running" || Date.now() - began >= STUDIO_WAIT_MS) {
+      return render;
+    }
+    await sleep(STUDIO_POLL_MS);
+    if (run !== press.run) {
+      return undefined;
+    }
+    try {
+      render = await studioRenderStatus(base, projectId);
+      errors = 0;
+    } catch (err) {
+      if (run !== press.run) {
+        return undefined;
+      }
+      if (err?.status === 404) {
+        storeRemove(ONE_CLICK_KEY);
+        throw new Error(ONE_CLICK_GONE);
+      }
+      errors += 1;
+      if (err?.status === 401 || errors > MAX_POLL_ERRORS) {
+        throw err;
+      }
+    }
+    if (run !== press.run) {
+      return undefined;
+    }
+  }
+}
+
+/** The last line of a press, once the clips have ended — or the wait for them has: done, nothing came of it, or still being made. */
+function showOneClickEnd(render, seconds) {
+  const out = $("oneClickStatus");
+  if (render.status === "running") {
+    show(out, `4/5 generating：已經等了 ${Math.round(STUDIO_WAIT_MS / 60000)} 分鐘，面板停止自動檢查（${describeClipCounts(render)}）。影片還在 Higgsfield 製作：重新開啟這個面板會再檢查一次。`, true);
+  } else if (render.status === "failed") {
+    show(out, describeOneClickFailure("generate", `沒有一支影片成功（${describeClipCounts(render)}）。原因列在下面每一支的後面`), true);
+  } else {
+    show(out, describeOneClickStage("done", seconds, describeOneClickResult(render)));
+  }
+}
+
+/**
+ * 一鍵產出影片: the whole chain for the text of ①, in five stages — and where it stops, it says
+ * in which. One press at a time: the button, and the buttons of 進階, wait until it has ended.
+ * The press is the approval to apply the breakdown and to generate: the confirmed apply goes
+ * out once, after the breakdown is ready, and is never sent again for the same press.
+ */
+async function oneClickVideo() {
+  if (studio.busy) {
+    return;
+  }
+  const out = $("oneClickStatus");
+  const text = $("mainText").value;
+  const problem = studioTextProblem(text);
+  if (problem !== "") {
+    show(out, `錯誤：${problem}`, true);
+    return;
+  }
+  studio.busy = true;
+  updateStudio();
+  const started = Date.now();
+  const seconds = () => (Date.now() - started) / 1000;
+  let stage = "create";
+  try {
+    const base = serverUrl();
+    let account;
+    try {
+      account = await authStatus(base);
+    } catch (err) {
+      throw new Error(accountProblem(err));
+    }
+    if (account.authenticated !== true) {
+      show(out, "");
+      showSettings("accountLogin", ONE_CLICK_NEEDS_LOGIN);
+      return;
+    }
+    // A new press: the clips of the one before are no longer what is being followed.
+    press.run += 1;
+    const run = press.run;
+    storeRemove(ONE_CLICK_KEY);
+    showClips(undefined);
+
+    // 1 建立專案: the whole text, posted once.
+    show(out, describeOneClickStage("create", seconds()));
+    const project = await studioStart(base, text);
+    studio.run += 1;
+    studio.projectId = project.projectId;
+    studio.base = base;
+    studio.breakdownId = project.breakdownId;
+    studio.studioUrl = project.studioUrl;
+    studio.held = true;
+    studio.breakdown = undefined;
+    studio.preview = "";
+    show($("applyStatus"), "");
+    saveStudio();
+    updateStudio();
+    const { projectId } = project;
+
+    // 2 Higgsfield analyzing: the poll of 進階, to ready or failed.
+    stage = "analyze";
+    show(out, describeOneClickStage("analyze", seconds()));
+    await watchStudio((breakdown) => show(out, describeOneClickStage("analyze", seconds(), breakdown.status)));
+    if (studio.projectId !== projectId || run !== press.run) {
+      return;
+    }
+    if (!studio.held) {
+      throw new Error(STUDIO_GONE);
+    }
+    const phase = studio.breakdown === undefined ? "working" : studioPhase(studio.breakdown.status);
+    if (phase === "failed") {
+      throw new Error(`Higgsfield 的分鏡失敗了：${studio.breakdown.error || "Higgsfield 沒有說明原因"}。可以修改文字後再按一次（會建立新的專案）`);
+    }
+    if (phase !== "ready") {
+      throw new Error(`Higgsfield 等了 ${Math.round(STUDIO_WAIT_MS / 60000)} 分鐘還沒有整理完，面板已停止等待。專案還在 Higgsfield：可以到「進階」重新開啟面板後按「重新分析」，或再按一次重新開始`);
+    }
+    const { breakdownId } = studio;
+
+    // 3 套用: this press is the approval. The server reads what applying would create first, applies once,
+    // and checks Higgsfield's state itself when the outcome is unknown — the panel never sends it twice.
+    stage = "apply";
+    show(out, describeOneClickStage("apply", seconds()));
+    const applied = await studioApply(base, { projectId, breakdownId, confirm: true });
+    if (!applied.applied) {
+      throw new Error("server 沒有回報已套用，沒有產出影片");
+    }
+    if (applied.studioUrl !== "" && applied.studioUrl !== studio.studioUrl) {
+      studio.studioUrl = applied.studioUrl;
+      saveStudio();
+      updateStudio();
+    }
+
+    // 4 generating: the clips are started once, then asked about until each has ended.
+    stage = "generate";
+    show(out, describeOneClickStage("generate", seconds()));
+    const first = await studioRender(base, { projectId, breakdownId });
+    storeSet(ONE_CLICK_KEY, { projectId, base });
+    const render = await watchRender(base, projectId, first, run, (now) => {
+      if (now.status === "running") {
+        show(out, describeOneClickStage("generate", seconds(), describeClipCounts(now)));
+      }
+    });
+    if (render === undefined) {
+      return;
+    }
+    // 5 完成.
+    showOneClickEnd(render, seconds());
+  } catch (err) {
+    show(out, describeOneClickFailure(stage, message(err)), true);
+  } finally {
+    studio.busy = false;
+    updateStudio();
+  }
+}
+
+/**
+ * The panel reopened while clips were being followed: look at them again. A read only — nothing
+ * is handed over, applied or generated by opening the panel, whatever stage the press before was in.
+ */
+async function resumeOneClick(kept) {
+  if (!kept || typeof kept.projectId !== "string" || kept.projectId === "" || typeof kept.base !== "string") {
+    return;
+  }
+  press.run += 1;
+  const run = press.run;
+  const out = $("oneClickStatus");
+  const started = Date.now();
+  const seconds = () => (Date.now() - started) / 1000;
+  try {
+    let first;
+    try {
+      first = await studioRenderStatus(kept.base, kept.projectId);
+    } catch (err) {
+      if (err?.status !== 404) {
+        throw err;
+      }
+      storeRemove(ONE_CLICK_KEY);
+      throw new Error(ONE_CLICK_GONE);
+    }
+    if (run !== press.run) {
+      return;
+    }
+    const render = await watchRender(kept.base, kept.projectId, first, run, (now) => {
+      if (now.status === "running") {
+        show(out, describeOneClickStage("generate", seconds(), describeClipCounts(now)));
+      }
+    });
+    if (render !== undefined) {
+      showOneClickEnd(render, seconds());
+    }
+  } catch (err) {
+    if (run === press.run) {
+      show(out, describeOneClickFailure("generate", message(err)), true);
+    }
+  }
+}
+
 /** Everything in the main view of the Studio panel that follows the settings or the text. */
 function refreshStudioMain() {
   updateServerNote();
@@ -2348,6 +2634,8 @@ async function startStudio() {
   $("grabFull").addEventListener("click", () => grab($("grabFull"), FULL_GRAB_CHARS));
   $("grab").addEventListener("click", () => grab($("grab"), SINGLE_CHARS));
 
+  // Not waited for: the press runs for minutes, and says what comes of it in its own line.
+  $("oneClick").addEventListener("click", () => void oneClickVideo());
   $("makeVideo").addEventListener("click", () => studioOp(handToStudio));
   $("switchProject").addEventListener("click", () => studioOp(listStudioProjects));
   $("loadProject").addEventListener("click", () => studioOp(loadPickedProject));
@@ -2358,7 +2646,7 @@ async function startStudio() {
 
   let saved = {};
   try {
-    saved = await chrome.storage.local.get([...STUDIO_FIELDS, STUDIO_KEY]);
+    saved = await chrome.storage.local.get([...STUDIO_FIELDS, STUDIO_KEY, ONE_CLICK_KEY]);
   } catch {
     // Nothing saved yet, or storage is unavailable: the defaults stand.
   }
@@ -2377,6 +2665,7 @@ async function startStudio() {
     show($("studioStatus"), "讀取上次交給 Higgsfield Studio 的專案…");
     followStudio();
   }
+  resumeOneClick(saved[ONE_CLICK_KEY]);
   // `app.html#settings` — the launcher's ⚙, and Chrome's own options entry — opens on the settings.
   if (globalThis.location?.hash === "#settings") {
     showSettings();

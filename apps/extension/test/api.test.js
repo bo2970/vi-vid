@@ -6117,7 +6117,9 @@ test("brief 025, the markup and the wiring: 角色圖（可選） stands between
   // A thumbnail is an element with a checked address — never markup; and it tells the image's site nothing of this page.
   assert.match(POPUP_JS, /const image = document\.createElement\("img"\);\n      image\.src = entry\.imageUrl;/);
   assert.match(POPUP_JS, /image\.referrerPolicy = "no-referrer";/);
-  assert.equal(POPUP_JS.split(".src = ").length - 1, 3, "the two players and the thumbnail");
+  assert.equal(POPUP_JS.split(".src = ").length - 1, 4, "the two players and the thumbnail — and, since brief 028, the player of a finished clip");
+  // That fourth one is reached only past a check of the address: a plain https one, or no player and no link at all.
+  assert.match(POPUP_JS, /if \(clip\.status !== "succeeded" \|\| !isStudioUrl\(clip\.url\)\) \{\n    return \[line\];\n  \}\n  const player = document\.createElement\("video"\);\n  player\.controls = true;\n  player\.preload = "none";\n  player\.src = clip\.url;/);
   // What is stored with the plan: the characters, each scene's names, and for whom an image was made — names. No address.
   assert.match(POPUP_JS, /\.\.\.\(chapter\.characters\.length === 0 \? \{\} : \{ characters: chapter\.characters \}\),\n    \.\.\.\(chapter\.cast\.length === 0 \? \{\} : \{ cast: chapter\.cast \}\),/);
   const save = POPUP_JS.slice(POPUP_JS.indexOf("function saveChapter() {")).split("\n}\n")[0];
@@ -6880,6 +6882,12 @@ const PANEL_IDS = [
   "grab",
   "textCount",
   "grabStatus",
+  // Brief 028: the one button of ②, its status line and its clips — and the fold everything else of ② is in.
+  "oneClickNote",
+  "oneClick",
+  "oneClickStatus",
+  "oneClickClips",
+  "studioAdvanced",
   "studioNote",
   "makeVideo",
   "switchProject",
@@ -6969,6 +6977,13 @@ function studioServer(account, state = {}) {
       state.status = { status: "ready", characters: [{ name: "林" }], episodes: [{ key: "ep-1", ordinal: 1, title: "風起" }], breakdownId: "bd-1" };
       return [200, { projectId: body.projectId, breakdownId: "bd-1", status: "ready", studioUrl: body.studioUrl, scriptChars: 42 }];
     }
+    // Brief 028: the clips of a project — `state.clips` is what both routes answer next; `state.render` and `state.renderPoll` answer in their stead when set.
+    if (method === "POST" && path === "/studio/render") {
+      return state.render ? state.render(body) : [201, state.clips ?? RENDER_QUEUED];
+    }
+    if (method === "GET" && path === "/studio/render") {
+      return state.renderPoll ? state.renderPoll() : [200, state.clips ?? RENDER_QUEUED];
+    }
     return undefined;
   });
 }
@@ -7010,16 +7025,26 @@ test("brief 027, app.html is the Studio panel: ① 抓出文本, ② 製作影�
   ]);
   // What is left of the page of before is what ① and the two settings need — nothing was renamed.
   const kept = PANEL_IDS.filter((id) => LEGACY_HTML.includes(` id="${id}"`));
-  assert.deepEqual(PANEL_IDS.filter((id) => !kept.includes(id)), ["studioNote", "switchProject", "projectPicker", "projectSelect", "loadProject", "studioStatus", "studioCast", "studioCharacters", "studioPlan", "studioEpisodes", "studioActions", "openStudio", "applyStudio", "restartBreakdown", "studioPreview", "studioPreviewText", "confirmApply", "applyStatus"]);
+  assert.deepEqual(PANEL_IDS.filter((id) => !kept.includes(id)), ["oneClickNote", "oneClick", "oneClickStatus", "oneClickClips", "studioAdvanced", "studioNote", "switchProject", "projectPicker", "projectSelect", "loadProject", "studioStatus", "studioCast", "studioCharacters", "studioPlan", "studioEpisodes", "studioActions", "openStudio", "applyStudio", "restartBreakdown", "studioPreview", "studioPreviewText", "confirmApply", "applyStatus"]);
 
-  // Two cards, and what can be typed into or pressed: one text, one address — no choice, no file, no key, no switch, no fold, no player.
+  // Two cards, and what can be typed into or pressed: one text, one address — no choice, no file, no key, no switch, no player in the markup —
+  // and, since brief 028, exactly one fold: 進階, closed until it is opened.
   const titles = [...PANEL_HTML.matchAll(/<section class="card">\s*<h2><span class="step">(\d)<\/span>([^<]*)/g)];
   assert.deepEqual(titles.map(([, step, title]) => [step, title]), [["1", "抓出文本"], ["2", "製作影片"]]);
   assert.equal(PANEL_HTML.split("<section").length - 1, 2);
   assert.deepEqual([...PANEL_HTML.matchAll(/<input id="([^"]+)" type="([^"]+)"/g)].map(([, id, type]) => [id, type]), [["serverUrl", "url"]]);
   assert.equal(PANEL_HTML.split("<input").length - 1, 1);
   assert.deepEqual([...PANEL_HTML.matchAll(/<textarea id="([^"]+)"/g)].map(([, id]) => id), ["mainText"]);
-  assert.equal(/<select|<option|<details|<summary|<video|<img|<a\b|type="(password|file|checkbox|number|radio)"/.test(PANEL_HTML.replace('<select id="projectSelect"></select>', "")), false);
+  assert.equal(PANEL_HTML.split("<details").length - 1, 1);
+  assert.equal(PANEL_HTML.split("<summary").length - 1, 1);
+  assert.equal(PANEL_HTML.split('<details id="studioAdvanced">\n      <summary>進階</summary>').length - 1, 1, "one fold, with no `open` on it: closed by default");
+  assert.equal(/<details[^>]*\bopen\b/.test(PANEL_HTML), false);
+  assert.equal(
+    /<select|<option|<details|<summary|<video|<img|<a\b|type="(password|file|checkbox|number|radio)"/.test(
+      PANEL_HTML.replace('<select id="projectSelect"></select>', "").replace('<details id="studioAdvanced">\n      <summary>進階</summary>', ""),
+    ),
+    false,
+  );
   assert.deepEqual(
     [...PANEL_HTML.matchAll(/<button id="([^"]+)"[^>]*>([^<]*)<\/button>/g)].map(([, id, label]) => [id, label]),
     [
@@ -7027,6 +7052,7 @@ test("brief 027, app.html is the Studio panel: ① 抓出文本, ② 製作影�
       ["serverDownSettings", "開啟設定"],
       ["grabFull", "抓取全章"],
       ["grab", "抓取頁面文字"],
+      ["oneClick", "一鍵產出影片"],
       ["makeVideo", "交給 Higgsfield Studio（全文）"],
       ["switchProject", "其他專案…"],
       ["loadProject", "載入這個專案"],
@@ -7040,21 +7066,43 @@ test("brief 027, app.html is the Studio panel: ① 抓出文本, ② 製作影�
       ["accountLogout", "登出"],
     ],
   );
-  assert.equal(PANEL_HTML.split("<button").length - 1, 15);
+  assert.equal(PANEL_HTML.split("<button").length - 1, 16);
 
-  // ②, in order: the note, the one button, the status line, the two lists, the two actions, the preview with its confirm, the apply line.
+  // ②, in order. Since brief 028: the one button 一鍵產出影片 with its note, its status line and its clips — then the fold 進階, and in it
+  // what ② was before: the note, the hand-over button, the status line, the two lists, the actions, the preview with its confirm, the apply line.
   const second = PANEL_HTML.slice(PANEL_HTML.indexOf('<span class="step">2</span>'), PANEL_HTML.indexOf('<div id="settingsView" hidden>'));
-  const order = ['id="studioNote"', '<button id="makeVideo" type="button" class="primary">交給 Higgsfield Studio（全文）</button>', '<button id="switchProject" type="button">其他專案…</button>', '<div id="projectPicker" class="card" hidden>', '<div id="studioStatus"></div>', '<div id="studioCast" hidden>', '<div id="studioPlan" hidden>', '<div id="studioActions" class="row" hidden>', '<button id="openStudio" type="button" hidden>在 Studio 開啟</button>', '<button id="applyStudio" type="button" hidden>套用分鏡</button>', '<button id="restartBreakdown" type="button" hidden>重新分析</button>', '<div id="studioPreview" hidden>', '<button id="confirmApply" type="button" class="primary">確認套用</button>', '<div id="applyStatus"></div>'].map((mark) => second.indexOf(mark));
+  const order = ['id="oneClickNote"', '<button id="oneClick" type="button" class="primary">一鍵產出影片</button>', '<div id="oneClickStatus"></div>', '<div id="oneClickClips" hidden></div>', '<details id="studioAdvanced">', '<summary>進階</summary>', 'id="studioNote"', '<button id="makeVideo" type="button" class="primary">交給 Higgsfield Studio（全文）</button>', '<button id="switchProject" type="button">其他專案…</button>', '<div id="projectPicker" class="card" hidden>', '<div id="studioStatus"></div>', '<div id="studioCast" hidden>', '<div id="studioPlan" hidden>', '<div id="studioActions" class="row" hidden>', '<button id="openStudio" type="button" hidden>在 Studio 開啟</button>', '<button id="applyStudio" type="button" hidden>套用分鏡</button>', '<button id="restartBreakdown" type="button" hidden>重新分析</button>', '<div id="studioPreview" hidden>', '<button id="confirmApply" type="button" class="primary">確認套用</button>', '<div id="applyStatus"></div>', '</details>'].map((mark) => second.indexOf(mark));
   assert.equal(order.includes(-1), false, JSON.stringify(order));
   assert.deepEqual(order, order.toSorted((a, b) => a - b));
   // Nothing of ② is on screen before there is something to show: the lists, the actions and the preview start hidden.
-  assert.equal(second.split('class="primary"').length - 1, 2, "交給 Higgsfield Studio, and 確認套用 inside the hidden preview");
+  assert.equal(second.split('class="primary"').length - 1, 3, "一鍵產出影片 — and, inside 進階, 交給 Higgsfield Studio and 確認套用 (that one inside the hidden preview)");
+  // Brief 028: what is outside the fold is the one button and what it shows; everything else of ② is inside it — present, and out of sight by default.
+  const idsOf = (html) => [...html.matchAll(/ id="([^"]+)"/g)].map(([, id]) => id);
+  const fold = second.slice(second.indexOf('<details id="studioAdvanced">'), second.indexOf("</details>"));
+  assert.deepEqual(idsOf(second.slice(0, second.indexOf('<details id="studioAdvanced">'))), ["oneClickNote", "oneClick", "oneClickStatus", "oneClickClips"]);
+  assert.deepEqual(idsOf(fold), [
+    "studioAdvanced", "studioNote", "makeVideo", "switchProject", "projectPicker", "projectSelect", "loadProject", "studioStatus", "studioCast", "studioCharacters", "studioPlan", "studioEpisodes",
+    "studioActions", "openStudio", "applyStudio", "restartBreakdown", "studioPreview", "studioPreviewText", "confirmApply", "applyStatus",
+  ]);
+  assert.deepEqual(idsOf(second.slice(second.indexOf("</details>"))), [], "nothing of ② comes after the fold");
+  for (const label of ["在 Studio 開啟", "其他專案…", "重新分析", "套用分鏡", "確認套用", "交給 Higgsfield Studio（全文）"]) {
+    assert.equal(fold.includes(`>${label}</button>`), true, `${label} is in 進階`);
+  }
+  assert.equal(fold.includes("一鍵產出影片</button>"), false, "the one button is not in the fold: it stays in sight while 進階 is open");
 
-  // The copy says it plainly: the whole text goes as it is, and the videos are made and downloaded in Higgsfield's Studio.
+  // The copy of the one button says it plainly (brief 028): the whole text goes as it is, the press is the approval to apply and to
+  // generate, the clips play and download here — no trip to Studio — and it costs credits.
+  const oneClickNote = PANEL_HTML.match(/<div id="oneClickNote" class="note">([^<]*)<\/div>/)?.[1] ?? "";
+  for (const said of ["整篇文字會原封不動交給 Higgsfield", `最多 ${STUDIO_MAX_CHARS} 字`, "由 Higgsfield 自己讀全文、整理角色和分集", "整理好之後直接套用", "照 Higgsfield 的分集產出影片（一次最多 12 支）", "就在下面播放和下載，不用到 Studio 操作", "按下這個按鈕就代表同意套用分鏡並產出影片，中途不會再問", "ViVid 不會自己切段", "只用 Higgsfield 整理出的集名、內容和角色描述", "需要先在設定登入 Higgsfield", "每按一次都會在登入的帳號裡建立一個新的 Studio 專案並花費 credits", "費用以 Higgsfield 帳單為準"]) {
+    assert.ok(oneClickNote.includes(said), said);
+  }
+  // The copy of 進階 says what its hand-over button does — and, since brief 028, no longer that this panel generates nothing:
+  // that button hands the text over and does no more; the videos of that path are made and downloaded in Higgsfield's Studio.
   const note = PANEL_HTML.match(/<div id="studioNote" class="note">([^<]*)<\/div>/)?.[1] ?? "";
-  for (const said of ["整篇文字會原封不動交給 Higgsfield Studio", `最多 ${STUDIO_MAX_CHARS} 字`, "ViVid 不會先切段，也不會加上任何自己的 prompt 或角色設定", "影片的生成和下載都在 Higgsfield 的 Studio 裡進行", "這個面板不生成影片，也沒有下載", "需要先在設定登入 Higgsfield", "每按一次都會在登入的帳號裡建立一個新的 Studio 專案"]) {
+  for (const said of ["整篇文字會原封不動交給 Higgsfield Studio", `最多 ${STUDIO_MAX_CHARS} 字`, "ViVid 不會先切段，也不會加上任何自己的 prompt 或角色設定", "這個按鈕只交出文字，不會套用，也不會產出影片", "再到 Higgsfield 的 Studio 裡生成和下載", "需要先在設定登入 Higgsfield", "每按一次都會在登入的帳號裡建立一個新的 Studio 專案"]) {
     assert.ok(note.includes(said), said);
   }
+  assert.equal(/這個面板不生成影片|沒有下載/.test(PANEL_HTML), false, "the panel does generate and link clips now: it no longer says it does not");
   const preview = PANEL_HTML.match(/<div id="studioPreview" hidden>([\s\S]*?)\n    <\/div>/)?.[1] ?? "";
   for (const said of ["「套用分鏡」只會先讀出上面這份內容，不會套用", "按下「確認套用」才會把分鏡套用到 Studio 專案", "ViVid 不會自動套用，也不會替你加購 credits", "在 Higgsfield 的 Studio 裡生成和下載影片"]) {
     assert.ok(preview.includes(said), said);
@@ -7098,7 +7146,10 @@ test("brief 027, the wiring: the Studio panel's part of popup.js names none of t
   // Every element it asks for by name is one the page declares.
   const asked = [...new Set([...STUDIO_JS.matchAll(/\$\("([^"]+)"\)/g)].map(([, id]) => id))];
   assert.deepEqual(asked.filter((id) => !PANEL_IDS.includes(id)), []);
-  // Its seven buttons, each wired once; `confirm: true` is written in one place — the handler of 確認套用.
+  // Its eight buttons, each wired once; `confirm: true` is written in two places — the handler of 確認套用 and, since brief 028,
+  // the one press of 一鍵產出影片, which is itself the approval: once, after the breakdown is ready, never in a loop.
+  assert.match(STUDIO_JS, /\$\("oneClick"\)\.addEventListener\("click", \(\) => void oneClickVideo\(\)\);/);
+  assert.equal(STUDIO_JS.split('$("oneClick").addEventListener(').length - 1, 1);
   assert.match(STUDIO_JS, /\$\("makeVideo"\)\.addEventListener\("click", \(\) => studioOp\(handToStudio\)\);/);
   assert.match(STUDIO_JS, /\$\("switchProject"\)\.addEventListener\("click", \(\) => studioOp\(listStudioProjects\)\);/);
   assert.match(STUDIO_JS, /\$\("loadProject"\)\.addEventListener\("click", \(\) => studioOp\(loadPickedProject\)\);/);
@@ -7106,7 +7157,17 @@ test("brief 027, the wiring: the Studio panel's part of popup.js names none of t
   assert.match(STUDIO_JS, /\$\("applyStudio"\)\.addEventListener\("click", \(\) => studioOp\(previewStudioApply\)\);/);
   assert.match(STUDIO_JS, /\$\("restartBreakdown"\)\.addEventListener\("click", \(\) => studioOp\(restartStudioBreakdown\)\);/);
   assert.match(STUDIO_JS, /\$\("confirmApply"\)\.addEventListener\("click", \(\) => studioOp\(confirmStudioApply\)\);/);
-  assert.equal(POPUP_JS.split("confirm: true").length - 1, 1);
+  assert.equal(POPUP_JS.split("confirm: true").length - 1, 2);
+  const oneClickJs = POPUP_JS.slice(POPUP_JS.indexOf("async function oneClickVideo() {")).split("\n}\n")[0];
+  assert.equal(oneClickJs.split("confirm: true").length - 1, 1);
+  assert.match(oneClickJs, /stage = "apply";\n[\s\S]*?const applied = await studioApply\(base, \{ projectId, breakdownId, confirm: true \}\);\n    if \(!applied\.applied\) \{\n      throw new Error/);
+  // In that press, each step that changes or spends is written once and outside any loop: the hand-over, the apply, the start of the clips.
+  for (const once of ["await studioStart(", "await studioApply(", "await studioRender("]) {
+    assert.equal(oneClickJs.split(once).length - 1, 1, once);
+  }
+  assert.equal(/\bfor \(|\bwhile \(/.test(oneClickJs), false, "no loop in the press itself: the waiting is watchStudio's and watchRender's, and they only read");
+  const watchRenderJs = POPUP_JS.slice(POPUP_JS.indexOf("async function watchRender(")).split("\n}\n")[0];
+  assert.equal(/studioStart|studioApply|studioRender\(/.test(watchRenderJs), false, "the wait for the clips starts nothing: it asks with studioRenderStatus");
   assert.match(POPUP_JS, /async function confirmStudioApply\(\) \{\n  if \(studio\.preview === ""\) \{\n    return;\n  \}[\s\S]*?studioApplyOrGone\(base, \{ projectId, breakdownId, confirm: true \}\);/);
   // What it keeps is the address of the server and the text, plus the last project's ids — no key, no plan.
   assert.deepEqual(STUDIO_FIELDS, ["serverUrl", "mainText"]);
@@ -7717,6 +7778,422 @@ test("brief 027, ① is as it was: the Studio panel grabs the page beside it, an
   assert.equal($("serverHost").textContent, "Server：192.168.1.20:8787 — 文字會送到這台主機；Higgsfield 登入只支援和瀏覽器同一台機器上的 server");
   assert.deepEqual(Object.keys(popup.storage).sort(), ["mainText", "serverUrl"]);
   assert.deepEqual(legacyAsks(popup), []);
+});
+
+// ---- Brief 028: 一鍵產出影片 — one press from the text to clips that play in the panel ---------------
+//
+// The server is a stand-in, as everywhere in this file: what it answers for `/studio/render` is the
+// shape the real route answers (apps/server/test/studio.test.ts); nothing here reaches Higgsfield.
+
+import {
+  MAX_POLL_ERRORS,
+  ONE_CLICK_GONE,
+  ONE_CLICK_NEEDS_LOGIN,
+  ONE_CLICK_STAGES,
+  describeClip,
+  describeClipCounts,
+  describeOneClickFailure,
+  describeOneClickResult,
+  describeOneClickStage,
+  studioRender,
+  studioRenderStatus,
+} from "../api.js";
+
+const CLIP_URL = "https://cdn.higgsfield.example/clips/job-1.mp4?sig=abc";
+const queuedClip = (index, title, more = {}) => ({ index, jobId: `job-${index + 1}`, status: "queued", episode: index + 1, title, promptSource: "title", ...more });
+function renderOf(clips, more = {}) {
+  return { projectId: "proj-1", breakdownId: "bd-1", status: "running", clips, episodes: clips.length, skipped: 0, episodeFields: ["key", "ordinal", "title"], applied: { applied: true, episodes: 2, elements: 3 }, ...more };
+}
+const RENDER_QUEUED = renderOf([queuedClip(0, "風起"), queuedClip(1, "")]);
+const CHAPTER_TEXT = "\n  第一章　風起\n\n夜色很深，風從河面上吹過來。\n\n「你來了。」林說。\n";
+/** What the rows of #oneClickClips show: per clip, the text of each part — and for a player or a link, where it points. */
+const clipRows = (popup) => popup.$("oneClickClips").children.map((row) => row.children.map((part) => (part.tagName === "DIV" ? part.textContent : `${part.tagName} ${part.src ?? part.href}`)));
+const studioPaths = (popup) => paths(popup, "/studio");
+
+test("brief 028, the one-click client: studioRender posts the project and its breakdown and nothing else; a clip's address is kept only when it is a plain https one; the lines say the stage, the time and the counts", async () => {
+  const seen = [];
+  const answering = (status, body) => async (url, init = {}) => {
+    seen.push({ url, method: init.method ?? "GET", body: init.body === undefined ? undefined : JSON.parse(init.body) });
+    return reply(status, body);
+  };
+  const answer = renderOf([
+    queuedClip(0, " 風起 ", { status: "succeeded", url: CLIP_URL, promptSource: "episode" }),
+    queuedClip(1, "夜雨", { status: "running" }),
+    queuedClip(2, "三", { status: "failed", error: "nsfw" }),
+    // What may never reach the page: an address that is not plain https — whatever the server calls the clip.
+    queuedClip(3, "四", { status: "succeeded", url: "http://cdn.higgsfield.example/4.mp4" }),
+    queuedClip(4, "五", { status: "succeeded", url: "javascript:alert(1)" }),
+    queuedClip(5, "六", { status: "succeeded", url: "https://user:pw@cdn.higgsfield.example/6.mp4" }),
+    queuedClip(6, "七", { status: "succeeded" }),
+    // An address on a clip that is not done is not one to show either; a status no one knows is a failure, not a wait without end.
+    queuedClip(7, "八", { status: "running", url: CLIP_URL }),
+    queuedClip(8, "九", { status: "exploded", url: CLIP_URL, promptSource: "our-own" }),
+    "not a clip",
+  ], { skipped: 3, episodes: 12 });
+  const render = await studioRender(`${BASE}/`, { projectId: "proj-1", breakdownId: "bd-1", prompt: "ours", model: "x", scenes: [1] }, answering(201, answer));
+  assert.deepEqual(seen, [{ url: `${BASE}/studio/render`, method: "POST", body: { projectId: "proj-1", breakdownId: "bd-1" } }]);
+  assert.deepEqual(render.clips.map((clip) => [clip.index, clip.status, clip.url, clip.title, clip.promptSource]), [
+    [0, "succeeded", CLIP_URL, "風起", "episode"],
+    [1, "running", "", "夜雨", "title"],
+    [2, "failed", "", "三", "title"],
+    [3, "failed", "", "四", "title"],
+    [4, "failed", "", "五", "title"],
+    [5, "failed", "", "六", "title"],
+    [6, "failed", "", "七", "title"],
+    [7, "running", "", "八", "title"],
+    [8, "failed", "", "九", ""],
+  ]);
+  assert.equal(JSON.stringify(render).includes("javascript:") || JSON.stringify(render).includes("http://") || JSON.stringify(render).includes("user:pw"), false);
+  assert.deepEqual([render.status, render.episodes, render.skipped], ["running", 12, 3]);
+  // The whole is worked out from the clips: a server that calls it done while a clip runs is not believed, nor one that calls it running when all ended.
+  assert.equal((await studioRenderStatus(BASE, "proj 1", answering(200, renderOf([queuedClip(0, "風起", { status: "running" })], { status: "done" })))).status, "running");
+  assert.equal(seen.at(-1).url, `${BASE}/studio/render?project=proj%201`);
+  assert.equal(seen.at(-1).method, "GET");
+  assert.equal((await studioRenderStatus(BASE, "proj-1", answering(200, renderOf([queuedClip(0, "風起", { status: "succeeded", url: CLIP_URL }), queuedClip(1, "", { status: "failed" })])))).status, "done");
+  assert.equal((await studioRenderStatus(BASE, "proj-1", answering(200, renderOf([queuedClip(0, "風起", { status: "failed" })])))).status, "failed");
+  assert.equal((await studioRenderStatus(BASE, "proj-1", answering(200, renderOf([queuedClip(0, "風起", { status: "succeeded", url: "file:///etc/passwd" })])))).status, "failed");
+  // An answer with no clips is not a render that was started; a refusal carries the server's words and status.
+  await assert.rejects(studioRender(BASE, { projectId: "proj-1", breakdownId: "bd-1" }, answering(201, { clips: [] })), /^Error: server did not return any clip$/);
+  await assert.rejects(studioRenderStatus(BASE, "proj-1", answering(200, {})), /^Error: server did not return the clips$/);
+  await assert.rejects(studioRender(BASE, { projectId: "proj-1", breakdownId: "bd-1" }, answering(409, { error: "nothing was generated: no folder" })), (err) => err.message === "nothing was generated: no folder" && err.status === 409);
+
+  // The lines.
+  assert.deepEqual(ONE_CLICK_STAGES, ["create", "analyze", "apply", "generate", "done"]);
+  assert.equal(describeOneClickStage("create", 0), "1/5 建立專案：把全文交給 Higgsfield…（已經 0 秒）");
+  assert.equal(describeOneClickStage("analyze", 185.4, "episode_split"), "2/5 Higgsfield analyzing：Higgsfield 正在讀全文、整理角色和分集（episode_split）…（已經 3 分 05 秒）。這一步通常要幾分鐘。");
+  assert.equal(describeOneClickStage("apply", 59.4), "3/5 套用：把 Higgsfield 整理好的分鏡套用到專案…（已經 59 秒）");
+  assert.equal(describeOneClickStage("generate", 60, "2 支影片：0 支完成、2 支製作中"), "4/5 generating：Higgsfield 正在產出影片（2 支影片：0 支完成、2 支製作中）…（已經 1 分 00 秒）");
+  assert.equal(describeOneClickStage("done", 3600, "2 支影片：2 支完成"), "5/5 完成（2 支影片：2 支完成）（共 60 分 00 秒）");
+  assert.equal(describeOneClickStage("nowhere", 3), "");
+  for (const [stage, where] of [["create", "1/5 建立專案"], ["analyze", "2/5 Higgsfield analyzing"], ["apply", "3/5 套用"], ["generate", "4/5 generating"]]) {
+    assert.equal(describeOneClickFailure(stage, "why"), `${where} 失敗：why`);
+  }
+  assert.equal(describeOneClickFailure("generate", ""), "4/5 generating 失敗：沒有說明原因");
+  assert.equal(describeClipCounts(render), "9 支影片：1 支完成、6 支失敗、2 支製作中；另外 3 集超過一次 9 支的上限，沒有產出");
+  assert.equal(describeClipCounts({ clips: [{ status: "succeeded" }] }), "1 支影片：1 支完成");
+  // A clip made from a title alone is said to be that: it can only be as specific as its title.
+  assert.equal(describeOneClickResult({ clips: [{ status: "succeeded", promptSource: "episode" }, { status: "succeeded", promptSource: "title" }] }), "2 支影片：2 支完成；其中 1 支的 prompt 只有 Higgsfield 給的集名和角色描述（Higgsfield 沒有給這幾集的內容）");
+  assert.equal(describeOneClickResult({ clips: [{ status: "succeeded", promptSource: "script" }] }), "1 支影片：1 支完成");
+  // Only a clip that was made counts there: one that failed has nothing to be thin about.
+  assert.equal(describeOneClickResult({ clips: [{ status: "succeeded", promptSource: "episode" }, { status: "failed", promptSource: "title" }] }), "2 支影片：1 支完成、1 支失敗");
+  assert.equal(describeClip({ episode: 1, title: "風起", status: "succeeded" }), "1. 風起 — 完成");
+  assert.equal(describeClip({ episode: 2, title: "", status: "failed", error: "nsfw" }), "2. （Higgsfield 沒有給這一集標題） — 失敗：nsfw");
+  assert.equal(describeClip({ episode: 3, title: "三", status: "running" }), "3. 三 — 製作中…");
+  assert.equal(describeClip({ episode: 4, title: "四", status: "queued" }), "4. 四 — 排隊中…");
+});
+
+test("brief 028, 一鍵產出影片: one press — the whole text posted once, the breakdown polled to ready, the apply confirmed once, the clips started once and polled to their end — and they play and link in the panel; 進階 stays folded, and no scene plan is asked of anyone", async (t) => {
+  const timers = handTimers();
+  const account = { authenticated: true };
+  const state = {};
+  const popup = await openPanel("oneclick-run", { mainText: CHAPTER_TEXT }, studioServer(account, state), timers.globals);
+  t.after(popup.close);
+  const { $ } = popup;
+  const said = textsOf($("oneClickStatus"));
+
+  // As it opens: the one button, nothing under it, and everything else of ② folded away.
+  assert.equal($("oneClick").disabled, false);
+  assert.equal($("studioAdvanced").open, false);
+  assert.equal($("oneClickClips").hidden, true);
+  assert.equal($("oneClickStatus").textContent, "");
+  assert.deepEqual(popup.requests.map(({ method, path }) => `${method} ${path}`), ["GET /health"]);
+
+  await $("oneClick").fire("click");
+  await popup.settle();
+  // Stage 1, then 2: is there a login; the hand-over; the first look at the breakdown.
+  assert.deepEqual(popup.requests.map(({ method, path }) => `${method} ${path}`), ["GET /health", "GET /auth/status", "POST /studio/start", "GET /studio/status"]);
+  const start = popup.requests[2];
+  assert.deepEqual(Object.keys(start.body), ["text", "name"]);
+  assert.equal(start.body.text === CHAPTER_TEXT, true, "the whole text, exactly as it stands in ①");
+  assert.equal(start.body.name, "第一章 風起");
+  assert.deepEqual(said, ["1/5 建立專案：把全文交給 Higgsfield…（已經 0 秒）", describeOneClickStage("analyze", 0), describeOneClickStage("analyze", 0, "pending")]);
+  // While it runs the button waits — and so do the buttons of 進階: one press, one chain.
+  assert.equal($("oneClick").disabled, true);
+  assert.equal($("makeVideo").disabled, true);
+  await $("oneClick").fire("click");
+  await $("makeVideo").fire("click");
+  await $("switchProject").fire("click");
+  await popup.settle();
+  assert.deepEqual(studioPaths(popup), ["POST /studio/start", "GET /studio/status"], "a press while one is running starts nothing");
+
+  // 3 s later Higgsfield is still reading.
+  assert.equal([...timers.pending.values()].at(-1).ms, STUDIO_POLL_MS);
+  state.status = { status: "episode_split", characters: [], episodes: [], breakdownId: "bd-1" };
+  await timers.fire();
+  await popup.settle();
+  assert.equal($("oneClickStatus").textContent, describeOneClickStage("analyze", 0, "episode_split"));
+  assert.deepEqual(studioPaths(popup).slice(2), ["GET /studio/status"]);
+
+  // Ready: applied at once — this press is the approval — and the clips are started. No further question.
+  state.status = STUDIO_READY;
+  await timers.fire();
+  await popup.settle();
+  assert.deepEqual(studioPaths(popup), ["POST /studio/start", "GET /studio/status", "GET /studio/status", "GET /studio/status", "POST /studio/apply", "POST /studio/render"]);
+  assert.deepEqual(popup.requests.find(({ path }) => path === "/studio/apply").body, { projectId: "proj-1", breakdownId: "bd-1", confirm: true });
+  // The render is asked for by project and breakdown: no prompt, no scene, no model goes out of the panel.
+  assert.deepEqual(popup.requests.find(({ path }) => path === "/studio/render").body, { projectId: "proj-1", breakdownId: "bd-1" });
+  assert.deepEqual(said.slice(-4), [describeOneClickStage("analyze", 0, "ready"), describeOneClickStage("apply", 0), describeOneClickStage("generate", 0), "4/5 generating：Higgsfield 正在產出影片（2 支影片：0 支完成、2 支製作中）…（已經 0 秒）"]);
+  assert.equal($("oneClickClips").hidden, false);
+  assert.deepEqual(clipRows(popup), [["1. 風起 — 排隊中…"], ["2. （Higgsfield 沒有給這一集標題） — 排隊中…"]]);
+  assert.deepEqual(popup.storage.oneClickRender, { projectId: "proj-1", base: BASE });
+
+  // One clip is done: a player and a link, both on Higgsfield's own https address. The other is still being made.
+  state.clips = renderOf([queuedClip(0, "風起", { status: "succeeded", url: CLIP_URL, promptSource: "episode" }), queuedClip(1, "", { status: "running" })]);
+  await timers.fire();
+  await popup.settle();
+  assert.deepEqual(clipRows(popup), [["1. 風起 — 完成", `VIDEO ${CLIP_URL}`, `A ${CLIP_URL}`], ["2. （Higgsfield 沒有給這一集標題） — 製作中…"]]);
+  const [firstRow] = $("oneClickClips").children;
+  const [, player, link] = firstRow.children;
+  assert.deepEqual([player.controls, player.preload, link.target, link.rel, link.textContent], [true, "none", "_blank", "noopener noreferrer", "下載／在新分頁開啟"]);
+  assert.equal($("oneClickStatus").textContent, "4/5 generating：Higgsfield 正在產出影片（2 支影片：1 支完成、1 支製作中）…（已經 0 秒）");
+  assert.equal(popup.requests.at(-1).search, "?project=proj-1");
+
+  // The other ends — badly: said with its reason. The first clip's player is the same element: it was not rebuilt under the viewer.
+  state.clips = renderOf([queuedClip(0, "風起", { status: "succeeded", url: CLIP_URL, promptSource: "episode" }), queuedClip(1, "", { status: "failed", error: "rejected by Higgsfield's content moderation (nsfw)" })]);
+  await timers.fire();
+  await popup.settle();
+  assert.equal($("oneClickClips").children[0], firstRow);
+  assert.equal($("oneClickClips").children[0].children[1], player);
+  assert.deepEqual(clipRows(popup)[1], ["2. （Higgsfield 沒有給這一集標題） — 失敗：rejected by Higgsfield's content moderation (nsfw)"]);
+  assert.equal($("oneClickStatus").textContent, "5/5 完成（2 支影片：1 支完成、1 支失敗）（共 0 秒）");
+  assert.equal($("oneClickStatus").classList !== undefined, true);
+  // It has ended: nothing is waiting, the button is free again.
+  assert.equal(timers.pending.size, 0);
+  assert.equal($("oneClick").disabled, false);
+  assert.equal($("makeVideo").disabled, false);
+
+  // The whole press, counted: the text went out once, the confirm once, the clips were started once.
+  assert.deepEqual(studioPaths(popup), [
+    "POST /studio/start", "GET /studio/status", "GET /studio/status", "GET /studio/status", "POST /studio/apply", "POST /studio/render", "GET /studio/render", "GET /studio/render",
+  ]);
+  assert.equal(popup.requests.filter(({ path }) => path === "/studio/apply").length, 1);
+  assert.equal(popup.requests.filter(({ path, body }) => typeof body?.text === "string").length, 1);
+  // No jump to Studio: no tab was opened, and 進階 was never unfolded by the panel — though what it holds is there, kept up to date.
+  assert.deepEqual(popup.tabs, []);
+  assert.equal($("studioAdvanced").open, false);
+  assert.equal($("openStudio").hidden, false);
+  assert.equal($("studioCharacters").children.length, 2);
+  assert.equal($("studioEpisodes").children.length, 2);
+  // What is kept: the text's own draft, the project's ids, and which project's clips to look at again — no address of a clip, no prompt.
+  assert.deepEqual(Object.keys(popup.storage).sort(), ["mainText", "oneClickRender", "studioProject"]);
+  assert.equal(JSON.stringify(popup.storage).includes("cdn.higgsfield"), false);
+  // And through all of it: not the server's LLM, not the mechanical cut, not the model in the browser, no batch of our own scenes.
+  assert.deepEqual(legacyAsks(popup), []);
+  assert.deepEqual(strayRequests(popup), []);
+  assert.equal(popup.requests.some(({ path }) => ["/split", "/split-lazy", "/batches", "/generate"].includes(path)), false);
+  assert.deepEqual([popup.browser.asked.length, popup.browser.documents.length, popup.browser.contexts.length], [0, 0, 0]);
+  assert.deepEqual([...new Set(popup.requests.map(({ path }) => path))], ["/health", "/auth/status", "/studio/start", "/studio/status", "/studio/apply", "/studio/render"]);
+});
+
+test("brief 028, 一鍵產出影片 stops where it fails and says in which stage: nothing to send, no login, the hand-over, the breakdown, the apply, the clips — and what did not happen is never claimed", async (t) => {
+  const account = { authenticated: false };
+  /** A panel with a text in ①, pressed; `state` scripts the server. Resolves once the press has come to rest. */
+  const pressed = async (name, state, stored = { mainText: CHAPTER_TEXT }) => {
+    const timers = handTimers();
+    const popup = await openPanel(`oneclick-${name}`, stored, studioServer(account, state), timers.globals);
+    t.after(popup.close);
+    await popup.$("oneClick").fire("click");
+    await popup.settle();
+    return { popup, timers, line: () => popup.$("oneClickStatus").textContent };
+  };
+
+  // No text, too much text: said, and nothing reaches the server.
+  let run = await pressed("empty", {}, {});
+  assert.equal(run.line(), "錯誤：請先抓取或貼上文字");
+  run.popup.$("mainText").value = "x".repeat(STUDIO_MAX_CHARS + 1);
+  await run.popup.$("oneClick").fire("click");
+  assert.equal(run.line(), "錯誤：文字有 500001 字，超過 Higgsfield Studio 的上限 500000 字");
+  assert.deepEqual(run.popup.requests.map(({ path }) => path), ["/health"]);
+  assert.equal(run.popup.$("oneClick").disabled, false);
+
+  // No login: the settings open on 用 Higgsfield 登入 and say why. Nothing is handed over, and the button is free again.
+  run = await pressed("login", {});
+  assert.equal(run.popup.$("settingsView").hidden, false);
+  assert.equal(run.popup.$("settingsNotice").textContent, ONE_CLICK_NEEDS_LOGIN);
+  assert.deepEqual(studioPaths(run.popup), []);
+  assert.equal(run.popup.$("oneClick").disabled, false);
+  account.authenticated = true;
+
+  // 1 建立專案: the server refuses the hand-over.
+  run = await pressed("start", { start: () => [502, { error: "the selected workspace could not be read: no workspace is selected" }] });
+  assert.equal(run.line(), "1/5 建立專案 失敗：the selected workspace could not be read: no workspace is selected");
+  assert.deepEqual(studioPaths(run.popup), ["POST /studio/start"]);
+  assert.equal(run.popup.$("oneClick").disabled, false);
+  assert.equal(run.timers.pending.size, 0);
+
+  // 2 Higgsfield analyzing: the breakdown fails; the login ends meanwhile; the server forgets the project.
+  run = await pressed("breakdown", { status: { status: "failed", characters: [], episodes: [], breakdownId: "bd-1", error: "the script has no dialogue" } });
+  assert.equal(run.line(), "2/5 Higgsfield analyzing 失敗：Higgsfield 的分鏡失敗了：the script has no dialogue。可以修改文字後再按一次（會建立新的專案）");
+  assert.deepEqual(studioPaths(run.popup), ["POST /studio/start", "GET /studio/status"], "a breakdown that failed is not applied, and nothing is generated from it");
+  run = await pressed("loggedout", { poll: () => [401, { error: "請先登入 Higgsfield" }] });
+  assert.equal(run.line(), "2/5 Higgsfield analyzing 失敗：請先登入 Higgsfield");
+  run = await pressed("forgotten", { poll: () => [404, { error: "unknown Studio project" }], adoptStatus: 404 });
+  assert.equal(run.line(), `2/5 Higgsfield analyzing 失敗：${STUDIO_GONE}`);
+  assert.equal(run.popup.requests.some(({ path }) => path === "/studio/apply" || path === "/studio/render"), false);
+
+  // 3 套用: refused — said, not sent again, and no clip is started. And a server that does not say it applied is not taken at its word.
+  let state = { status: STUDIO_READY, apply: () => [502, { error: "higgsfield-mcp: update_project_script (apply) was refused: Outcome unknown; the state shows no episodes or elements, so nothing was applied." }] };
+  run = await pressed("apply", state);
+  assert.equal(run.line(), "3/5 套用 失敗：higgsfield-mcp: update_project_script (apply) was refused: Outcome unknown; the state shows no episodes or elements, so nothing was applied.");
+  assert.deepEqual(studioPaths(run.popup), ["POST /studio/start", "GET /studio/status", "POST /studio/apply"]);
+  assert.equal(run.popup.$("oneClick").disabled, false);
+  run = await pressed("unapplied", { status: STUDIO_READY, apply: () => [200, { applied: false, preview: STUDIO_PREVIEW }] });
+  assert.equal(run.line(), "3/5 套用 失敗：server 沒有回報已套用，沒有產出影片");
+  assert.equal(run.popup.requests.some(({ path }) => path === "/studio/render"), false);
+
+  // 4 generating: the server starts nothing (no folder, no episode with a title) — its reason; nothing is kept to look at again.
+  run = await pressed("render", { status: STUDIO_READY, render: () => [409, { error: "nothing was generated: Higgsfield's breakdown gives none of its 2 episodes a title or a text, and no prompt is made up for one" }] });
+  assert.equal(run.line(), "4/5 generating 失敗：nothing was generated: Higgsfield's breakdown gives none of its 2 episodes a title or a text, and no prompt is made up for one");
+  assert.equal(run.popup.storage.oneClickRender, undefined);
+  assert.equal(run.popup.$("oneClickClips").hidden, true);
+  // Every clip is refused (no credits): not "done" — failed, each clip with its reason.
+  const refused = renderOf([queuedClip(0, "風起", { jobId: "", status: "failed", error: "not enough credits" }), queuedClip(1, "夜雨", { jobId: "", status: "failed", error: "not enough credits" })], { status: "failed" });
+  run = await pressed("refused", { status: STUDIO_READY, clips: refused });
+  assert.equal(run.line(), "4/5 generating 失敗：沒有一支影片成功（2 支影片：0 支完成、2 支失敗）。原因列在下面每一支的後面");
+  assert.deepEqual(clipRows(run.popup), [["1. 風起 — 失敗：not enough credits"], ["2. 夜雨 — 失敗：not enough credits"]]);
+  assert.deepEqual(studioPaths(run.popup).slice(-1), ["POST /studio/render"], "nothing is left to wait for");
+  assert.equal(run.timers.pending.size, 0);
+
+  // A clip the server calls done at an address that is not plain https: no player, no link — it is not shown anywhere on the page.
+  const bad = ["http://cdn.higgsfield.example/1.mp4", "javascript:alert(1)", "https://user:pw@cdn.higgsfield.example/3.mp4", ""];
+  run = await pressed("unsafe", { status: STUDIO_READY, clips: renderOf(bad.map((url, at) => queuedClip(at, `第${at + 1}集`, { status: "succeeded", url })), { status: "done" }) });
+  assert.equal(run.line(), "4/5 generating 失敗：沒有一支影片成功（4 支影片：0 支完成、4 支失敗）。原因列在下面每一支的後面");
+  for (const row of run.popup.$("oneClickClips").children) {
+    assert.deepEqual(row.children.map((part) => part.tagName), ["DIV"], "a line of text, and nothing that points anywhere");
+  }
+  assert.equal(JSON.stringify(clipRows(run.popup)).includes("cdn.higgsfield") || JSON.stringify(clipRows(run.popup)).includes("javascript"), false);
+
+  // The server forgets the clips while they are being made (a restart, a new login): said as that, and what was kept is dropped.
+  state = { status: STUDIO_READY, renderPoll: () => [404, { error: "unknown Studio project" }] };
+  run = await pressed("gone", state);
+  assert.equal(run.popup.storage.oneClickRender?.projectId, "proj-1");
+  await run.timers.fire();
+  await run.popup.settle();
+  assert.equal(run.line(), `4/5 generating 失敗：${ONE_CLICK_GONE}`);
+  assert.equal(run.popup.storage.oneClickRender, undefined);
+  assert.equal(run.popup.$("oneClick").disabled, false);
+  // It cannot be asked for a moment: asked again, up to five times in a row; one more and it gives up and says so.
+  let failures = 0;
+  state = { status: STUDIO_READY, renderPoll: () => (failures-- > 0 ? [502, { error: "jobs_wait failed: try later" }] : [200, renderOf([queuedClip(0, "風起", { status: "succeeded", url: CLIP_URL })])]) };
+  failures = MAX_POLL_ERRORS;
+  run = await pressed("flaky", state);
+  for (let n = 0; n <= MAX_POLL_ERRORS; n += 1) {
+    await run.timers.fire();
+    await run.popup.settle();
+  }
+  assert.equal(run.line(), "5/5 完成（1 支影片：1 支完成；其中 1 支的 prompt 只有 Higgsfield 給的集名和角色描述（Higgsfield 沒有給這幾集的內容））（共 0 秒）");
+  failures = MAX_POLL_ERRORS + 1;
+  run = await pressed("down", state);
+  for (let n = 0; n <= MAX_POLL_ERRORS; n += 1) {
+    await run.timers.fire();
+    await run.popup.settle();
+  }
+  assert.equal(run.line(), "4/5 generating 失敗：jobs_wait failed: try later");
+  assert.equal(run.timers.pending.size, 0);
+  assert.equal(run.popup.storage.oneClickRender?.projectId, "proj-1", "the clips may well be finished at Higgsfield: the panel can look again when it is reopened");
+  // Whatever went wrong, the clips were started at most once per press, and never through a route of before.
+  assert.equal(run.popup.requests.filter(({ method, path }) => method === "POST" && path === "/studio/render").length, 1);
+  assert.deepEqual(legacyAsks(run.popup), []);
+});
+
+test("brief 028, the 60-minute cap: a breakdown that never gets ready stops the press without applying anything, and clips that never end stop the asking — both said, neither claimed done", async (t) => {
+  const clock = { now: 1_700_000_000_000 };
+  class TestDate extends Date {
+    static now() {
+      return clock.now;
+    }
+  }
+  const account = { authenticated: true };
+  const open = async (name, state) => {
+    const timers = handTimers();
+    const popup = await openPanel(`oneclick-cap-${name}`, { mainText: CHAPTER_TEXT }, studioServer(account, state), { ...timers.globals, Date: TestDate });
+    t.after(popup.close);
+    await popup.$("oneClick").fire("click");
+    await popup.settle();
+    return { popup, timers };
+  };
+  assert.equal(STUDIO_WAIT_MS, 60 * 60 * 1000);
+
+  // Higgsfield never finishes reading (this happened live): after an hour the press ends. Nothing was applied, nothing generated.
+  let { popup, timers } = await open("analysis", {});
+  clock.now += 185_000;
+  await timers.fire();
+  await popup.settle();
+  assert.equal(popup.$("oneClickStatus").textContent, describeOneClickStage("analyze", 185, "pending"), "the line says how long the press has taken");
+  clock.now += STUDIO_WAIT_MS;
+  await timers.fire();
+  await popup.settle();
+  assert.equal(popup.$("oneClickStatus").textContent, "2/5 Higgsfield analyzing 失敗：Higgsfield 等了 60 分鐘還沒有整理完，面板已停止等待。專案還在 Higgsfield：可以到「進階」重新開啟面板後按「重新分析」，或再按一次重新開始");
+  assert.equal(timers.pending.size, 0);
+  assert.equal(popup.requests.some(({ path }) => path === "/studio/apply" || path === "/studio/render"), false);
+  assert.equal(popup.$("oneClick").disabled, false);
+
+  // The clips never end: after an hour the panel stops asking — and says they are still being made, not that they are done or failed.
+  ({ popup, timers } = await open("clips", { status: STUDIO_READY }));
+  assert.equal(popup.$("oneClickStatus").textContent, "4/5 generating：Higgsfield 正在產出影片（2 支影片：0 支完成、2 支製作中）…（已經 0 秒）");
+  clock.now += STUDIO_WAIT_MS;
+  await timers.fire();
+  await popup.settle();
+  assert.equal(popup.$("oneClickStatus").textContent, "4/5 generating：已經等了 60 分鐘，面板停止自動檢查（2 支影片：0 支完成、2 支製作中）。影片還在 Higgsfield 製作：重新開啟這個面板會再檢查一次。");
+  assert.equal(timers.pending.size, 0);
+  assert.equal(popup.$("oneClick").disabled, false);
+  assert.equal(popup.storage.oneClickRender?.projectId, "proj-1");
+});
+
+test("brief 028, the panel reopened while clips were being made: they are looked at again — a read, nothing handed over, applied or generated — and clips the server no longer holds are said to be gone", async (t) => {
+  const timers = handTimers();
+  const account = { authenticated: true };
+  const state = { status: STUDIO_READY, clips: renderOf([queuedClip(0, "風起", { status: "running" }), queuedClip(1, "夜雨")]) };
+  const stored = { mainText: CHAPTER_TEXT, studioProject: { projectId: "proj-1", base: BASE, breakdownId: "bd-1", studioUrl: STUDIO_URL }, oneClickRender: { projectId: "proj-1", base: BASE } };
+  const popup = await openPanel("oneclick-reopen", stored, studioServer(account, state), timers.globals);
+  t.after(popup.close);
+  const { $ } = popup;
+
+  assert.deepEqual(popup.requests.map(({ method, path }) => `${method} ${path}`).sort(), ["GET /health", "GET /studio/render", "GET /studio/status"]);
+  assert.equal(popup.requests.find(({ path }) => path === "/studio/render").search, "?project=proj-1");
+  assert.deepEqual(clipRows(popup), [["1. 風起 — 製作中…"], ["2. 夜雨 — 排隊中…"]]);
+  assert.equal($("oneClickStatus").textContent, "4/5 generating：Higgsfield 正在產出影片（2 支影片：0 支完成、2 支製作中）…（已經 0 秒）");
+  // Looking is not pressing: the button is free, and nothing but reads went out.
+  assert.equal($("oneClick").disabled, false);
+  state.clips = renderOf([queuedClip(0, "風起", { status: "succeeded", url: CLIP_URL, promptSource: "episode" }), queuedClip(1, "夜雨", { status: "succeeded", url: `${CLIP_URL}&n=2`, promptSource: "episode" })]);
+  await timers.fire();
+  await popup.settle();
+  assert.deepEqual(clipRows(popup), [["1. 風起 — 完成", `VIDEO ${CLIP_URL}`, `A ${CLIP_URL}`], ["2. 夜雨 — 完成", `VIDEO ${CLIP_URL}&n=2`, `A ${CLIP_URL}&n=2`]]);
+  assert.equal($("oneClickStatus").textContent, "5/5 完成（2 支影片：2 支完成）（共 0 秒）");
+  assert.equal(timers.pending.size, 0);
+  assert.equal(popup.requests.some(({ method }) => method === "POST"), false, "reopening hands nothing over, applies nothing, starts nothing");
+  assert.deepEqual(popup.storage.oneClickRender, { projectId: "proj-1", base: BASE });
+  popup.close();
+
+  // The server was restarted, or the login changed: it holds no clips for the project. Said — and not asked again on the next open.
+  const gone = await openPanel("oneclick-reopen-gone", stored, studioServer(account, { status: STUDIO_READY, renderPoll: () => [404, { error: "no clips were started for this Studio project on this server" }] }), handTimers().globals);
+  t.after(gone.close);
+  assert.equal(gone.$("oneClickStatus").textContent, `4/5 generating 失敗：${ONE_CLICK_GONE}`);
+  assert.equal(gone.storage.oneClickRender, undefined);
+  assert.equal(gone.$("oneClickClips").hidden, true);
+  assert.equal(gone.requests.some(({ method }) => method === "POST"), false);
+  // What was stored is an id and an address of the server: anything else is not looked at.
+  for (const bad of [{ projectId: "", base: BASE }, { projectId: 7, base: BASE }, { projectId: "proj-1" }, "proj-1", null]) {
+    const none = await openPanel(`oneclick-bad-${JSON.stringify(bad).length}`, { oneClickRender: bad }, studioServer(account), handTimers().globals);
+    assert.deepEqual(none.requests.map(({ path }) => path), ["/health"], JSON.stringify(bad));
+    none.close();
+  }
+  // A new press lets go of the clips that were being looked at: their late answer shows nothing.
+  const again = handTimers();
+  const next = await openPanel("oneclick-reopen-press", stored, studioServer(account, { clips: state.clips, status: { status: "pending", characters: [], episodes: [], breakdownId: "bd-1" }, renderPoll: () => [200, renderOf([queuedClip(0, "風起", { status: "running" })])] }), again.globals);
+  t.after(next.close);
+  assert.deepEqual(clipRows(next), [["1. 風起 — 製作中…"]]);
+  await next.$("oneClick").fire("click");
+  await next.settle();
+  assert.equal(next.$("oneClickClips").hidden, true, "the list is the new press's, and it has no clips yet");
+  assert.equal(next.storage.oneClickRender, undefined);
+  for (const [id, timer] of [...again.pending]) {
+    again.pending.delete(id);
+    await timer.run();
+    await next.settle();
+  }
+  assert.equal(next.$("oneClickClips").hidden, true);
+  assert.equal(next.$("oneClickStatus").textContent.startsWith("2/5 Higgsfield analyzing"), true);
 });
 
 test("these tests never used the real fetch", () => {
